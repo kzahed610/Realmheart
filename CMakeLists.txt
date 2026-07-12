@@ -52,6 +52,7 @@ add_library(realmheart_ui STATIC
     src/ui/AssetResolver.cpp
     src/ui/ImageFileFilters.cpp
     src/ui/GtkApp.cpp
+    src/ui/ThemeStyles.cpp
     src/ui/LayerSurface.cpp
     src/ui/wallpaper/WallpaperBackend.cpp
     src/ui/wallpaper/WallpaperSurface.cpp
@@ -91,6 +92,7 @@ target_link_libraries(realmheart_ui PRIVATE
     PkgConfig::GIO
     PkgConfig::GTK4
     PkgConfig::GTK4_LAYER_SHELL
+    Threads::Threads
 )
 
 target_compile_options(realmheart PRIVATE
@@ -106,6 +108,7 @@ target_compile_options(realmheart_ui PRIVATE
 target_link_libraries(realmheart PRIVATE
     realmheart_ui
     PkgConfig::GIO
+    Threads::Threads
 )
 
 set(REALMHEART_NATIVE_WALLPAPER_BUILT OFF)
@@ -163,7 +166,7 @@ if(REALMHEART_ENABLE_NATIVE_WALLPAPER)
         )
         add_custom_command(
             OUTPUT "${REALMHEART_LAYER_SHELL_CODE}"
-            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${REALMHEART_LAYER_SHELL_CPP_XML}" "${REALMHEART_LAYER_SHELL_CPP_XML}"
+            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${REALMHEART_LAYER_SHELL_CPP_XML}" "${REALMHEART_LAYER_SHELL_CODE}"
             DEPENDS "${REALMHEART_LAYER_SHELL_CPP_XML}"
             VERBATIM
         )
@@ -196,7 +199,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
-    add_executable(realmheart_command_tests tests/CommandHest.cpp src/core/Command.cpp)
+    add_executable(realmheart_command_tests tests/CommandTests.cpp src/core/Command.cpp)
     target_include_directories(realmheart_command_tests PRIVATE src)
     target_compile_options(realmheart_command_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
 
@@ -234,7 +237,7 @@ if(BUILD_TESTING)
     target_compile_options(realmheart_night_light_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
 
     add_executable(realmheart_power_profiles_tests tests/PowerProfilesTests.cpp src/core/Command.cpp src/services/PowerProfiles.cpp)
-    target_include_directories(realmheart_protocol_dir PRIVATE src)
+    target_include_directories(realmheart_power_profiles_tests PRIVATE src)
     target_compile_options(realmheart_power_profiles_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
 
     add_executable(realmheart_wifi_tests tests/WifiTests.cpp src/core/Command.cpp src/services/Wifi.cpp)
@@ -265,7 +268,7 @@ if(BUILD_TESTING)
     target_include_directories(realmheart_notification_server_tests PRIVATE src)
     target_compile_options(realmheart_notification_server_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
 
-    add_executable(realmheart_notification_daemon_tests tests/NotificationDaemonTests.cpp src/services/NotificationServer.cpp src/services/Notifications.cpp)
+    add_executable(realmheart_notification_daemon_tests tests/NotificationDaemonTests.cpp src/services/NotificationServer.cpp src/services/Notifications.cpp src/services/NotificationDaemon.cpp)
     target_include_directories(realmheart_notification_daemon_tests PRIVATE src)
     target_compile_options(realmheart_notification_daemon_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
     target_link_libraries(realmheart_notification_daemon_tests PRIVATE PkgConfig::GIO Threads::Threads)
@@ -282,5 +285,6 @@ if(BUILD_TESTING)
 
     add_executable(realmheart_wallpaper_service_tests tests/WallpaperServiceTests.cpp src/services/WallpaperService.cpp)
     target_include_directories(realmheart_wallpaper_service_tests PRIVATE src)
-    target_compile_options(realmheart_wallpaper_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
+    target_link_libraries(realmheart_wallpaper_service_tests PRIVATE GTest::gtest GTest::gtest_main)
+    target_compile_options(realmheart_wallpaper_service_tests PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${REALMHEART_WARNINGS_AS_ERRORS}>:-Werror>)
 endif()
