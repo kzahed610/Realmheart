@@ -73,7 +73,7 @@ void main() {
     float boundary_turb = (fbm(polar_uv) - 0.5) * (14.0 * scale);
     float distorted_edge = u_core_radius + boundary_turb;
 
-    // Radial smoke envelope hugging the core (static width — no heartbeat flicker)
+    // Radial smoke envelope hugging the core (static — no heartbeat flicker)
     float dEdge = r - distorted_edge;
     float band_width = 48.0 * scale;
     float env = exp(-pow(max(0.0, dEdge - band_width * 0.15) / (band_width * 0.45), 2.0));
