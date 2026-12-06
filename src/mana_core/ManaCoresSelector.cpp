@@ -652,6 +652,16 @@ void ManaCoresSelector::load_wallpapers_from_library(const std::filesystem::path
         int wallpaper_index = 0;
         std::vector<std::filesystem::path> paths;
         std::array<GdkPixbuf*, 4> pixbufs = {nullptr, nullptr, nullptr, nullptr};
+
+        // Owns one reference per decoded tile until the UI callback takes it
+        // (apply_preview_load nulls the slots it consumes) or this payload is
+        // destroyed on a stale/rejected path. Exactly-once release lives here
+        // so no caller can unref a transferred tile a second time.
+        ~Payload() {
+            for (auto* pixbuf : pixbufs) {
+                if (pixbuf != nullptr) g_object_unref(pixbuf);
+            }
+        }
     };
 
     const bool posted = core::shared_task_executor().post([
@@ -686,6 +696,11 @@ void ManaCoresSelector::load_wallpapers_from_library(const std::filesystem::path
                 (payload->wallpaper_index + 3) % total
             };
             for (std::size_t slot = 0; slot < indices.size(); ++slot) {
+                if (!state->alive.load() ||
+                    state->generation.load() != generation) {
+                    delete payload;
+                    return;
+                }
                 payload->pixbufs[slot] = ThumbnailCache::load_or_create(
                     payload->paths[static_cast<std::size_t>(indices[slot])],
                     slot == 0 ? 480 : 360,
@@ -715,13 +730,7 @@ void ManaCoresSelector::load_wallpapers_from_library(const std::filesystem::path
                 return G_SOURCE_REMOVE;
             },
             payload,
-            +[](gpointer raw) {
-                auto* payload = static_cast<Payload*>(raw);
-                for (auto* pixbuf : payload->pixbufs) {
-                    if (pixbuf != nullptr) g_object_unref(pixbuf);
-                }
-                delete payload;
-            }
+            +[](gpointer raw) { delete static_cast<Payload*>(raw); }
         );
     }, "mana-core-wallpaper-load", [state, generation] {
         return !state->alive.load() || state->generation.load() != generation;
@@ -754,6 +763,16 @@ void ManaCoresSelector::request_preview_load(std::uint64_t generation) {
         std::uint64_t generation = 0;
         int wallpaper_index = 0;
         std::array<GdkPixbuf*, 4> pixbufs = {nullptr, nullptr, nullptr, nullptr};
+
+        // Owns one reference per decoded tile until the UI callback takes it
+        // (apply_preview_load nulls the slots it consumes) or this payload is
+        // destroyed on a stale/rejected path. Exactly-once release lives here
+        // so no caller can unref a transferred tile a second time.
+        ~Payload() {
+            for (auto* pixbuf : pixbufs) {
+                if (pixbuf != nullptr) g_object_unref(pixbuf);
+            }
+        }
     };
     const bool posted = core::shared_task_executor().post([
         state, generation, paths, wallpaper_index
@@ -768,6 +787,15 @@ void ManaCoresSelector::request_preview_load(std::uint64_t generation) {
                 (wallpaper_index + 3) % total
             };
             for (std::size_t slot = 0; slot < indices.size(); ++slot) {
+                // A burst of presses supersedes this batch: stop between
+                // tiles instead of finishing four decodes the idle callback
+                // would only discard. Tiles decoded so far are released by
+                // the payload destructor (the decoded cache keeps its refs).
+                if (!state->alive.load() ||
+                    state->generation.load() != generation) {
+                    delete payload;
+                    return;
+                }
                 payload->pixbufs[slot] = ThumbnailCache::load_or_create(
                     paths[static_cast<std::size_t>(indices[slot])],
                     slot == 0 ? 480 : 360,
@@ -792,13 +820,7 @@ void ManaCoresSelector::request_preview_load(std::uint64_t generation) {
                 return G_SOURCE_REMOVE;
             },
             payload,
-            +[](gpointer raw) {
-                auto* payload = static_cast<Payload*>(raw);
-                for (auto* pixbuf : payload->pixbufs) {
-                    if (pixbuf != nullptr) g_object_unref(pixbuf);
-                }
-                delete payload;
-            }
+            +[](gpointer raw) { delete static_cast<Payload*>(raw); }
         );
     }, "mana-core-preview-load", [state, generation] {
         return !state->alive.load() || state->generation.load() != generation;
@@ -826,30 +848,62 @@ void ManaCoresSelector::schedule_adjacent_prewarm() {
 
     static constexpr std::array<int, 2> kAdjacentOffsets = {-1, 1};
     static constexpr std::array<int, 4> kBatchOffsets = {0, 1, 2, 3};
+
+    // Warm the exact (index, dimension) pairs adjacent navigation will ask
+    // for: each neighbouring destination as a 480px core plus its 360px
+    // slices. Pairs are deduplicated across the two destinations, and pairs
+    // the visible batch already provides are skipped when decode-ready.
+    // Ready flags are per index, so a skip must match the dimension that
+    // index currently has: the visible core at 480, its three slices at 360.
+    const auto decode_ready = wallpaper_decode_ready_;
+    struct WarmPair {
+        int index;
+        int dimension;
+    };
+    const auto already_warm = [&](int index, int dimension) {
+        if (index < 0 ||
+            static_cast<std::size_t>(index) >= decode_ready.size() ||
+            !decode_ready[static_cast<std::size_t>(index)]) {
+            return false;
+        }
+        const int relative = (index - wallpaper_index + total) % total;
+        return (relative == 0 && dimension == 480) ||
+               (relative >= 1 && relative <= 3 && dimension == 360);
+    };
+    std::vector<WarmPair> warm_pairs;
+    for (const int adjacent_offset : kAdjacentOffsets) {
+        const int destination =
+            (wallpaper_index + adjacent_offset + total) % total;
+        for (std::size_t slot = 0; slot < kBatchOffsets.size(); ++slot) {
+            const int index = (destination + kBatchOffsets[slot]) % total;
+            const int dimension = slot == 0 ? 480 : 360;
+            if (already_warm(index, dimension)) continue;
+            bool duplicate = false;
+            for (const auto& pair : warm_pairs) {
+                if (pair.index == index && pair.dimension == dimension) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) warm_pairs.push_back({index, dimension});
+        }
+    }
+    if (warm_pairs.empty()) return;
+
     // Share the direct-load key: a queued prewarm is replaced by an arrow
     // request, while an active prewarm leaves the other worker available.
     static_cast<void>(core::shared_task_executor().post(
-        [state, paths, wallpaper_index, generation] {
-            const int total = static_cast<int>(paths.size());
-            for (const int adjacent_offset : kAdjacentOffsets) {
+        [state, paths, generation, warm_pairs = std::move(warm_pairs)] {
+            for (const auto& warm : warm_pairs) {
                 if (!state->alive.load() || state->generation.load() != generation) {
                     return;
                 }
-
-                const int destination =
-                    (wallpaper_index + adjacent_offset + total) % total;
-                for (std::size_t slot = 0; slot < kBatchOffsets.size(); ++slot) {
-                    if (!state->alive.load() || state->generation.load() != generation) {
-                        return;
-                    }
-                    const int index = (destination + kBatchOffsets[slot]) % total;
-                    GdkPixbuf* preview = ThumbnailCache::load_or_create(
-                        paths[static_cast<std::size_t>(index)],
-                        slot == 0 ? 480 : 360,
-                        nullptr
-                    );
-                    if (preview != nullptr) g_object_unref(preview);
-                }
+                GdkPixbuf* preview = ThumbnailCache::load_or_create(
+                    paths[static_cast<std::size_t>(warm.index)],
+                    warm.dimension,
+                    nullptr
+                );
+                if (preview != nullptr) g_object_unref(preview);
             }
         },
         "mana-core-preview-load",
