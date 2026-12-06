@@ -30,6 +30,12 @@ GdkPixbuf* make_test_pixbuf(guint8 value) {
     return make_sized_test_pixbuf(value, 4, 4);
 }
 
+// Weak-reference notify: flags when a pixbuf finalizes, without holding a ref
+// of our own (holding one would mask a double-unref by keeping it alive).
+void mark_weakly_referenced_finalized(gpointer data, GObject* /*object*/) {
+    *static_cast<gboolean*>(data) = TRUE;
+}
+
 void seed_preview_batch(realmheart::mana_core::ManaCoresSelector& selector) {
     selector.all_wallpaper_paths_ = {
         std::filesystem::path("core-a.png"),
@@ -811,4 +817,125 @@ TEST(ThumbnailCache, DoesNotRetainPreviewOverDecodedPixelBudget) {
     g_object_unref(second);
     std::error_code remove_error;
     std::filesystem::remove(source, remove_error);
+}
+
+// A device-resolution apply cover must not be retained in the decoded cache:
+// one cover-sized pixbuf can evict every navigation tile, forcing a full
+// re-decode on the next scroll. Navigation-sized previews (480/360) are
+// covered by ReusesDecodedPreviewAndInvalidatesChangedSource above.
+// 1920x1080 RGBA is ~8.29 MB, inside the decoded pixel budget, so only the
+// dimension guard can explain a non-reuse here.
+TEST(ThumbnailCache, DoesNotRetainDeviceResolutionCoverInDecodedCache) {
+    const auto source = std::filesystem::temp_directory_path() /
+        ("realmheart-thumbnail-cache-cover-trim-" +
+         std::to_string(static_cast<long long>(::getpid())) + "-" +
+         std::to_string(static_cast<long long>(g_get_real_time())) + ".png");
+    auto* source_pixbuf = make_sized_test_pixbuf(0x71, 1920, 1080);
+    ASSERT_NE(source_pixbuf, nullptr);
+    GError* save_error = nullptr;
+    ASSERT_TRUE(gdk_pixbuf_save(source_pixbuf, source.c_str(), "png", &save_error, nullptr));
+    if (save_error != nullptr) g_error_free(save_error);
+    g_object_unref(source_pixbuf);
+
+    auto* first = realmheart::mana_core::ThumbnailCache::load_or_create(source, 1920);
+    ASSERT_NE(first, nullptr);
+    auto* second = realmheart::mana_core::ThumbnailCache::load_or_create(source, 1920);
+    ASSERT_NE(second, nullptr);
+    EXPECT_NE(first, second)
+        << "device-resolution cover was retained in the decoded cache";
+
+    g_object_unref(first);
+    g_object_unref(second);
+    std::error_code remove_error;
+    std::filesystem::remove(source, remove_error);
+}
+
+// Drives the real worker -> g_idle_add_full -> apply_preview_load handoff in
+// request_preview_load (not the direct apply_preview_load calls above) and
+// proves core ownership transfers exactly once: after the selector releases
+// its reference, the tile must still be alive (the decoded cache owns the
+// other reference) and a fresh cache lookup must return it. The double-unref
+// this guards against left the cache entry dangling and crashed in
+// DecodedPreviewCache::lookup's g_object_ref. The harness deliberately holds
+// no reference of its own to the tile.
+TEST(ManaCoresSelector, AsyncIdleHandoffTransfersCoreOwnershipExactlyOnce) {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("realmheart-mana-idle-handoff-" +
+         std::to_string(static_cast<long long>(::getpid())) + "-" +
+         std::to_string(static_cast<long long>(g_get_real_time())));
+    std::error_code dir_error;
+    std::filesystem::create_directories(dir, dir_error);
+    ASSERT_FALSE(dir_error);
+
+    std::vector<std::filesystem::path> paths;
+    for (int index = 0; index < 4; ++index) {
+        const auto path = dir / ("wp-" + std::to_string(index) + ".png");
+        auto* pixbuf = make_sized_test_pixbuf(
+            static_cast<guint8>(0x20 + index), 64, 64);
+        ASSERT_NE(pixbuf, nullptr);
+        GError* save_error = nullptr;
+        const gboolean saved = gdk_pixbuf_save(pixbuf, path.c_str(), "png", &save_error, nullptr);
+        if (save_error != nullptr) g_error_free(save_error);
+        g_object_unref(pixbuf);
+        ASSERT_TRUE(saved == TRUE);
+        paths.push_back(path);
+    }
+
+    realmheart::mana_core::ManaCoresSelector sel;
+    sel.all_wallpaper_paths_ = paths;
+    sel.wallpaper_decode_ready_.assign(4, true);
+    sel.current_wallpaper_index_ = 0;
+    auto* seed_core = make_test_pixbuf(0x11);
+    std::array<GdkPixbuf*, 3> seed_slices = {
+        make_test_pixbuf(0x21), make_test_pixbuf(0x31), make_test_pixbuf(0x41)
+    };
+    sel.set_current_wallpaper(seed_core);
+    sel.set_next_wallpapers(seed_slices);
+    g_object_unref(seed_core);
+    for (auto* slice : seed_slices) g_object_unref(slice);
+    auto* const old_core = sel.current_core_pixbuf_;
+
+    sel.cycle_wallpaper(1);
+
+    // Let the worker finish, then run the idle publication(s) on this thread.
+    // apply_preview_load also posts a prewarm, so alternate until quiescent.
+    for (int round = 0; round < 20; ++round) {
+        realmheart::core::shared_task_executor().wait_for_idle();
+        while (g_main_context_iteration(nullptr, FALSE)) {
+        }
+        if (!sel.pending_navigation_ && sel.current_core_pixbuf_ != old_core) {
+            break;
+        }
+    }
+    realmheart::core::shared_task_executor().wait_for_idle();
+    while (g_main_context_iteration(nullptr, FALSE)) {
+    }
+
+    ASSERT_EQ(sel.current_wallpaper_index_, 1);
+    ASSERT_NE(sel.current_core_pixbuf_, nullptr);
+    EXPECT_NE(sel.current_core_pixbuf_, old_core);
+    EXPECT_FALSE(sel.pending_navigation_);
+    EXPECT_TRUE(sel.wallpaper_decode_ready_[1]);
+
+    GdkPixbuf* tile = sel.current_core_pixbuf_;
+    gboolean finalized = FALSE;
+    g_object_weak_ref(
+        G_OBJECT(tile), &mark_weakly_referenced_finalized, &finalized);
+
+    sel.clear_pixbufs();
+
+    EXPECT_FALSE(finalized)
+        << "core pixbuf finalized after the selector released it: "
+           "the idle handoff did not transfer ownership exactly once";
+
+    auto* lookup = realmheart::mana_core::ThumbnailCache::load_or_create(paths[1], 480);
+    ASSERT_NE(lookup, nullptr);
+    EXPECT_EQ(lookup, tile);
+
+    g_object_weak_unref(
+        G_OBJECT(tile), &mark_weakly_referenced_finalized, &finalized);
+    g_object_unref(lookup);
+
+    std::error_code remove_error;
+    std::filesystem::remove_all(dir, remove_error);
 }

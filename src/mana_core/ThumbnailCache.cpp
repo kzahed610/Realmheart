@@ -46,6 +46,11 @@ constexpr std::uintmax_t kMaxCacheBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaxCacheEntries = 256;
 constexpr std::size_t kDecodedPixelBudget = 8ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaxDecodedCacheEntries = 64;
+// Navigation previews are 480px (core) / 360px (slices). Anything larger is a
+// device-resolution apply cover: retaining one in the decoded cache lets a
+// single ~8 MB pixbuf evict every navigation tile, forcing a full re-decode
+// on the next scroll. Covers are still served from the on-disk cache.
+constexpr std::uint32_t kMaxRetainedDecodedDimension = 1024;
 
 struct PreviewSourceStamp {
     std::uint64_t size = 0;
@@ -274,6 +279,7 @@ void retain_if_source_is_current(
 ) noexcept {
     const auto current_stamp = preview_source_stamp(source);
     if (!current_stamp || !(*current_stamp == key.source_stamp)) return;
+    if (key.target_dimension > kMaxRetainedDecodedDimension) return;
     if (const auto bytes = decoded_pixel_bytes(pixbuf)) {
         decoded_preview_cache().insert(key, pixbuf, *bytes);
     }
