@@ -26,7 +26,7 @@ realmheart::core::ModuleRegistry build_confirmed_module_registry() {
 
     registry.add(ModuleDescriptor{
         "sidebar.right.quick-controls-notifications",
-        "Right sidebar: WiFi, Bluetooth, Keep Awake, Night Light, Gamemode, power-profile cycle, brightness slider, volume slider, notification history/list",
+        "Right sidebar: WiFi, Bluetooth, Keep Awake, Night Light, Gamemode, power-profile cycle, brightness slider, volume slider, microphone slider, notification history/list",
         ModulePhase::Widget,
         {"network", "bluetooth", "idle-inhibit", "night-light", "gamemode", "power-profiles", "brightness", "audio", "notifications"},
         true

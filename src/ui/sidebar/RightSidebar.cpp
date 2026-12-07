@@ -4,6 +4,7 @@
 
 #include "animation/character/CharacterCompositor.hpp"
 #include "ui/sidebar/ConnectivityPanel.hpp"
+#include "ui/sidebar/AudioStreamsPanel.hpp"
 #include "ui/sidebar/NightLightPanel.hpp"
 #include "ui/sidebar/NightLightTileState.hpp"
 #include "ui/sidebar/SidebarPreferences.hpp"
@@ -446,6 +447,8 @@ RightSidebar::~RightSidebar() {
     wifi_panel_.reset();
     bluetooth_panel_.reset();
     night_light_panel_.reset();
+    playback_panel_.reset();
+    microphone_panel_.reset();
     character_compositor_.reset();
     modules_.clear();
     wifi_tile_.reset();
@@ -559,9 +562,11 @@ void RightSidebar::apply_content_layout() {
         .icon_size = layout.slider_icon_size,
         .label_width = layout.slider_label_width,
         .value_width = layout.slider_value_width,
+        .icon_slot_width = layout.slider_icon_slot_width,
     };
     if (brightness_slider_ != nullptr) brightness_slider_->set_layout(slider_layout);
     if (volume_slider_ != nullptr) volume_slider_->set_layout(slider_layout);
+    if (microphone_slider_ != nullptr) microphone_slider_->set_layout(slider_layout);
 
     for (GtkWidget* button : power_profile_buttons_) {
         if (button != nullptr) {
@@ -990,6 +995,8 @@ void RightSidebar::build_quick_controls() {
         [this] {
             if (bluetooth_panel_) bluetooth_panel_->hide();
             if (night_light_panel_) night_light_panel_->hide();
+            if (playback_panel_) playback_panel_->hide();
+            if (microphone_panel_) microphone_panel_->hide();
             if (wifi_panel_) wifi_panel_->toggle();
         }
     );
@@ -1005,6 +1012,8 @@ void RightSidebar::build_quick_controls() {
         [this] {
             if (wifi_panel_) wifi_panel_->hide();
             if (night_light_panel_) night_light_panel_->hide();
+            if (playback_panel_) playback_panel_->hide();
+            if (microphone_panel_) microphone_panel_->hide();
             if (bluetooth_panel_) bluetooth_panel_->toggle();
         }
     );
@@ -1025,6 +1034,8 @@ void RightSidebar::build_quick_controls() {
         [this] {
             if (wifi_panel_) wifi_panel_->hide();
             if (bluetooth_panel_) bluetooth_panel_->hide();
+            if (playback_panel_) playback_panel_->hide();
+            if (microphone_panel_) microphone_panel_->hide();
             if (night_light_panel_) night_light_panel_->toggle();
         }
     );
@@ -1054,6 +1065,8 @@ void RightSidebar::build_quick_controls() {
     night_light_panel_ = std::make_unique<NightLightPanel>(
         content_overlay_, [this] { refresh_controls(); }
     );
+    playback_panel_ = std::make_unique<AudioStreamsPanel>(content_overlay_, false);
+    microphone_panel_ = std::make_unique<AudioStreamsPanel>(content_overlay_, true);
 }
 
 void RightSidebar::build_power_profiles() {
@@ -1122,13 +1135,21 @@ void RightSidebar::install_panel_click_away() {
              )) ||
             (self->night_light_panel_ != nullptr && is_self_or_descendant(
                  picked, self->night_light_panel_->widget()
+             )) ||
+            (self->playback_panel_ != nullptr && is_self_or_descendant(
+                 picked, self->playback_panel_->widget()
+             )) ||
+            (self->microphone_panel_ != nullptr && is_self_or_descendant(
+                 picked, self->microphone_panel_->widget()
              ))) {
             return;
         }
 
-        // These three launchers own their own toggle/switch behaviour. Hiding
+        // These launchers own their own toggle/switch behaviour. Hiding
         // during capture would make clicking the active launcher close and
         // immediately reopen its panel when the button's clicked signal runs.
+        // The volume/microphone slider rows launch their audio panels from
+        // their icon buttons the same way.
         if ((self->wifi_tile_ != nullptr && is_self_or_descendant(
                  picked, self->wifi_tile_->widget()
              )) ||
@@ -1137,6 +1158,12 @@ void RightSidebar::install_panel_click_away() {
              )) ||
             (self->night_light_tile_ != nullptr && is_self_or_descendant(
                  picked, self->night_light_tile_->widget()
+             )) ||
+            (self->volume_slider_ != nullptr && is_self_or_descendant(
+                 picked, self->volume_slider_->get_widget()
+             )) ||
+            (self->microphone_slider_ != nullptr && is_self_or_descendant(
+                 picked, self->microphone_slider_->get_widget()
              ))) {
             return;
         }
@@ -1144,6 +1171,8 @@ void RightSidebar::install_panel_click_away() {
         if (self->wifi_panel_ != nullptr) self->wifi_panel_->hide();
         if (self->bluetooth_panel_ != nullptr) self->bluetooth_panel_->hide();
         if (self->night_light_panel_ != nullptr) self->night_light_panel_->hide();
+        if (self->playback_panel_ != nullptr) self->playback_panel_->hide();
+        if (self->microphone_panel_ != nullptr) self->microphone_panel_->hide();
     }), this);
     gtk_widget_add_controller(frame_->widget(), GTK_EVENT_CONTROLLER(click));
 }
@@ -1193,12 +1222,45 @@ void RightSidebar::populate_modules() {
             if (!mutation.success) return std::optional<double>{};
             return std::optional<double>{mutation.state.volume * 100.0};
         },
-        show_volume_osd_
+        show_volume_osd_,
+        nullptr,
+        [this] {
+            if (wifi_panel_) wifi_panel_->hide();
+            if (bluetooth_panel_) bluetooth_panel_->hide();
+            if (night_light_panel_) night_light_panel_->hide();
+            if (microphone_panel_) microphone_panel_->hide();
+            if (playback_panel_) playback_panel_->toggle();
+        }
     );
     volume_slider_ = volume_widget.get();
     volume_slider_->set_available(false);
     gtk_box_append(GTK_BOX(sliders), volume_widget->get_widget());
     modules_.push_back(std::move(volume_widget));
+
+    auto microphone_widget = std::make_unique<components::SliderWidget>(
+        "Microphone",
+        0,
+        100,
+        0.0,
+        [](double value) {
+            const auto mutation = services::Audio::set_default_source_volume(value / 100.0);
+            if (!mutation.success) return std::optional<double>{};
+            return std::optional<double>{mutation.state.volume * 100.0};
+        },
+        components::SliderWidget::ConfirmedCallback{},
+        nullptr,
+        [this] {
+            if (wifi_panel_) wifi_panel_->hide();
+            if (bluetooth_panel_) bluetooth_panel_->hide();
+            if (night_light_panel_) night_light_panel_->hide();
+            if (playback_panel_) playback_panel_->hide();
+            if (microphone_panel_) microphone_panel_->toggle();
+        }
+    );
+    microphone_slider_ = microphone_widget.get();
+    microphone_slider_->set_available(false);
+    gtk_box_append(GTK_BOX(sliders), microphone_widget->get_widget());
+    modules_.push_back(std::move(microphone_widget));
 
     gtk_box_append(GTK_BOX(slider_section), sliders);
     gtk_box_append(GTK_BOX(container_), slider_section);
@@ -1253,14 +1315,18 @@ void RightSidebar::refresh_controls() {
     const std::uint64_t volume_generation = volume_slider_ != nullptr
         ? volume_slider_->refresh_generation()
         : 0;
+    const std::uint64_t microphone_generation = microphone_slider_ != nullptr
+        ? microphone_slider_->refresh_generation()
+        : 0;
 
     const bool queued = realmheart::core::shared_task_executor().post([
-        state, brightness_generation, volume_generation
+        state, brightness_generation, volume_generation, microphone_generation
     ] {
         std::optional<services::NightLightState> night_light;
         std::optional<std::string> active_profile;
         std::optional<services::BrightnessState> brightness;
         std::optional<services::AudioState> audio;
+        std::optional<services::AudioState> microphone;
         {
             // Serialize sidebar-level service operations while keeping every
             // subprocess off GTK's main thread. Slider generations below reject
@@ -1274,6 +1340,7 @@ void RightSidebar::refresh_controls() {
             active_profile = services::PowerProfiles::current();
             brightness = services::Brightness::read();
             audio = services::Audio::read_default_sink();
+            microphone = services::Audio::read_default_source();
         }
 
         auto* result = new ControlRefreshResult{
@@ -1290,8 +1357,12 @@ void RightSidebar::refresh_controls() {
             .volume_percent = audio
                 ? std::optional<double>{std::clamp(audio->volume * 100.0, 0.0, 100.0)}
                 : std::nullopt,
+            .microphone_percent = microphone
+                ? std::optional<double>{std::clamp(microphone->volume * 100.0, 0.0, 100.0)}
+                : std::nullopt,
             .brightness_generation = brightness_generation,
             .volume_generation = volume_generation,
+            .microphone_generation = microphone_generation,
         };
 
         g_idle_add_full(
@@ -1456,6 +1527,13 @@ gboolean RightSidebar::finish_control_refresh(gpointer raw) {
             owner->volume_slider_->apply_refresh(
                 result->volume_percent,
                 result->volume_generation
+            );
+        }
+
+        if (owner->microphone_slider_ != nullptr) {
+            owner->microphone_slider_->apply_refresh(
+                result->microphone_percent,
+                result->microphone_generation
             );
         }
 

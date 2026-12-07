@@ -84,6 +84,7 @@ set(REALMHEART_RUNTIME_SOURCES
     src/core/ShellCommand.cpp
     src/core/ShellControl.cpp
     src/services/Audio.cpp
+    src/services/AudioStreams.cpp
     src/services/AudioMonitor.cpp
     src/services/Bluetooth.cpp
     src/services/Brightness.cpp
@@ -280,6 +281,7 @@ add_library(realmheart_ui STATIC
     src/ui/sidebar/VerticalRevealClip.cpp
     src/ui/sidebar/ConnectivityPanel.cpp
     src/ui/sidebar/NightLightPanel.cpp
+    src/ui/sidebar/AudioStreamsPanel.cpp
     src/ui/sidebar/RightSidebar.cpp
     src/ui/sidebar/SidebarPreferences.cpp
     src/ui/sidebar/SidebarGeometry.cpp
@@ -1451,6 +1453,9 @@ if(BUILD_TESTING)
 
     add_executable(realmheart_audio_tests tests/AudioTests.cpp src/core/Command.cpp src/services/Audio.cpp)
     realmheart_register_test(realmheart_audio_tests)
+
+    add_executable(realmheart_audio_streams_tests tests/AudioStreamsTests.cpp src/core/Command.cpp src/services/AudioStreams.cpp)
+    realmheart_register_test(realmheart_audio_streams_tests)
 
     add_executable(
         realmheart_audio_monitor_tests
