@@ -28,6 +28,14 @@ public:
         double volume,
         const realmheart::core::CommandOptions& options = {}
     );
+
+    static std::optional<AudioState> read_default_source(
+        const realmheart::core::CommandOptions& options = {}
+    );
+    static AudioMutationResult set_default_source_volume(
+        double volume,
+        const realmheart::core::CommandOptions& options = {}
+    );
 };
 
 } // namespace realmheart::services

@@ -18,6 +18,7 @@ struct SliderLayout {
     int icon_size = 17;
     int label_width = 69;
     int value_width = 34;
+    int icon_slot_width = 38;
 };
 
 class SliderWidget : public BaseWidget {
@@ -31,7 +32,9 @@ public:
         double max,
         double initial,
         Mutator on_change,
-        ConfirmedCallback on_confirmed = {}
+        ConfirmedCallback on_confirmed = {},
+        GtkWidget* icon_override = nullptr,
+        std::function<void()> on_icon_activated = {}
     );
     ~SliderWidget() override;
 
@@ -60,11 +63,13 @@ private:
 
     GtkWidget* box_ = nullptr;
     GtkWidget* icon_ = nullptr;
+    GtkWidget* icon_host_ = nullptr; // button or slot wrapper around icon_
     GtkWidget* name_label_ = nullptr;
     GtkWidget* scale_ = nullptr;
     GtkWidget* value_label_ = nullptr;
     bool updating_ = false;
     bool available_ = true;
+    std::function<void()> on_icon_activated_;
     double pending_value_ = 0.0;
     std::uint64_t pending_generation_ = 0;
     guint debounce_source_ = 0;
