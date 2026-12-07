@@ -1,0 +1,711 @@
+#include "services/companion/SessionBridge.hpp"
+
+#include <gio/gio.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <utility>
+
+namespace realmheart::services::companion {
+namespace {
+
+// --- Production byte transport (GSocket TCP, poll-based reads) ---
+
+class GSocketByteStream final : public ByteStream {
+public:
+    explicit GSocketByteStream(GSocketConnection* connection)
+        : connection_(connection), fd_(g_socket_get_fd(g_socket_connection_get_socket(connection))) {}
+
+    ~GSocketByteStream() override { close(); }
+
+    bool write_all(const std::uint8_t* data, std::size_t len, std::string& error) override {
+        std::size_t sent = 0;
+        while (sent < len) {
+            const ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                error = std::string("send failed: ") + std::strerror(errno);
+                return false;
+            }
+            if (n == 0) {
+                error = "send returned 0";
+                return false;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
+    std::optional<std::vector<std::uint8_t>> read_some(int timeout_ms) override {
+        pollfd pfd{};
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        int ready = 0;
+        do {
+            ready = ::poll(&pfd, 1, timeout_ms);
+        } while (ready < 0 && errno == EINTR);
+        if (ready <= 0) {
+            return std::nullopt; // timeout (poll errors surface via the caller's deadline)
+        }
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            return std::nullopt;
+        }
+        std::vector<std::uint8_t> buffer(65536);
+        const ssize_t n = ::recv(fd_, buffer.data(), buffer.size(), 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return std::nullopt;
+            }
+            return std::vector<std::uint8_t>{}; // read error surfaces as EOF
+        }
+        buffer.resize(static_cast<std::size_t>(n));
+        return buffer;
+    }
+
+    void close() override {
+        if (connection_ != nullptr) {
+            g_object_unref(connection_);
+            connection_ = nullptr;
+            fd_ = -1;
+        }
+    }
+
+private:
+    GSocketConnection* connection_ = nullptr;
+    int fd_ = -1;
+};
+
+std::unique_ptr<ByteStream> make_gsocket_transport(const std::string& host, int port, std::string& error) {
+    GSocketClient* client = g_socket_client_new();
+    g_socket_client_set_timeout(client, 10);
+    GSocketConnectable* address = g_network_address_new(host.c_str(), static_cast<guint>(port));
+    GError* gerror = nullptr;
+    GSocketConnection* connection = g_socket_client_connect(client, address, nullptr, &gerror);
+    g_object_unref(address);
+    g_object_unref(client);
+    if (connection == nullptr) {
+        error = gerror != nullptr ? gerror->message : "socket connect failed";
+        if (gerror != nullptr) {
+            g_error_free(gerror);
+        }
+        return nullptr;
+    }
+    return std::make_unique<GSocketByteStream>(connection);
+}
+
+std::array<std::uint8_t, 4> random_mask() {
+    std::array<std::uint8_t, 4> mask{};
+    for (auto& byte : mask) {
+        byte = static_cast<std::uint8_t>(g_random_int() & 0xFF);
+    }
+    return mask;
+}
+
+bool write_all_transport(ByteStream& transport, const std::string& data, std::string& error) {
+    return transport.write_all(reinterpret_cast<const std::uint8_t*>(data.data()), data.size(), error);
+}
+
+std::string json_string_field(const JsonValue& object, const char* key) {
+    const JsonValue* field = object.find(key);
+    return field != nullptr ? field->as_string() : std::string{};
+}
+
+} // namespace
+
+SessionBridge::SessionBridge(BridgeConfig config, EventCallback callback)
+    : config_(std::move(config)), callback_(std::move(callback)) {}
+
+SessionBridge::~SessionBridge() { disconnect(); }
+
+bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subprotocols, std::string& error) {
+    gchar* program = nullptr;
+    if (config_.hermes_binary.empty()) {
+        program = g_find_program_in_path("hermes");
+    } else {
+        program = g_strdup(config_.hermes_binary.c_str());
+    }
+    if (program == nullptr) {
+        error = "hermes binary not found in PATH";
+        return false;
+    }
+
+    GError* gerror = nullptr;
+    GSubprocess* process = g_subprocess_new(
+        static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+        &gerror, program, "gateway", "attach", "--json", nullptr);
+    g_free(program);
+    if (process == nullptr) {
+        error = gerror != nullptr ? gerror->message : "failed to launch hermes gateway attach";
+        if (gerror != nullptr) {
+            g_error_free(gerror);
+        }
+        return false;
+    }
+
+    struct AttachState {
+        bool done = false;
+        std::string output;
+    };
+    AttachState state;
+    g_subprocess_communicate_utf8_async(
+        process, nullptr, nullptr,
+        [](GObject* source, GAsyncResult* result, gpointer user_data) {
+            auto* proc = G_SUBPROCESS(source);
+            auto* attach_state = static_cast<AttachState*>(user_data);
+            gchar* out = nullptr;
+            gchar* err_text = nullptr;
+            g_subprocess_communicate_utf8_finish(proc, result, &out, &err_text, nullptr);
+            if (out != nullptr) {
+                attach_state->output = out;
+                g_free(out);
+            }
+            if (err_text != nullptr) {
+                g_free(err_text);
+            }
+            attach_state->done = true;
+        },
+        &state);
+
+    GMainContext* context = g_main_context_default();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(config_.attach_timeout_ms);
+    bool timed_out = false;
+    while (!state.done) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   deadline - std::chrono::steady_clock::now())
+                                   .count();
+        if (remaining <= 0) {
+            timed_out = true;
+            g_subprocess_force_exit(process);
+            break;
+        }
+        g_main_context_iteration(context, FALSE);
+        g_poll(nullptr, 0, 10);
+    }
+    g_subprocess_wait(process, nullptr, nullptr);
+    const int exit_status = g_subprocess_get_exit_status(process);
+    g_object_unref(process);
+
+    if (timed_out) {
+        error = "hermes gateway attach timed out";
+        return false;
+    }
+    const auto payload = JsonValue::parse(state.output);
+    if (!payload.has_value() || !payload->is_object()) {
+        error = "gateway attach returned unparseable output (exit " + std::to_string(exit_status) + ")";
+        return false;
+    }
+    if (json_string_field(*payload, "state") != "ready") {
+        std::string detail = json_string_field(*payload, "message");
+        const std::string reason = json_string_field(*payload, "reason_code");
+        if (detail.empty()) {
+            detail = json_string_field(*payload, "state");
+        }
+        if (!reason.empty()) {
+            detail += " (" + reason + ")";
+        }
+        error = "gateway attach refused: " + detail;
+        return false;
+    }
+    url = json_string_field(*payload, "url");
+    if (url.empty()) {
+        error = "gateway attach returned no url";
+        return false;
+    }
+    subprotocols.clear();
+    if (const JsonValue* protocols = payload->find("protocols");
+        protocols != nullptr && protocols->as_array() != nullptr) {
+        for (const JsonValue& item : *protocols->as_array()) {
+            subprotocols.push_back(item.as_string());
+        }
+    }
+    if (subprotocols.empty()) {
+        const std::string protocol = json_string_field(*payload, "protocol");
+        const std::string ticket = json_string_field(*payload, "ticket");
+        if (!protocol.empty()) {
+            subprotocols.push_back(protocol);
+        }
+        if (!ticket.empty()) {
+            subprotocols.push_back("hermes-gateway-ticket." + ticket);
+        }
+    }
+    return true;
+}
+
+bool SessionBridge::resolve_endpoint(std::string& url, std::vector<std::string>& subprotocols,
+                                     std::string& error) {
+    if (!config_.ws_url_override.empty()) {
+        url = config_.ws_url_override;
+        subprotocols = config_.subprotocols_override;
+        return true;
+    }
+    return run_attach(url, subprotocols, error);
+}
+
+bool SessionBridge::connect(std::string& error) {
+    disconnect();
+    transport_dead_ = false;
+
+    std::string url;
+    std::vector<std::string> subprotocols;
+    if (!resolve_endpoint(url, subprotocols, error)) {
+        last_error_ = error;
+        return false;
+    }
+    const auto parsed_url = parse_ws_url(url);
+    if (!parsed_url.has_value()) {
+        error = "unparseable gateway url: " + url;
+        last_error_ = error;
+        return false;
+    }
+    if (parsed_url->secure) {
+        error = "wss gateway endpoints are not supported (loopback ws only in v1)";
+        last_error_ = error;
+        return false;
+    }
+
+    if (config_.transport_factory) {
+        transport_ = config_.transport_factory(parsed_url->host, parsed_url->port, error);
+    } else {
+        transport_ = make_gsocket_transport(parsed_url->host, parsed_url->port, error);
+    }
+    if (!transport_) {
+        last_error_ = error;
+        return false;
+    }
+
+    if (!dial_and_handshake(*parsed_url, subprotocols, error)) {
+        last_error_ = error;
+        disconnect();
+        return false;
+    }
+    handshake_done_ = true;
+
+    // The gateway's first frame is the gateway.ready event; consume it (and
+    // anything dispatched ahead of it) before declaring connected.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(config_.rpc_timeout_ms);
+    while (!saw_ready_ && std::chrono::steady_clock::now() < deadline) {
+        std::string message;
+        if (!read_message(100, message)) {
+            if (transport_dead_) {
+                break;
+            }
+            continue;
+        }
+        dispatch_message(message);
+    }
+    if (!saw_ready_) {
+        error = transport_dead_ ? last_error_ : "gateway.ready frame not received";
+        last_error_ = error;
+        disconnect();
+        return false;
+    }
+    return true;
+}
+
+bool SessionBridge::dial_and_handshake(const WsUrl& url, const std::vector<std::string>& subprotocols,
+                                       std::string& error) {
+    std::array<std::uint8_t, 16> nonce{};
+    for (auto& byte : nonce) {
+        byte = static_cast<std::uint8_t>(g_random_int() & 0xFF);
+    }
+    const std::string key = websocket_key_from_bytes(nonce);
+
+    HandshakeRequestInput input;
+    input.host = url.host;
+    input.port = url.port;
+    input.path = url.path;
+    input.subprotocols = subprotocols;
+    input.key_base64 = key;
+    if (!write_all_transport(*transport_, build_handshake_request(input), error)) {
+        return false;
+    }
+
+    std::string buffer;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(config_.rpc_timeout_ms);
+    while (buffer.find("\r\n\r\n") == std::string::npos) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            error = "handshake timed out";
+            return false;
+        }
+        const auto chunk = transport_->read_some(250);
+        if (!chunk.has_value()) {
+            continue;
+        }
+        if (chunk->empty()) {
+            error = "transport closed during handshake";
+            return false;
+        }
+        buffer.append(reinterpret_cast<const char*>(chunk->data()), chunk->size());
+        if (buffer.size() > 65536) {
+            error = "handshake response too large";
+            return false;
+        }
+    }
+
+    const HandshakeResponse response = parse_handshake_response(buffer);
+    if (!response.upgrade_ok) {
+        error = "handshake refused (status " + std::to_string(response.status) + ")";
+        return false;
+    }
+    if (!response.accept.empty() && response.accept != websocket_accept_key(key)) {
+        error = "handshake accept mismatch";
+        return false;
+    }
+    if (response.header_bytes < buffer.size()) {
+        decoder_.feed(reinterpret_cast<const std::uint8_t*>(buffer.data()) + response.header_bytes,
+                      buffer.size() - response.header_bytes);
+    }
+    return true;
+}
+
+void SessionBridge::disconnect() {
+    if (transport_) {
+        transport_->close();
+        transport_.reset();
+    }
+    decoder_ = WsDecoder{};
+    assembler_ = WsMessageAssembler{};
+    handshake_done_ = false;
+    saw_ready_ = false;
+    transport_dead_ = false;
+    outstanding_token_.clear();
+    outstanding_admission_.clear();
+    session_id_.clear();
+    next_rpc_id_ = 1;
+}
+
+bool SessionBridge::send_text_frame(const std::string& text, std::string& error) {
+    if (!transport_) {
+        error = "not connected";
+        return false;
+    }
+    const auto frame = encode_ws_frame(true, kWsText, std::string_view(text), random_mask());
+    return transport_->write_all(frame.data(), frame.size(), error);
+}
+
+bool SessionBridge::read_message(int timeout_ms, std::string& out) {
+    if (!transport_ || transport_dead_) {
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (decoder_.error()) {
+            last_error_ = decoder_.error_message();
+            transport_dead_ = true;
+            return false;
+        }
+        while (auto frame = decoder_.next_frame()) {
+            if (frame->opcode == kWsPing) {
+                std::string error;
+                const auto pong = encode_ws_frame(true, kWsPong, frame->payload.data(),
+                                                  frame->payload.size(), random_mask());
+                transport_->write_all(pong.data(), pong.size(), error);
+                continue;
+            }
+            if (frame->opcode == kWsPong) {
+                continue;
+            }
+            if (frame->opcode == kWsClose) {
+                last_error_ = "gateway closed the connection";
+                transport_dead_ = true;
+                return false;
+            }
+            if (auto message = assembler_.feed(*frame)) {
+                out.assign(message->payload.begin(), message->payload.end());
+                return true;
+            }
+        }
+        const long long remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        deadline - std::chrono::steady_clock::now())
+                                        .count();
+        if (remaining <= 0) {
+            break;
+        }
+        const auto chunk = transport_->read_some(static_cast<int>(std::min<long long>(remaining, 100)));
+        if (!chunk.has_value()) {
+            continue;
+        }
+        if (chunk->empty()) {
+            last_error_ = "transport closed by peer";
+            transport_dead_ = true;
+            return false;
+        }
+        decoder_.feed(chunk->data(), chunk->size());
+    }
+    return false;
+}
+
+void SessionBridge::dispatch_message(const std::string& text) {
+    const auto parsed = parse_rpc_message(text);
+    if (!parsed.has_value()) {
+        return;
+    }
+    if (parsed->is_response) {
+        return; // stray responses outside rpc_call's wait are dropped (single-flight calls)
+    }
+    if (parsed->method == "event") {
+        handle_event_frame(*parsed);
+    }
+}
+
+void SessionBridge::handle_event_frame(const RpcMessage& message) {
+    const JsonValue& params = message.params;
+    const std::string type = json_string_field(params, "type");
+    const JsonValue* payload =
+        params.is_object() ? params.find("payload") : nullptr;
+    const JsonValue empty;
+    const JsonValue& body = payload != nullptr ? *payload : empty;
+
+    if (type == "gateway.ready") {
+        saw_ready_ = true;
+        return;
+    }
+    if (type == "message.delta") {
+        const JsonValue* text = body.is_object() ? body.find("text") : nullptr;
+        if (text == nullptr || !text->is_string()) {
+            return; // null text = segment boundary; nothing to render as a delta
+        }
+        if (callback_) {
+            BridgeEvent event;
+            event.kind = BridgeEvent::Kind::ReplyDelta;
+            event.core_token = outstanding_token_;
+            event.text = text->as_string();
+            callback_(event);
+        }
+        return;
+    }
+    if (type == "message.complete") {
+        BridgeEvent event;
+        event.kind = BridgeEvent::Kind::ReplyCompleted;
+        event.core_token = outstanding_token_;
+        if (const JsonValue* text = body.is_object() ? body.find("text") : nullptr) {
+            event.text = text->is_string() ? text->as_string() : text->dump();
+        }
+        event.status = json_string_field(body, "status");
+        if (event.status.empty()) {
+            event.status = "complete";
+        }
+        if (const JsonValue* usage = body.is_object() ? body.find("usage") : nullptr;
+            usage != nullptr && usage->is_object()) {
+            if (const JsonValue* compressions = usage->find("compressions")) {
+                event.compressions = compressions->as_int(-1);
+            } else if (const JsonValue* count = usage->find("compression_count")) {
+                event.compressions = count->as_int(-1);
+            }
+        }
+        outstanding_token_.clear();
+        outstanding_admission_.clear();
+        if (callback_) {
+            callback_(event);
+        }
+        return;
+    }
+    if (type == "session.usage") {
+        BridgeEvent event;
+        event.kind = BridgeEvent::Kind::UsageTick;
+        event.core_token = outstanding_token_;
+        if (const JsonValue* usage = body.is_object() ? body.find("usage") : nullptr;
+            usage != nullptr && usage->is_object()) {
+            if (const JsonValue* compressions = usage->find("compressions")) {
+                event.compressions = compressions->as_int(-1);
+            }
+        }
+        if (event.compressions < 0) {
+            if (const JsonValue* count = body.is_object() ? body.find("compression_count") : nullptr) {
+                event.compressions = count->as_int(-1);
+            }
+        }
+        if (callback_) {
+            callback_(event);
+        }
+        return;
+    }
+    // message.interim / reasoning.* / tool.* etc.: surface concern (Phase 3), dropped here.
+}
+
+bool SessionBridge::pump(int timeout_ms) {
+    if (!transport_) {
+        return false;
+    }
+    std::string message;
+    if (read_message(timeout_ms, message)) {
+        dispatch_message(message);
+    }
+    return !transport_dead_;
+}
+
+std::optional<JsonValue> SessionBridge::rpc_call(const std::string& method, JsonValue params,
+                                                 std::string& error) {
+    const long long id = next_rpc_id_++;
+    if (!send_text_frame(build_rpc_request(id, method, std::move(params)), error)) {
+        last_error_ = error;
+        return std::nullopt;
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(config_.rpc_timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::string text;
+        if (!read_message(100, text)) {
+            if (transport_dead_) {
+                error = last_error_;
+                return std::nullopt;
+            }
+            continue;
+        }
+        const auto parsed = parse_rpc_message(text);
+        if (!parsed.has_value()) {
+            continue;
+        }
+        if (parsed->is_response && parsed->has_id && parsed->id == id) {
+            if (parsed->has_error) {
+                error = "rpc error " + std::to_string(parsed->error_code) + ": " + parsed->error_message;
+                last_error_ = error;
+                return std::nullopt;
+            }
+            return parsed->result;
+        }
+        dispatch_message(text);
+    }
+    error = "rpc timeout: " + method;
+    last_error_ = error;
+    return std::nullopt;
+}
+
+bool SessionBridge::bind_session(std::string& error) {
+    if (!connected()) {
+        error = "not connected";
+        return false;
+    }
+    JsonValue::Object params;
+    params.emplace_back("request_id", JsonValue("companion-create-" + std::to_string(next_rpc_id_)));
+    params.emplace_back("source", JsonValue("cli"));
+    params.emplace_back("title", JsonValue(config_.session_title));
+    params.emplace_back("hidden", JsonValue(true));
+    const auto result = rpc_call("session.create", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        return false;
+    }
+    const std::string id = json_string_field(*result, "session_id");
+    if (id.empty()) {
+        error = "session.create returned no session_id";
+        last_error_ = error;
+        return false;
+    }
+    session_id_ = id;
+    outstanding_token_.clear();
+    outstanding_admission_.clear();
+    return true;
+}
+
+SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
+    const std::string& core_token, const std::string& text, const std::string& api_text, bool hidden_display,
+    const std::vector<std::pair<std::string, std::string>>& attachments) {
+    SubmitOutcome outcome;
+    if (!connected() || session_id_.empty()) {
+        outcome.error = "no bound session";
+        last_error_ = outcome.error;
+        return outcome;
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    params.emplace_back("text", JsonValue(text));
+    params.emplace_back("submission_id", JsonValue(core_token));
+    if (!api_text.empty()) {
+        params.emplace_back("api_text", JsonValue(api_text));
+    }
+    if (hidden_display) {
+        params.emplace_back("display_kind", JsonValue("hidden"));
+    }
+    if (!attachments.empty()) {
+        JsonValue::Array items;
+        for (const auto& [path, mime] : attachments) {
+            JsonValue::Object item;
+            item.emplace_back("path", JsonValue(path));
+            item.emplace_back("mime", JsonValue(mime));
+            items.push_back(JsonValue(std::move(item)));
+        }
+        params.emplace_back("attachments", JsonValue(std::move(items)));
+    }
+
+    const auto result = rpc_call("prompt.submit", JsonValue(std::move(params)), outcome.error);
+    if (!result.has_value()) {
+        return outcome;
+    }
+    outcome.ok = true;
+    outcome.admission_id = json_string_field(*result, "admission_id");
+    outstanding_token_ = core_token;
+    outstanding_admission_ = outcome.admission_id;
+    return outcome;
+}
+
+bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& error) {
+    if (!connected() || session_id_.empty()) {
+        error = "no bound session";
+        return false;
+    }
+    if (admission_id.empty()) {
+        error = "no admission_id to cancel";
+        return false;
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    params.emplace_back("admission_id", JsonValue(admission_id));
+    const auto result = rpc_call("prompt.cancel", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        return false;
+    }
+    if (admission_id == outstanding_admission_) {
+        outstanding_token_.clear();
+        outstanding_admission_.clear();
+    }
+    return true;
+}
+
+std::pair<std::string, std::string> SessionBridge::attach_image_bytes(const std::string& base64_data,
+                                                                      const std::string& ext,
+                                                                      std::string& error) {
+    if (!connected() || session_id_.empty()) {
+        error = "no bound session";
+        return {};
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    params.emplace_back("content_base64", JsonValue(base64_data));
+    params.emplace_back("ext", JsonValue(ext));
+    const auto result = rpc_call("image.attach_bytes", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        return {};
+    }
+    return {json_string_field(*result, "path"), json_string_field(*result, "mime")};
+}
+
+std::optional<long long> SessionBridge::session_compression_count(std::string& error) {
+    if (!connected() || session_id_.empty()) {
+        error = "no bound session";
+        return std::nullopt;
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    const auto result = rpc_call("session.stats", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        return std::nullopt;
+    }
+    const JsonValue* count = result->find("compression_count");
+    if (count == nullptr || !count->is_number()) {
+        error = "session.stats returned no compression_count";
+        last_error_ = error;
+        return std::nullopt;
+    }
+    return count->as_int(0);
+}
+
+} // namespace realmheart::services::companion

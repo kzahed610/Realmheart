@@ -38,6 +38,7 @@ public:
     [[nodiscard]] bool is_object() const { return std::holds_alternative<Object>(storage_); }
 
     [[nodiscard]] const JsonValue* find(std::string_view key) const;
+    [[nodiscard]] const Array* as_array() const;
     [[nodiscard]] std::string as_string(std::string_view fallback = "") const;
     [[nodiscard]] double as_number(double fallback = 0.0) const;
     [[nodiscard]] long long as_int(long long fallback = 0) const;
@@ -132,6 +133,17 @@ struct HandshakeResponse {
 };
 
 HandshakeResponse parse_handshake_response(std::string_view response);
+
+// --- URL parsing (loopback gateway endpoints) ---
+
+struct WsUrl {
+    std::string host;
+    int port = 0;
+    std::string path = "/";
+    bool secure = false; // wss:// — rejected by the bridge v1 (loopback ws only)
+};
+
+std::optional<WsUrl> parse_ws_url(std::string_view url);
 
 // --- JSON-RPC / control-socket envelopes ---
 

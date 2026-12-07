@@ -1,0 +1,129 @@
+#pragma once
+
+#include "services/companion/GatewayProtocol.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace realmheart::services::companion {
+
+// Byte transport under the WebSocket layer. Production uses a GSocket TCP
+// connection; tests inject a socketpair end owned by a fake gateway.
+class ByteStream {
+public:
+    virtual ~ByteStream() = default;
+    virtual bool write_all(const std::uint8_t* data, std::size_t len, std::string& error) = 0;
+    // nullopt = timeout (no data); empty vector = EOF; otherwise the bytes read.
+    virtual std::optional<std::vector<std::uint8_t>> read_some(int timeout_ms) = 0;
+    virtual void close() = 0;
+};
+
+using ByteStreamFactory =
+    std::function<std::unique_ptr<ByteStream>(const std::string& host, int port, std::string& error)>;
+
+struct BridgeConfig {
+    std::string hermes_binary; // empty = resolve "hermes" from PATH at connect time
+    std::string session_title = "Widget Companion";
+    int rpc_timeout_ms = 30000;
+    int attach_timeout_ms = 10000;
+    // Test/explicit endpoint: when set, the attach subprocess is skipped and
+    // the bridge dials this URL with these subprotocols directly.
+    std::string ws_url_override;
+    std::vector<std::string> subprotocols_override;
+    ByteStreamFactory transport_factory; // null = production GSocket transport
+};
+
+struct BridgeEvent {
+    enum class Kind {
+        ReplyDelta,
+        ReplyCompleted,
+        UsageTick,
+    };
+
+    Kind kind = Kind::ReplyDelta;
+    std::string core_token; // BehaviourCore turn token this event belongs to ("" if none outstanding)
+    std::string text;       // delta/completed reply text
+    std::string status;     // completed: turn status (complete/error/interrupted)
+    long long compressions = -1; // usage tick / completed usage when present
+};
+
+// SessionBridge: persistent canonical-gateway WS client for the one pinned
+// companion session (Architecture §4). Endpoint + single-use ticket come
+// from one `hermes gateway attach --json` invocation per (re)connect —
+// never per message. All calls are synchronous-with-timeout over pump();
+// the Phase 3 controller drives pump() from its IO source/watch.
+class SessionBridge {
+public:
+    using EventCallback = std::function<void(const BridgeEvent&)>;
+
+    SessionBridge(BridgeConfig config, EventCallback callback);
+    ~SessionBridge();
+
+    SessionBridge(const SessionBridge&) = delete;
+    SessionBridge& operator=(const SessionBridge&) = delete;
+
+    bool connect(std::string& error);
+    void disconnect();
+    [[nodiscard]] bool connected() const { return transport_ != nullptr && handshake_done_; }
+
+    // Drive IO once: read available frames with the given budget and dispatch
+    // responses/events. Returns false when the transport closed or faulted.
+    bool pump(int timeout_ms);
+
+    bool bind_session(std::string& error); // create hidden titled session; stores session_id
+    [[nodiscard]] const std::string& session_id() const { return session_id_; }
+
+    struct SubmitOutcome {
+        bool ok = false;
+        std::string admission_id;
+        std::string error;
+    };
+
+    // submission_id sent to the gateway is the BehaviourCore turn token, so
+    // gateway events map back to core turns without a side table.
+    SubmitOutcome submit_prompt(const std::string& core_token, const std::string& text,
+                                const std::string& api_text, bool hidden_display,
+                                const std::vector<std::pair<std::string, std::string>>& attachments);
+    bool cancel_prompt(const std::string& admission_id, std::string& error);
+    std::pair<std::string, std::string> attach_image_bytes(const std::string& base64_data,
+                                                           const std::string& ext, std::string& error);
+    std::optional<long long> session_compression_count(std::string& error);
+
+    [[nodiscard]] const std::string& last_error() const { return last_error_; }
+
+private:
+    bool resolve_endpoint(std::string& url, std::vector<std::string>& subprotocols, std::string& error);
+    bool run_attach(std::string& url, std::vector<std::string>& subprotocols, std::string& error);
+    bool dial_and_handshake(const WsUrl& url, const std::vector<std::string>& subprotocols,
+                            std::string& error);
+    bool send_text_frame(const std::string& text, std::string& error);
+    // Read one complete text message, pumping control frames internally.
+    // Returns false on timeout/EOF/error (error_out distinguishes EOF/error from timeout via last_error_).
+    bool read_message(int timeout_ms, std::string& out);
+    void dispatch_message(const std::string& text);
+    void handle_event_frame(const RpcMessage& message);
+    std::optional<JsonValue> rpc_call(const std::string& method, JsonValue params, std::string& error);
+
+    BridgeConfig config_;
+    EventCallback callback_;
+
+    std::unique_ptr<ByteStream> transport_;
+    WsDecoder decoder_;
+    WsMessageAssembler assembler_;
+    bool handshake_done_ = false;
+    bool saw_ready_ = false;
+
+    long long next_rpc_id_ = 1;
+    bool transport_dead_ = false;
+    std::string session_id_;
+    std::string outstanding_token_;
+    std::string outstanding_admission_;
+    std::string last_error_;
+};
+
+} // namespace realmheart::services::companion

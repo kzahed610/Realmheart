@@ -1,0 +1,489 @@
+#include "services/companion/SessionBridge.hpp"
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace realmheart::services::companion;
+
+int g_checks = 0;
+
+void require(bool condition, const std::string& message) {
+    ++g_checks;
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        std::exit(1);
+    }
+}
+
+// --- Test byte stream over a plain fd ---
+
+class FdByteStream final : public ByteStream {
+public:
+    explicit FdByteStream(int fd) : fd_(fd) {}
+    ~FdByteStream() override { close(); }
+
+    bool write_all(const std::uint8_t* data, std::size_t len, std::string& error) override {
+        std::size_t sent = 0;
+        while (sent < len) {
+            const ssize_t n = ::write(fd_, data + sent, len - sent);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                error = std::strerror(errno);
+                return false;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
+    std::optional<std::vector<std::uint8_t>> read_some(int timeout_ms) override {
+        pollfd pfd{};
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        int ready = 0;
+        do {
+            ready = ::poll(&pfd, 1, timeout_ms);
+        } while (ready < 0 && errno == EINTR);
+        if (ready <= 0) {
+            return std::nullopt;
+        }
+        std::vector<std::uint8_t> buffer(65536);
+        const ssize_t n = ::read(fd_, buffer.data(), buffer.size());
+        if (n < 0) {
+            return std::nullopt;
+        }
+        buffer.resize(static_cast<std::size_t>(n));
+        return buffer;
+    }
+
+    void close() override {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+private:
+    int fd_ = -1;
+};
+
+bool write_all_fd(int fd, const std::string& data) {
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + sent, data.size() - sent);
+        if (n <= 0) {
+            return false;
+        }
+        sent += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::string read_until(int fd, const std::string& marker) {
+    std::string buffer;
+    char chunk[4096];
+    while (buffer.find(marker) == std::string::npos) {
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n <= 0) {
+            break;
+        }
+        buffer.append(chunk, static_cast<std::size_t>(n));
+    }
+    return buffer;
+}
+
+std::string header_value(const std::string& headers, const std::string& name) {
+    const std::string needle = name + ": ";
+    const std::size_t pos = headers.find(needle);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    const std::size_t begin = pos + needle.size();
+    const std::size_t end = headers.find("\r\n", begin);
+    return headers.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+}
+
+struct RecordedRequest {
+    std::string method;
+    JsonValue params;
+};
+
+// Scripted fake gateway on the other end of a socketpair: performs the WS
+// handshake for real (accept computed from the client's key), sends
+// gateway.ready, then answers RPCs from a small script.
+class FakeGateway {
+public:
+    explicit FakeGateway(int fd) : fd_(fd) {}
+    ~FakeGateway() {
+        stop_ = true;
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    void start() { thread_ = std::thread([this]() { run(); }); }
+
+    std::vector<RecordedRequest> requests() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return requests_;
+    }
+
+    std::optional<RecordedRequest> find(const std::string& method) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& request : requests_) {
+            if (request.method == method) {
+                return request;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::function<void(FakeGateway&)> on_submit; // runs after the submit response is sent
+
+    void send_text(const std::string& payload) {
+        const auto frame = encode_ws_frame(true, kWsText, std::string_view(payload), std::nullopt);
+        std::string error;
+        const std::size_t len = frame.size();
+        std::size_t sent = 0;
+        while (sent < len) {
+            const ssize_t n = ::write(fd_, frame.data() + sent, len - sent);
+            if (n <= 0) {
+                return;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        (void)error;
+    }
+
+    void send_event(const std::string& type, const JsonValue& payload) {
+        JsonValue::Object params;
+        params.emplace_back("type", JsonValue(type));
+        params.emplace_back("payload", payload);
+        params.emplace_back("session_id", JsonValue("local-fake-session-1"));
+        params.emplace_back("seq", JsonValue(1));
+        JsonValue::Object root;
+        root.emplace_back("jsonrpc", JsonValue("2.0"));
+        root.emplace_back("method", JsonValue("event"));
+        root.emplace_back("params", JsonValue(std::move(params)));
+        send_text(JsonValue(std::move(root)).dump());
+    }
+
+private:
+    static JsonValue object_of(std::initializer_list<std::pair<std::string, JsonValue>> items) {
+        JsonValue::Object object;
+        for (auto& item : items) {
+            object.push_back(std::move(item));
+        }
+        return JsonValue(std::move(object));
+    }
+
+    void respond(long long id, JsonValue result) {
+        JsonValue::Object root;
+        root.emplace_back("jsonrpc", JsonValue("2.0"));
+        root.emplace_back("id", JsonValue(id));
+        root.emplace_back("result", std::move(result));
+        send_text(JsonValue(std::move(root)).dump());
+    }
+
+    void respond_error(long long id, long long code, const std::string& message) {
+        JsonValue::Object root;
+        root.emplace_back("jsonrpc", JsonValue("2.0"));
+        root.emplace_back("id", JsonValue(id));
+        root.emplace_back("error",
+                          object_of({{"code", JsonValue(code)}, {"message", JsonValue(message)}}));
+        send_text(JsonValue(std::move(root)).dump());
+    }
+
+    void run() {
+        const std::string request = read_until(fd_, "\r\n\r\n");
+        const std::string key = header_value(request, "Sec-WebSocket-Key");
+        const std::string accept = websocket_accept_key(key);
+        const std::string response =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " +
+            accept +
+            "\r\n"
+            "Sec-WebSocket-Protocol: hermes-gateway-v1\r\n"
+            "\r\n";
+        if (!write_all_fd(fd_, response)) {
+            return;
+        }
+        send_event("gateway.ready",
+                   object_of({{"skin", JsonValue(JsonValue::Object{})},
+                              {"change_events", JsonValue(true)},
+                              {"heartbeat", JsonValue(true)},
+                              {"replay_epoch", JsonValue("test-epoch")}}));
+
+        WsDecoder decoder;
+        while (!stop_) {
+            pollfd pfd{};
+            pfd.fd = fd_;
+            pfd.events = POLLIN;
+            const int ready = ::poll(&pfd, 1, 100);
+            if (ready <= 0) {
+                continue;
+            }
+            char chunk[65536];
+            const ssize_t n = ::read(fd_, chunk, sizeof(chunk));
+            if (n <= 0) {
+                return;
+            }
+            decoder.feed(reinterpret_cast<const std::uint8_t*>(chunk), static_cast<std::size_t>(n));
+            while (auto frame = decoder.next_frame()) {
+                if (frame->opcode == kWsPing) {
+                    const auto pong = encode_ws_frame(true, kWsPong, frame->payload.data(),
+                                                      frame->payload.size(), std::nullopt);
+                    write_all_fd(fd_, std::string(pong.begin(), pong.end()));
+                    continue;
+                }
+                if (frame->opcode != kWsText) {
+                    continue;
+                }
+                const std::string text(frame->payload.begin(), frame->payload.end());
+                const auto parsed = parse_rpc_message(text);
+                if (!parsed.has_value() || parsed->is_response) {
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    requests_.push_back(RecordedRequest{parsed->method, parsed->params});
+                }
+                handle(parsed->method, parsed->id, parsed->params);
+            }
+        }
+    }
+
+    void handle(const std::string& method, long long id, const JsonValue& params) {
+        (void)params;
+        if (method == "ping") {
+            respond(id, object_of({{"pong", JsonValue(true)}}));
+        } else if (method == "session.create") {
+            respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
+                                   {"revision", JsonValue(0)},
+                                   {"execution_generation", JsonValue(0)}}));
+        } else if (method == "prompt.submit") {
+            respond(id, object_of({{"admission_id", JsonValue("adm-1")},
+                                   {"status", JsonValue("started")}}));
+            if (on_submit) {
+                on_submit(*this);
+            } else {
+                send_event("message.delta", object_of({{"text", JsonValue("Hel")}}));
+                send_event("message.delta", object_of({{"text", JsonValue("lo")}}));
+                send_event("message.complete",
+                           object_of({{"text", JsonValue("Hello")}, {"status", JsonValue("complete")}}));
+            }
+        } else if (method == "prompt.cancel") {
+            respond(id, object_of({{"status", JsonValue("terminal")}}));
+        } else if (method == "session.stats") {
+            respond(id, object_of({{"compression_count", JsonValue(2)}, {"api_calls", JsonValue(5)}}));
+        } else if (method == "image.attach_bytes") {
+            respond(id, object_of({{"path", JsonValue("/fake/cache/images/upload.png")},
+                                   {"mime", JsonValue("image/png")},
+                                   {"attached", JsonValue(true)}}));
+        } else {
+            respond_error(id, 4001, "unknown_method");
+        }
+    }
+
+    int fd_ = -1;
+    std::atomic<bool> stop_ = false;
+    std::thread thread_;
+    std::mutex mutex_;
+    std::vector<RecordedRequest> requests_;
+};
+
+struct Rig {
+    int bridge_fd = -1;
+    int server_fd = -1;
+    FakeGateway* gateway = nullptr;
+    std::vector<BridgeEvent> events;
+    SessionBridge bridge;
+
+    Rig()
+        : bridge(make_config(), [this](const BridgeEvent& event) { events.push_back(event); }) {
+        int fds[2];
+        require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair created");
+        bridge_fd = fds[0];
+        server_fd = fds[1];
+        gateway = new FakeGateway(server_fd);
+        server_fd = -1; // owned by the gateway now
+        gateway->start();
+    }
+
+    ~Rig() {
+        delete gateway;
+        if (bridge_fd >= 0) {
+            ::close(bridge_fd);
+        }
+    }
+
+    BridgeConfig make_config() {
+        BridgeConfig config;
+        config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+        config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+        config.rpc_timeout_ms = 5000;
+        config.transport_factory = [this](const std::string&, int, std::string&) {
+            const int fd = bridge_fd;
+            bridge_fd = -1;
+            return std::unique_ptr<ByteStream>(new FdByteStream(fd));
+        };
+        return config;
+    }
+
+    bool pump_until_completed(int max_pumps = 200) {
+        for (int i = 0; i < max_pumps; ++i) {
+            bridge.pump(50);
+            for (const auto& event : events) {
+                if (event.kind == BridgeEvent::Kind::ReplyCompleted) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+void test_connect_and_bind() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect against fake gateway: " + error);
+    require(rig.bridge.connected(), "bridge reports connected after ready frame");
+    require(rig.bridge.bind_session(error), "bind pinned session: " + error);
+    require(rig.bridge.session_id() == "local-fake-session-1", "session id stored");
+    const auto create = rig.gateway->find("session.create");
+    require(create.has_value(), "session.create recorded");
+    require(create.has_value() && create->params.find("hidden") != nullptr &&
+                create->params.find("hidden")->as_bool(),
+            "session created hidden");
+    require(create.has_value() && create->params.find("title") != nullptr &&
+                create->params.find("title")->as_string() == "Widget Companion",
+            "session titled Widget Companion");
+}
+
+void test_submit_stream_and_complete() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+
+    const auto outcome = rig.bridge.submit_prompt("turn-1", "hello", "", false, {});
+    require(outcome.ok, "submit accepted: " + outcome.error);
+    require(outcome.admission_id == "adm-1", "admission id captured from receipt");
+
+    require(rig.pump_until_completed(), "delta/complete events pumped");
+    require(rig.events.size() == 3, "two deltas and one completion");
+    require(rig.events[0].kind == BridgeEvent::Kind::ReplyDelta && rig.events[0].text == "Hel",
+            "first delta mapped");
+    require(rig.events[1].text == "lo", "second delta mapped");
+    const BridgeEvent& done = rig.events[2];
+    require(done.kind == BridgeEvent::Kind::ReplyCompleted && done.text == "Hello",
+            "completion text mapped");
+    require(done.status == "complete", "completion status mapped");
+    require(done.core_token == "turn-1", "completion carries the core turn token");
+
+    const auto submit = rig.gateway->find("prompt.submit");
+    require(submit.has_value() && submit->params.find("submission_id") != nullptr &&
+                submit->params.find("submission_id")->as_string() == "turn-1",
+            "core token sent as submission_id");
+    require(submit.has_value() && submit->params.find("session_id") != nullptr &&
+                submit->params.find("session_id")->as_string() == "local-fake-session-1",
+            "submit targets the bound session");
+}
+
+void test_hidden_submit_shape() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    const auto outcome =
+        rig.bridge.submit_prompt("turn-9", "visible text", "hidden instructions", true, {});
+    require(outcome.ok, "hidden submit accepted: " + outcome.error);
+    const auto submit = rig.gateway->find("prompt.submit");
+    require(submit.has_value() && submit->params.find("display_kind") != nullptr &&
+                submit->params.find("display_kind")->as_string() == "hidden",
+            "hidden display kind sent");
+    require(submit.has_value() && submit->params.find("api_text") != nullptr &&
+                submit->params.find("api_text")->as_string() == "hidden instructions",
+            "api_text sent separately from text");
+}
+
+void test_cancel_and_stats_and_attach() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+
+    const auto outcome = rig.bridge.submit_prompt("turn-1", "hello", "", false, {});
+    require(outcome.ok, "submit accepted");
+    require(rig.bridge.cancel_prompt(outcome.admission_id, error), "cancel accepted: " + error);
+    const auto cancel = rig.gateway->find("prompt.cancel");
+    require(cancel.has_value() && cancel->params.find("admission_id") != nullptr &&
+                cancel->params.find("admission_id")->as_string() == "adm-1",
+            "cancel targets the admission");
+
+    const auto path_mime = rig.bridge.attach_image_bytes("aGVsbG8=", "png", error);
+    require(path_mime.first == "/fake/cache/images/upload.png" && path_mime.second == "image/png",
+            "attach_bytes returns staged path/mime: " + error);
+
+    const auto count = rig.bridge.session_compression_count(error);
+    require(count.has_value() && *count == 2, "compression_count read from session.stats");
+}
+
+void test_submit_before_bind_fails_cleanly() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    const auto outcome = rig.bridge.submit_prompt("turn-1", "hello", "", false, {});
+    require(!outcome.ok && !outcome.error.empty(), "submit without bound session refused locally");
+}
+
+void test_connect_failure_is_honest() {
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1"};
+    config.transport_factory = [](const std::string&, int, std::string& error) {
+        error = "dial refused (test)";
+        return std::unique_ptr<ByteStream>(nullptr);
+    };
+    SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+    std::string error;
+    require(!bridge.connect(error), "connect fails when transport factory fails");
+    require(!error.empty(), "connect failure carries a reason");
+    require(!bridge.connected(), "bridge not connected after failure");
+}
+
+} // namespace
+
+int main() {
+    test_connect_and_bind();
+    test_submit_stream_and_complete();
+    test_hidden_submit_shape();
+    test_cancel_and_stats_and_attach();
+    test_submit_before_bind_fails_cleanly();
+    test_connect_failure_is_honest();
+
+    std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
+    return 0;
+}

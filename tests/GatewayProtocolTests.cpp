@@ -176,6 +176,21 @@ void test_handshake_helpers() {
     require(!refused.upgrade_ok && refused.status == 200, "non-101 response refused");
 }
 
+void test_ws_url_parsing() {
+    const auto full = parse_ws_url("ws://127.0.0.1:41609/api/ws");
+    require(full.has_value() && full->host == "127.0.0.1" && full->port == 41609 && full->path == "/api/ws" &&
+                !full->secure,
+            "loopback ws url parses");
+    const auto defaulted = parse_ws_url("ws://localhost/api/ws");
+    require(defaulted.has_value() && defaulted->port == 80 && defaulted->host == "localhost",
+            "default ws port applied");
+    const auto secure = parse_ws_url("wss://example.test:8443/socket");
+    require(secure.has_value() && secure->secure && secure->port == 8443, "wss classified secure");
+    require(!parse_ws_url("http://127.0.0.1/api/ws").has_value(), "http scheme rejected");
+    require(!parse_ws_url("ws://").has_value(), "empty authority rejected");
+    require(!parse_ws_url("ws://127.0.0.1:notaport/api").has_value(), "bad port rejected");
+}
+
 void test_rpc_envelopes() {
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue("s-1"));
@@ -231,6 +246,7 @@ int main() {
     test_ws_fragmentation_and_clients();
     test_ws_control_and_errors();
     test_handshake_helpers();
+    test_ws_url_parsing();
     test_rpc_envelopes();
 
     std::cout << "Gateway protocol tests passed (" << g_checks << " checks)\n";

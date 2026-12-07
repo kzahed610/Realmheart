@@ -356,6 +356,13 @@ const JsonValue* JsonValue::find(std::string_view key) const {
     return nullptr;
 }
 
+const JsonValue::Array* JsonValue::as_array() const {
+    if (is_array()) {
+        return &std::get<Array>(storage_);
+    }
+    return nullptr;
+}
+
 std::string JsonValue::as_string(std::string_view fallback) const {
     if (is_string()) {
         return std::get<std::string>(storage_);
@@ -685,6 +692,65 @@ HandshakeResponse parse_handshake_response(std::string_view response) {
     }
     result.upgrade_ok = result.status == 101 && has_upgrade && has_connection_upgrade;
     return result;
+}
+
+// --- URL parsing -------------------------------------------------------------------
+
+std::optional<WsUrl> parse_ws_url(std::string_view url) {
+    WsUrl out;
+    std::string_view rest;
+    if (url.starts_with("ws://")) {
+        rest = url.substr(5);
+    } else if (url.starts_with("wss://")) {
+        out.secure = true;
+        rest = url.substr(6);
+    } else {
+        return std::nullopt;
+    }
+    const std::size_t slash = rest.find('/');
+    const std::string_view authority = slash == std::string_view::npos ? rest : rest.substr(0, slash);
+    out.path = slash == std::string_view::npos ? "/" : std::string(rest.substr(slash));
+    if (authority.empty()) {
+        return std::nullopt;
+    }
+    if (authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos) {
+            return std::nullopt;
+        }
+        out.host = std::string(authority.substr(1, close - 1));
+        if (close + 1 < authority.size() && authority[close + 1] == ':') {
+            long long port = 0;
+            const auto parsed = std::from_chars(authority.data() + close + 2,
+                                                authority.data() + authority.size(), port);
+            if (parsed.ec != std::errc{} || parsed.ptr != authority.data() + authority.size()) {
+                return std::nullopt;
+            }
+            out.port = static_cast<int>(port);
+        }
+    } else {
+        const std::size_t colon = authority.rfind(':');
+        if (colon != std::string_view::npos) {
+            long long port = 0;
+            const auto parsed = std::from_chars(authority.data() + colon + 1,
+                                                authority.data() + authority.size(), port);
+            if (parsed.ec != std::errc{} || parsed.ptr != authority.data() + authority.size() ||
+                port <= 0 || port > 65535) {
+                return std::nullopt;
+            }
+            out.port = static_cast<int>(port);
+            out.host = std::string(authority.substr(0, colon));
+        } else {
+            out.host = std::string(authority);
+        }
+    }
+    if (out.host.empty()) {
+        return std::nullopt;
+    }
+    if (out.port == 0) {
+        out.port = out.secure ? 443 : 80;
+    }
+    return out;
 }
 
 // --- RPC envelopes -----------------------------------------------------------------
