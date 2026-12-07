@@ -750,6 +750,108 @@ void test_disable_cancels_outstanding_turns() {
     require(remove != nullptr && remove->token == hidden_token, "disable deletes quiet generation data");
 }
 
+void test_quiet_gates_surfacing_paths() {
+    // Wake word during quiet does not enter voice mode or surface the widget.
+    {
+        BehaviourCore core = landed();
+        core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Fullscreen));
+        const auto effects = core.handle(CompanionEvent::wake_word_detected());
+        require_state(core, CompanionState::IdleHidden, "wake ignored while quiet (hidden)");
+        require(!core.voice_active(), "no voice entry while quiet");
+        require(!has(effects, EffectKind::StartListening), "wake while quiet starts no listening");
+    }
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Game));
+        core.handle(CompanionEvent::wake_word_detected());
+        require_state(core, CompanionState::IdleVisible, "wake ignored while quiet (visible)");
+        require(!core.voice_active(), "no voice entry while quiet (visible)");
+    }
+    // Canned speech is gated on quiet for both the ack and the renewal result.
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Locked));
+        auto effects = core.handle(CompanionEvent::speech_final("make a new session"));
+        require(has(effects, EffectKind::StartNewSession), "reflex still renews silently while quiet");
+        require(!has(effects, EffectKind::SpeakCanned), "ack canned speech gated on quiet");
+        effects = core.handle(CompanionEvent::session_renewed(true));
+        require(!has(effects, EffectKind::SpeakCanned), "renewal canned speech gated on quiet");
+    }
+    // Quiet beginning mid-playback stops TTS and retains voice in Listening.
+    {
+        BehaviourCore core = speaking_core();
+        const auto effects =
+            core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Game));
+        require(has(effects, EffectKind::StopTts), "quiet entry during Speaking stops TTS");
+        require_state(core, CompanionState::Listening, "mid-speech quiet lands in follow-up listening");
+        require(core.voice_active(), "voice retained after mid-speech quiet stop");
+        require(generation_of(effects, TimeoutKind::FollowupSilence) != 0,
+                "follow-up silence armed after mid-speech quiet stop");
+    }
+}
+
+void test_interim_after_hold_no_rearm() {
+    BehaviourCore core = landed();
+    const auto wake = core.handle(CompanionEvent::wake_word_detected());
+    const std::uint64_t wake_gen = generation_of(wake, TimeoutKind::SilenceAfterWake);
+    core.handle(CompanionEvent::annotation_mark_started());
+    core.handle(CompanionEvent::speech_final("explain this")); // held; timer disarmed
+    const auto interim = core.handle(CompanionEvent::speech_interim("still thinking"));
+    require(has(interim, EffectKind::ShowSubtitle), "interim subtitle still shown during hold");
+    require(count_kind(interim, EffectKind::ScheduleTimeout) == 0,
+            "interim does not re-arm a disarmed hold timer");
+    core.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake, wake_gen));
+    require_state(core, CompanionState::Listening, "post-hold timeout fire cannot abort the hold");
+    const auto flushed = core.handle(CompanionEvent::annotation_completed("att-1"));
+    require_state(core, CompanionState::Thinking, "held send still flushes after interim");
+    const Effect* send = find_kind(flushed, EffectKind::SendPrompt);
+    require(send != nullptr && send->text == "explain this", "held text survived the interim");
+}
+
+void test_empty_token_annotation_flushes() {
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::speech_final("explain this"));
+        const auto effects = core.handle(CompanionEvent::annotation_completed(""));
+        require_state(core, CompanionState::Thinking, "empty-token completion flushes held voice send");
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "empty-token completion attaches nothing");
+    }
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::prompt_submit_requested("typed question"));
+        const auto effects = core.handle(CompanionEvent::annotation_completed(""));
+        require_state(core, CompanionState::Thinking, "empty-token completion flushes held typed send");
+        require(has(effects, EffectKind::SendPrompt), "held typed text sent after empty-token completion");
+    }
+}
+
+void test_annotation_discard_nonvoice_close() {
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(CompanionEvent::user_closed_widget());
+        core.handle(CompanionEvent::user_opened_widget());
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hi"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "IdleVisible close discards pending marks");
+    }
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::prompt_submit_requested("hi"));
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(CompanionEvent::user_closed_widget());
+        core.handle(CompanionEvent::user_opened_widget());
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("next"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "non-voice Thinking close discards pending marks");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -780,6 +882,10 @@ int main() {
     test_new_session_from_speaking_and_renewal_gating();
     test_compaction_renewal_rearm_and_clamp();
     test_disable_cancels_outstanding_turns();
+    test_quiet_gates_surfacing_paths();
+    test_interim_after_hold_no_rearm();
+    test_empty_token_annotation_flushes();
+    test_annotation_discard_nonvoice_close();
 
     std::cout << "Companion BehaviourCore tests passed (" << g_checks << " checks)\n";
     return 0;

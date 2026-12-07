@@ -173,6 +173,9 @@ struct CompanionEvent {
 //    held even in voice mode (never spoken over a game/lock). Voice mode is
 //    retained across the hold; surfacing speaks the nudge (Speaking) when
 //    voice is active, otherwise presents it (Nudging).
+//  - Quiet also gates the wake word in idle states and all canned speech;
+//    quiet beginning mid-Speaking stops TTS (voice retained in Listening,
+//    unspoken remainder stays transcript-only).
 //  - A hidden-round urgent nudge is held until quiet exit; a NO_REPLY round
 //    asks again with a second hidden turn on quiet exit (§6.3 steps 2-4).
 //  - Wake word only enters voice mode from IdleHidden/IdleVisible; it is
