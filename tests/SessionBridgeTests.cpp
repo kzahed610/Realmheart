@@ -2,6 +2,7 @@
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -9,6 +10,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -35,7 +38,14 @@ void require(bool condition, const std::string& message) {
 
 class FdByteStream final : public ByteStream {
 public:
-    explicit FdByteStream(int fd) : fd_(fd) {}
+    explicit FdByteStream(int fd) : fd_(fd) {
+        // Mirror production: non-blocking fd so poll+deadline governs writes
+        // (a blocking send() larger than the socket buffer parks inside send).
+        const int flags = ::fcntl(fd_, F_GETFL, 0);
+        if (flags >= 0) {
+            ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
     ~FdByteStream() override { close(); }
 
     void set_write_timeout_ms(int timeout_ms) override { write_timeout_ms_ = timeout_ms; }
@@ -45,6 +55,10 @@ public:
                               std::chrono::milliseconds(write_timeout_ms_);
         std::size_t sent = 0;
         while (sent < len) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                error = "write timed out (test transport)";
+                return false;
+            }
             pollfd pfd{};
             pfd.fd = fd_;
             pfd.events = POLLOUT;
@@ -181,6 +195,8 @@ public:
 
     // Script knobs (set from the test thread before connect/submit).
     bool send_scripted_reply_on_submit = true;
+    bool complete_before_submit_response = false;
+    bool resume_omit_fences = false;
     bool omit_admission_on_submit = false;
     bool omit_accept_on_handshake = false;
     bool omit_create_fences = false;
@@ -322,10 +338,17 @@ private:
             }
         } else if (method == "prompt.submit") {
             ++submit_count;
+            const std::string admission = "adm-" + std::to_string(submit_count);
+            if (complete_before_submit_response && !omit_admission_on_submit) {
+                send_event("message.complete",
+                           object_of({{"text", JsonValue("early-done")},
+                                      {"status", JsonValue("complete")},
+                                      {"admission_id", JsonValue(admission)}}));
+            }
             if (omit_admission_on_submit) {
                 respond(id, object_of({{"status", JsonValue("started")}}));
             } else {
-                respond(id, object_of({{"admission_id", JsonValue("adm-" + std::to_string(submit_count))},
+                respond(id, object_of({{"admission_id", JsonValue(admission)},
                                        {"status", JsonValue("started")}}));
             }
             if (on_submit) {
@@ -334,13 +357,20 @@ private:
                 send_event("message.delta", object_of({{"text", JsonValue("Hel")}}));
                 send_event("message.delta", object_of({{"text", JsonValue("lo")}}));
                 send_event("message.complete",
-                           object_of({{"text", JsonValue("Hello")}, {"status", JsonValue("complete")}}));
+                           object_of({{"text", JsonValue("Hello")},
+                                      {"status", JsonValue("complete")},
+                                      {"admission_id", JsonValue(admission)}}));
             }
         } else if (method == "prompt.cancel") {
             respond(id, object_of({{"status", JsonValue(cancel_status)}}));
         } else if (method == "session.resume") {
             if (fail_resume) {
                 respond_error(id, 4001, "resume refused (test)");
+                return;
+            }
+            if (resume_omit_fences) {
+                respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
+                                       {"running", JsonValue(false)}}));
                 return;
             }
             respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
@@ -696,6 +726,259 @@ void test_bind_requires_fences_and_delete_resume_abort() {
     }
 }
 
+std::string write_fake_hermes_script(const std::string& body) {
+    static int counter = 0;
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("companion-fake-hermes-" + std::to_string(::getpid()) + "-" +
+                       std::to_string(++counter) + ".sh");
+    std::ofstream out(path);
+    out << body;
+    out.close();
+    std::filesystem::permissions(path,
+                                 std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                                     std::filesystem::perms::others_read);
+    return path.string();
+}
+
+void test_attach_subprocess_paths() {
+    // Success: attach JSON parsed, dial is the only failure (the CRITICAL
+    // regression was attach itself timing out via the wrong context).
+    {
+        const std::string script = write_fake_hermes_script(
+            "#!/bin/sh\n"
+            "printf '%s' '{\"state\":\"ready\",\"url\":\"ws://127.0.0.1:9/api/ws\","
+            "\"protocols\":[\"hermes-gateway-v1\",\"hermes-gateway-ticket.X\"]}'\n");
+        BridgeConfig config;
+        config.hermes_binary = script;
+        config.attach_timeout_ms = 4000;
+        config.transport_factory = [](const std::string&, int, std::string& error) {
+            error = "dial refused (test)";
+            return std::unique_ptr<ByteStream>(nullptr);
+        };
+        SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+        std::string error;
+        const auto started = std::chrono::steady_clock::now();
+        require(!bridge.connect(error), "connect fails at dial with refusing factory");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count();
+        require(error.find("dial refused") != std::string::npos,
+                "attach succeeded (dial is the failure): " + error);
+        require(elapsed_ms < 3000, "attach did not burn its timeout on the success path");
+        std::filesystem::remove(script);
+    }
+    // Hung attach: bounded by attach_timeout_ms, clean timeout error.
+    {
+        const std::string script = write_fake_hermes_script("#!/bin/sh\nsleep 30\n");
+        BridgeConfig config;
+        config.hermes_binary = script;
+        config.attach_timeout_ms = 400;
+        config.transport_factory = [](const std::string&, int, std::string& error) {
+            error = "dial refused (test)";
+            return std::unique_ptr<ByteStream>(nullptr);
+        };
+        SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+        std::string error;
+        const auto started = std::chrono::steady_clock::now();
+        require(!bridge.connect(error), "hung attach fails connect");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count();
+        require(error.find("timed out") != std::string::npos, "hung attach reports timeout: " + error);
+        require(elapsed_ms < 6000, "hung attach bounded well under the sleep duration");
+        std::filesystem::remove(script);
+    }
+}
+
+void test_cancel_terminal_synthesis() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->send_scripted_reply_on_submit = false;
+    rig.gateway->cancel_status = "terminal";
+    const auto first = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(first.ok, "submit accepted: " + first.error);
+    require(rig.bridge.cancel_prompt(first.admission_id, error), "cancel accepted: " + error);
+    bool synthesized = false;
+    for (const auto& event : rig.events) {
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-1" &&
+            event.status == "interrupted") {
+            synthesized = true;
+        }
+    }
+    require(synthesized, "terminal cancel receipt synthesizes interrupted completion");
+    const auto second = rig.bridge.submit_prompt("turn-2", "again", "", false, {});
+    require(second.ok, "outstanding cleared by synthesis: " + second.error);
+}
+
+void test_admission_correlation_drops_stale() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->send_scripted_reply_on_submit = false;
+    const auto first = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(first.ok, "submit accepted: " + first.error);
+
+    JsonValue::Object stale;
+    stale.emplace_back("text", JsonValue("stale"));
+    stale.emplace_back("status", JsonValue("complete"));
+    stale.emplace_back("admission_id", JsonValue("adm-999"));
+    rig.gateway->inject_event("message.complete", JsonValue(std::move(stale)));
+    for (int i = 0; i < 20; ++i) {
+        rig.bridge.pump(50);
+    }
+    require(rig.events.empty(), "stale-admission completion dropped without clearing the live turn");
+
+    JsonValue::Object real;
+    real.emplace_back("text", JsonValue("real"));
+    real.emplace_back("status", JsonValue("complete"));
+    real.emplace_back("admission_id", JsonValue(first.admission_id));
+    rig.gateway->inject_event("message.complete", JsonValue(std::move(real)));
+    require(rig.pump_until_completed(), "matching-admission completion delivered");
+    require(rig.events.back().core_token == "turn-1" && rig.events.back().text == "real",
+            "live turn completion intact after stale drop");
+}
+
+void test_complete_before_submit_response() {
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair created");
+    FakeGateway gateway(fds[1]);
+    gateway.complete_before_submit_response = true;
+    gateway.send_scripted_reply_on_submit = false;
+    gateway.start();
+
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.rpc_timeout_ms = 5000;
+    const int client_fd = fds[0];
+    config.transport_factory = [client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(client_fd));
+    };
+
+    std::vector<BridgeEvent> events;
+    bool submitted_second = false;
+    SessionBridge::SubmitOutcome second;
+    std::unique_ptr<SessionBridge> bridge;
+    bridge = std::make_unique<SessionBridge>(config, [&](const BridgeEvent& event) {
+        events.push_back(event);
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-1" &&
+            !submitted_second) {
+            submitted_second = true;
+            second = bridge->submit_prompt("turn-2", "again", "", false, {});
+        }
+    });
+
+    std::string error;
+    require(bridge->connect(error), "connect: " + error);
+    require(bridge->bind_session(error), "bind: " + error);
+    const auto first = bridge->submit_prompt("turn-1", "hello", "", false, {});
+    require(first.ok, "first submit accepted: " + first.error);
+    for (int i = 0; i < 200; ++i) {
+        bridge->pump(50);
+        bool saw_second = false;
+        for (const auto& event : events) {
+            if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-2") {
+                saw_second = true;
+            }
+        }
+        if (saw_second) {
+            break;
+        }
+    }
+    require(submitted_second, "callback submitted turn-2 after early completion");
+    require(second.ok && second.admission_id == "adm-2",
+            "turn-2 admission binding survives complete-before-response: " + second.error);
+    bool saw_turn2 = false;
+    for (const auto& event : events) {
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-2") {
+            saw_turn2 = true;
+        }
+    }
+    require(saw_turn2, "turn-2 early completion delivered with its token");
+}
+
+void test_loopback_strictness() {
+    const auto refused_without_dial = [](const std::string& url) {
+        int factory_calls = 0;
+        BridgeConfig config;
+        config.ws_url_override = url;
+        config.subprotocols_override = {"hermes-gateway-v1"};
+        config.transport_factory = [&factory_calls](const std::string&, int, std::string& error) {
+            ++factory_calls;
+            error = "dial refused (test)";
+            return std::unique_ptr<ByteStream>(nullptr);
+        };
+        SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+        std::string error;
+        const bool connected = bridge.connect(error);
+        return !connected && factory_calls == 0;
+    };
+    require(refused_without_dial("ws://localhost:9/api/ws"), "DNS name localhost refused for plaintext");
+    require(refused_without_dial("ws://127.evil.example:9/api/ws"), "127.-prefixed DNS name refused");
+    require(refused_without_dial("ws://127.999.1.1:9/api/ws"), "invalid quad refused");
+    {
+        int factory_calls = 0;
+        BridgeConfig config;
+        config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+        config.subprotocols_override = {"hermes-gateway-v1"};
+        config.transport_factory = [&factory_calls](const std::string&, int, std::string& error) {
+            ++factory_calls;
+            error = "dial refused (test)";
+            return std::unique_ptr<ByteStream>(nullptr);
+        };
+        SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+        std::string error;
+        require(!bridge.connect(error), "strict loopback quad reaches the dial");
+        require(factory_calls == 1, "transport factory invoked for strict loopback quad");
+    }
+}
+
+void test_delete_guards() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->send_scripted_reply_on_submit = false;
+    const auto first = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(first.ok, "submit accepted: " + first.error);
+    require(!rig.bridge.delete_session(error), "delete refused while a turn is outstanding");
+    require(!rig.gateway->find("session.mutate").has_value(), "no mutate sent for refused delete");
+
+    JsonValue::Object payload;
+    payload.emplace_back("text", JsonValue("done"));
+    payload.emplace_back("status", JsonValue("complete"));
+    payload.emplace_back("admission_id", JsonValue(first.admission_id));
+    rig.gateway->inject_event("message.complete", JsonValue(std::move(payload)));
+    require(rig.pump_until_completed(), "turn settles");
+
+    rig.gateway->resume_omit_fences = true;
+    require(!rig.bridge.delete_session(error), "delete aborts when resume omits fences");
+    require(!rig.gateway->find("session.mutate").has_value(),
+            "no mutate sent after fence-less resume");
+}
+
+void test_slow_drip_write_deadline() {
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair created");
+    FdByteStream stream(fds[0]);
+    stream.set_write_timeout_ms(400);
+    const std::vector<std::uint8_t> payload(2 * 1024 * 1024, 0x61);
+    std::string error;
+    const auto started = std::chrono::steady_clock::now();
+    const bool wrote = stream.write_all(payload.data(), payload.size(), error);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    require(!wrote, "write to a non-reading peer fails at the deadline");
+    require(error.find("timed out") != std::string::npos, "slow-drip write reports timeout: " + error);
+    require(elapsed_ms < 5000, "slow-drip write bounded by the deadline budget");
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
 } // namespace
 
 int main() {
@@ -711,6 +994,13 @@ int main() {
     test_callback_reentrancy();
     test_handshake_strictness_and_loopback();
     test_bind_requires_fences_and_delete_resume_abort();
+    test_attach_subprocess_paths();
+    test_cancel_terminal_synthesis();
+    test_admission_correlation_drops_stale();
+    test_complete_before_submit_response();
+    test_loopback_strictness();
+    test_delete_guards();
+    test_slow_drip_write_deadline();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;

@@ -34,6 +34,10 @@ public:
                               std::chrono::milliseconds(write_timeout_ms_);
         std::size_t sent = 0;
         while (sent < len) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                error = "write timed out";
+                return false;
+            }
             pollfd pfd{};
             pfd.fd = fd_;
             pfd.events = POLLOUT;
@@ -180,6 +184,12 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
         bool done = false;
         std::string output;
     };
+    // Dedicated context created BEFORE the async launch: GLib binds the
+    // completion to the thread-default context captured at start time, so
+    // pushing ours afterwards would strand the callback on a context this
+    // loop never iterates (the round-1 regression internal audit caught).
+    GMainContext* context = g_main_context_new();
+    g_main_context_push_thread_default(context);
     // Heap state with shared ownership: the async callback holds its own
     // reference through the holder, so a timeout return can never dangle.
     auto state = std::make_shared<AttachState>();
@@ -205,10 +215,6 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
         },
         holder);
 
-    // Dedicated context: attach must not dispatch unrelated main-loop sources
-    // (e.g. a future GTK loop) reentrantly mid-connect.
-    GMainContext* context = g_main_context_new();
-    g_main_context_push_thread_default(context);
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(config_.attach_timeout_ms);
     bool timed_out = false;
@@ -234,7 +240,7 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
     g_main_context_pop_thread_default(context);
     g_main_context_unref(context);
     g_subprocess_wait(process, nullptr, nullptr);
-    const int exit_status = g_subprocess_get_exit_status(process);
+    const int exit_status = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : -1;
     g_object_unref(process);
 
     if (timed_out) {
@@ -294,6 +300,7 @@ bool SessionBridge::resolve_endpoint(std::string& url, std::vector<std::string>&
 }
 
 bool SessionBridge::connect(std::string& error) {
+    CallGuard guard(this);
     disconnect();
     transport_dead_ = false;
 
@@ -309,8 +316,42 @@ bool SessionBridge::connect(std::string& error) {
         last_error_ = error;
         return false;
     }
-    const bool loopback = parsed_url->host == "127.0.0.1" || parsed_url->host == "::1" ||
-                          parsed_url->host == "localhost" || parsed_url->host.starts_with("127.");
+    const auto is_loopback_quad = [](const std::string& host) {
+        // Strict dotted-quad in 127.0.0.0/8 only. DNS names (including
+        // "localhost" and "127.*"-looking names) are never trusted for
+        // plaintext: the resolver would decide where the ticket goes.
+        int octets = 0;
+        int first_octet = -1;
+        std::size_t pos = 0;
+        while (pos <= host.size()) {
+            const std::size_t dot = host.find('.', pos);
+            const std::string part =
+                host.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+            if (part.empty() || part.size() > 3) {
+                return false;
+            }
+            int value = 0;
+            for (const char c : part) {
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+                value = value * 10 + (c - '0');
+            }
+            if (value > 255) {
+                return false;
+            }
+            if (octets == 0) {
+                first_octet = value;
+            }
+            ++octets;
+            if (dot == std::string::npos) {
+                break;
+            }
+            pos = dot + 1;
+        }
+        return octets == 4 && first_octet == 127;
+    };
+    const bool loopback = is_loopback_quad(parsed_url->host) || parsed_url->host == "::1";
     if (parsed_url->secure) {
         error = "wss gateway endpoints are not supported in v1";
         last_error_ = error;
@@ -440,6 +481,7 @@ bool SessionBridge::dial_and_handshake(const WsUrl& url, const std::vector<std::
 }
 
 void SessionBridge::disconnect() {
+    CallGuard guard(this);
     if (transport_) {
         transport_->close();
         transport_.reset();
@@ -593,6 +635,13 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         sid->as_string() != session_id_) {
         return;
     }
+    // Correlate by admission when the payload carries one: a stale turn's
+    // late delta/completion must neither stamp nor clear the live turn.
+    if (const JsonValue* admission = body.is_object() ? body.find("admission_id") : nullptr;
+        admission != nullptr && admission->is_string() && !outstanding_admission_.empty() &&
+        admission->as_string() != outstanding_admission_) {
+        return;
+    }
     if (type == "message.delta") {
         const JsonValue* text = body.is_object() ? body.find("text") : nullptr;
         if (text == nullptr || !text->is_string()) {
@@ -614,7 +663,16 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         }
         event.status = json_string_field(body, "status");
         if (event.status.empty()) {
-            event.status = "complete";
+            // Queued-admission cancellations publish outcome only, no status.
+            const std::string outcome = json_string_field(body, "outcome");
+            const JsonValue* error_field = body.is_object() ? body.find("error") : nullptr;
+            if (outcome == "cancelled") {
+                event.status = "interrupted";
+            } else if (outcome == "error" || (error_field != nullptr && !error_field->is_null())) {
+                event.status = "error";
+            } else {
+                event.status = "complete";
+            }
         }
         if (const JsonValue* usage = body.is_object() ? body.find("usage") : nullptr;
             usage != nullptr && usage->is_object()) {
@@ -703,6 +761,7 @@ std::optional<JsonValue> SessionBridge::rpc_call(const std::string& method, Json
 }
 
 bool SessionBridge::bind_session(std::string& error) {
+    CallGuard guard(this);
     if (!connected()) {
         error = "not connected";
         return false;
@@ -739,8 +798,14 @@ bool SessionBridge::bind_session(std::string& error) {
 }
 
 bool SessionBridge::delete_session(std::string& error) {
+    CallGuard guard(this);
     if (!connected() || session_id_.empty()) {
         error = "no bound session";
+        return false;
+    }
+    if (!outstanding_token_.empty()) {
+        error = "cannot delete while a turn is outstanding";
+        last_error_ = error;
         return false;
     }
     // Fences captured at bind go stale the moment a turn settles (the turn
@@ -759,12 +824,16 @@ bool SessionBridge::delete_session(std::string& error) {
         last_error_ = error;
         return false;
     }
-    if (const JsonValue* revision = resumed->find("revision")) {
-        session_revision_ = revision->as_int(session_revision_);
+    const JsonValue* revision = resumed->find("revision");
+    const JsonValue* generation = resumed->find("execution_generation");
+    if (revision == nullptr || generation == nullptr || !revision->is_number() ||
+        !generation->is_number()) {
+        error = "delete aborted: resume returned no revision fences";
+        last_error_ = error;
+        return false;
     }
-    if (const JsonValue* generation = resumed->find("execution_generation")) {
-        session_generation_ = generation->as_int(session_generation_);
-    }
+    session_revision_ = revision->as_int(session_revision_);
+    session_generation_ = generation->as_int(session_generation_);
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
     params.emplace_back("request_id", JsonValue("companion-delete-" + std::to_string(next_rpc_id_)));
@@ -787,6 +856,7 @@ bool SessionBridge::delete_session(std::string& error) {
 SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
     const std::string& core_token, const std::string& text, const std::string& api_text, bool hidden_display,
     const std::vector<std::pair<std::string, std::string>>& attachments) {
+    CallGuard guard(this);
     SubmitOutcome outcome;
     if (!connected() || session_id_.empty()) {
         outcome.error = "no bound session";
@@ -804,8 +874,11 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
         return outcome;
     }
     // Register before the RPC: events landing during the wait (fast
-    // completions) must correlate to this turn, not the previous one.
+    // completions) must correlate to this turn, not the previous one. The
+    // previous turn's admission is cleared here so an early completion for
+    // THIS turn is not dropped as a stale-admission mismatch.
     outstanding_token_ = core_token;
+    outstanding_admission_.clear();
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
     params.emplace_back("text", JsonValue(text));
@@ -845,6 +918,7 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
 }
 
 bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& error) {
+    CallGuard guard(this);
     if (!connected() || session_id_.empty()) {
         error = "no bound session";
         return false;
@@ -860,10 +934,17 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
     if (!result.has_value()) {
         return false;
     }
-    // Clear outstanding only when the receipt says the turn is already
-    // terminal; otherwise its interrupted message.complete (still to come)
-    // clears it and carries the core token to BehaviourCore.
+    // Terminal receipt: the turn is over. If its completion event hasn't
+    // landed yet, synthesize the interrupted completion now (queued; it
+    // flushes when this call returns) and clear. A late natural completion
+    // afterwards is dropped by admission/token correlation. Non-terminal
+    // receipts retain outstanding until the terminal complete arrives.
     if (admission_id == outstanding_admission_ && json_string_field(*result, "status") == "terminal") {
+        BridgeEvent synthesized;
+        synthesized.kind = BridgeEvent::Kind::ReplyCompleted;
+        synthesized.core_token = outstanding_token_;
+        synthesized.status = "interrupted";
+        queue_event(std::move(synthesized));
         outstanding_token_.clear();
         outstanding_admission_.clear();
     }
@@ -871,8 +952,8 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
 }
 
 std::pair<std::string, std::string> SessionBridge::attach_image_bytes(const std::string& base64_data,
-                                                                      const std::string& ext,
-                                                                      std::string& error) {
+                                                                      const std::string& ext, std::string& error) {
+    CallGuard guard(this);
     if (!connected() || session_id_.empty()) {
         error = "no bound session";
         return {};
@@ -889,6 +970,7 @@ std::pair<std::string, std::string> SessionBridge::attach_image_bytes(const std:
 }
 
 std::optional<long long> SessionBridge::session_compression_count(std::string& error) {
+    CallGuard guard(this);
     if (!connected() || session_id_.empty()) {
         error = "no bound session";
         return std::nullopt;

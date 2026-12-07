@@ -502,6 +502,13 @@ void WsDecoder::feed(const std::uint8_t* data, std::size_t len) {
     if (error_ || len == 0) {
         return;
     }
+    // A frame larger than the cap can never complete legally; refuse to grow
+    // the buffer past cap+header allowance instead of accumulating forever.
+    if (len > kMaxWsPayloadBytes + 14 || buffer_.size() + len > kMaxWsPayloadBytes + 14) {
+        error_ = true;
+        error_message_ = "decoder buffer exceeds size cap";
+        return;
+    }
     buffer_.insert(buffer_.end(), data, data + len);
 }
 
@@ -571,9 +578,11 @@ std::optional<WsFrame> WsDecoder::next_frame() {
         error_message_ = "fragmented or oversized control frame";
         return std::nullopt;
     }
-    if (opcode != kWsContinuation && opcode != kWsText && opcode != kWsBinary && !is_control) {
+    const bool known_opcode = opcode == kWsContinuation || opcode == kWsText || opcode == kWsBinary ||
+                              opcode == kWsClose || opcode == kWsPing || opcode == kWsPong;
+    if (!known_opcode) {
         error_ = true;
-        error_message_ = "unknown opcode";
+        error_message_ = "unknown or reserved opcode";
         return std::nullopt;
     }
 

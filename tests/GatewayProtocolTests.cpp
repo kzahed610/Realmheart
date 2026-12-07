@@ -331,6 +331,38 @@ void test_decoder_hardening() {
     }
 }
 
+void test_decoder_boundaries() {
+    const auto roundtrip = [](std::size_t size) {
+        const std::string payload(size, 'a');
+        const auto encoded = encode_ws_frame(true, kWsText, std::string_view(payload), std::nullopt);
+        WsDecoder decoder;
+        decoder.feed(encoded.data(), encoded.size());
+        const auto frame = decoder.next_frame();
+        return frame.has_value() && frame->payload.size() == size && !decoder.error();
+    };
+    require(roundtrip(125), "125-byte short-form frame decodes");
+    require(roundtrip(126), "126-byte extended-form frame decodes");
+    require(roundtrip(65535), "65535-byte 126-form frame decodes");
+    require(roundtrip(65536), "65536-byte 127-form frame decodes");
+    require(roundtrip(static_cast<std::size_t>(kMaxWsPayloadBytes)), "exactly-cap frame decodes");
+
+    {
+        const std::uint8_t reserved[] = {0x8B, 0x00}; // FIN + reserved control opcode 0xB
+        WsDecoder decoder;
+        decoder.feed(reserved, sizeof(reserved));
+        require(!decoder.next_frame().has_value() && decoder.error(), "reserved control opcode rejected");
+    }
+    {
+        // Fed without ever decoding a complete frame, the buffer is capped.
+        WsDecoder decoder;
+        const std::vector<std::uint8_t> chunk(1024 * 1024, 0x61);
+        for (int i = 0; i < 20 && !decoder.error(); ++i) {
+            decoder.feed(chunk.data(), chunk.size());
+        }
+        require(decoder.error(), "unbounded feed past the cap is an error");
+    }
+}
+
 void test_json_invariants() {
     require(!JsonValue::parse(R"("\uDC00")").has_value(), "lone low surrogate rejected");
     std::string invalid_utf8 = "\"";
@@ -355,6 +387,7 @@ int main() {
     test_handshake_helpers();
     test_ws_url_parsing();
     test_decoder_hardening();
+    test_decoder_boundaries();
     test_json_invariants();
     test_rpc_envelopes();
 
