@@ -396,8 +396,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 break;
             case EffectKind::ReplyFailed:
                 append_transcript("[not delivered] " + effect.text, false);
-                if (entry_ != nullptr) {
-                    gtk_editable_set_text(GTK_EDITABLE(entry_), effect.text.c_str());
+                if (entry_ != nullptr && gtk_editable_get_text(GTK_EDITABLE(entry_))[0] == '\0') {
+                    // Restore the stashed prompt for retry; never clobber a
+                    // draft typed during the turn.
+                    gtk_editable_set_text(GTK_EDITABLE(entry_), effect.user_text.c_str());
                 }
                 break;
             case EffectKind::SendPrompt:
@@ -631,18 +633,25 @@ gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* 
 
 void CompanionController::start_bridge_worker() {
     bridge_stop_ = false;
-    bridge_thread_ = std::thread([this]() { bridge_worker_loop(); });
+    bridge_future_ = std::async(std::launch::async, [this]() { bridge_worker_loop(); });
 }
 
 void CompanionController::stop_bridge_worker() {
     bridge_stop_ = true;
     bridge_cv_.notify_all();
-    if (auto* bridge = worker_bridge_.load()) {
-        bridge->interrupt(); // wakes blocked pump/read slices via transport close
+    if (!bridge_future_.valid()) {
+        return;
     }
-    if (bridge_thread_.joinable()) {
-        bridge_thread_.join();
+    // Grace first: a healthy worker exits within a pump slice and its
+    // shutdown cancel+delete runs on a live transport. Interrupt (transport
+    // close) only if the grace window expires.
+    if (bridge_future_.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        if (auto* bridge = worker_bridge_.load()) {
+            bridge->interrupt();
+        }
+        bridge_future_.wait();
     }
+    bridge_future_.get();
 }
 
 void CompanionController::enqueue_bridge_command(BridgeCommand command) {
@@ -893,6 +902,10 @@ void CompanionController::bridge_worker_loop() {
             g_warning("companion-worker: session %.16s orphaned at shutdown (delete failed)",
                       bridge.session_id().c_str());
         }
+    }
+    if (!orphans.empty()) {
+        g_warning("companion-worker: %zu orphaned session(s) retained at exit (delete pending)",
+                  orphans.size());
     }
     worker_bridge_.store(nullptr);
     bridge.disconnect();

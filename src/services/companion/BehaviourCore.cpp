@@ -360,6 +360,7 @@ void BehaviourCore::send_now(std::vector<Effect>& effects, const std::string& te
     has_held_text_ = false;
     held_text_.clear();
     outstanding_normal_token_ = send.token;
+    last_sent_text_ = text;
     effects.push_back(std::move(send));
 }
 
@@ -433,14 +434,26 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
     // Normal user turn: route strictly by outstanding token.
     if (!token.empty() && token == outstanding_normal_token_) {
         outstanding_normal_token_.clear();
+        const std::string sent_text = last_sent_text_;
+        last_sent_text_.clear();
         if (failed) {
             // Never reached the model (bridge-side failure): surface a
             // failure notice instead of a fabricated reply, and unstick.
             Effect failure;
             failure.kind = EffectKind::ReplyFailed;
             failure.text = text;
+            failure.user_text = sent_text;
             effects.push_back(std::move(failure));
-            state_ = CompanionState::IdleVisible;
+            if (voice_active_ && !quiet_active_) {
+                // Mirror the empty-completion voice path: re-arm listening.
+                state_ = CompanionState::Listening;
+                Effect start;
+                start.kind = EffectKind::StartListening;
+                effects.push_back(std::move(start));
+                arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+            } else {
+                state_ = CompanionState::IdleVisible;
+            }
             return;
         }
         if (empty) {

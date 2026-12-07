@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -95,7 +96,10 @@ public:
         do {
             ready = ::poll(&pfd, 1, timeout_ms);
         } while (ready < 0 && errno == EINTR);
-        if (ready <= 0) {
+        if (ready < 0) {
+            return std::vector<std::uint8_t>{};
+        }
+        if (ready == 0) {
             return std::nullopt;
         }
         std::vector<std::uint8_t> buffer(65536);
@@ -1109,6 +1113,34 @@ void test_attach_grandchild_releases_eventually() {
     std::filesystem::remove(script);
 }
 
+void test_attach_interrupt_fast() {
+    // interrupt() during a long attach must wake the loop promptly (the
+    // process-group kill lands, connect returns an interruption error).
+    const std::string script = write_fake_hermes_script("#!/bin/sh\nsleep 30\n");
+    BridgeConfig config;
+    config.hermes_binary = script;
+    config.attach_timeout_ms = 20000;
+    config.transport_factory = [](const std::string&, int, std::string& error) {
+        error = "dial refused (test)";
+        return std::unique_ptr<ByteStream>(nullptr);
+    };
+    SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+    auto future = std::async(std::launch::async, [&bridge]() {
+        std::string error;
+        const bool ok = bridge.connect(error);
+        return std::pair<bool, std::string>(ok, error);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    bridge.interrupt();
+    require(future.wait_for(std::chrono::seconds(8)) == std::future_status::ready,
+            "interrupt wakes attach promptly");
+    const auto result = future.get();
+    require(!result.first, "interrupted attach fails connect");
+    require(result.second.find("interrupt") != std::string::npos,
+            "interrupted attach reports interruption: " + result.second);
+    std::filesystem::remove(script);
+}
+
 } // namespace
 
 int main() {
@@ -1135,6 +1167,7 @@ int main() {
     test_cancel_unknown_synthesizes();
     test_attach_grandchild_holds_stdout();
     test_attach_grandchild_releases_eventually();
+    test_attach_interrupt_fast();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;

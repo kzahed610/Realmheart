@@ -6,6 +6,7 @@
 #include <gtk/gtk.h>
 
 #include <atomic>
+#include <future>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -134,7 +135,7 @@ private:
 
     // Bridge worker (slice 2): owns the SessionBridge on its own thread;
     // commands flow UI→worker, events marshal back via idle callbacks.
-    std::thread bridge_thread_;
+    std::future<void> bridge_future_;
     std::atomic<bool> bridge_stop_{false};
     std::atomic<services::companion::SessionBridge*> worker_bridge_{nullptr};
     std::mutex bridge_mutex_;

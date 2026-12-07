@@ -3,8 +3,14 @@
 #include <gio/gio.h>
 #include <glib.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
+
+extern char** environ;
 
 #include <algorithm>
 #include <cerrno>
@@ -83,10 +89,13 @@ public:
         do {
             ready = ::poll(&pfd, 1, timeout_ms);
         } while (ready < 0 && errno == EINTR);
-        if (ready <= 0) {
-            return std::nullopt; // timeout (poll errors surface via the caller's deadline)
+        if (ready < 0) {
+            return std::vector<std::uint8_t>{}; // poll error (e.g. interrupt-closed fd) is EOF, not timeout
         }
-        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+        if (ready == 0) {
+            return std::nullopt; // timeout
+        }
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
             return std::nullopt;
         }
         std::vector<std::uint8_t> buffer(65536);
@@ -179,123 +188,103 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
         return false;
     }
 
-    GError* gerror = nullptr;
-    GSubprocess* process = g_subprocess_new(
-        static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-        &gerror, program, "gateway", "attach", "--json", nullptr);
+    // Synchronous spawn in its own process group: killpg on timeout/interrupt
+    // reaches grandchildren holding stdout (no async-callback lifetime to
+    // leak, unlike the GLib async path this replaces).
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
+        error = std::string("attach pipe failed: ") + std::strerror(errno);
+        g_free(program);
+        return false;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    char* const spawn_argv[] = {program, const_cast<char*>("gateway"), const_cast<char*>("attach"),
+                                const_cast<char*>("--json"), nullptr};
+    pid_t pid = -1;
+    const int spawn_rc = ::posix_spawn(&pid, program, &actions, &attr, spawn_argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
     g_free(program);
-    if (process == nullptr) {
-        error = gerror != nullptr ? gerror->message : "failed to launch hermes gateway attach";
-        if (gerror != nullptr) {
-            g_error_free(gerror);
-        }
+    ::close(pipe_fds[1]);
+    if (spawn_rc != 0) {
+        ::close(pipe_fds[0]);
+        error = std::string("failed to launch hermes gateway attach: ") + std::strerror(spawn_rc);
         return false;
     }
 
-    struct AttachState {
-        GSubprocess* process = nullptr;
-        GMainContext* context = nullptr;
-        std::atomic<bool> owns_refs{false}; // transferred to the callback on grace expiry
-        std::atomic<bool> done{false};
-        std::string output;
-    };
-    // Dedicated context created BEFORE the async launch: GLib binds the
-    // completion to the thread-default context captured at start time, so
-    // pushing ours afterwards would strand the callback on a context this
-    // loop never iterates (the round-1 regression internal audit caught).
-    GMainContext* context = g_main_context_new();
-    g_main_context_push_thread_default(context);
-    // Heap state with shared ownership: the async callback holds its own
-    // reference through the holder, so a timeout return can never dangle.
-    auto state = std::make_shared<AttachState>();
-    state->process = process;
-    state->context = context;
-    auto* holder = new std::shared_ptr<AttachState>(state);
-    g_subprocess_communicate_utf8_async(
-        process, nullptr, nullptr,
-        [](GObject* source, GAsyncResult* result, gpointer user_data) {
-            auto* holder_ptr = static_cast<std::shared_ptr<AttachState>*>(user_data);
-            std::shared_ptr<AttachState> attach_state = *holder_ptr;
-            delete holder_ptr;
-            auto* proc = G_SUBPROCESS(source);
-            gchar* out = nullptr;
-            gchar* err_text = nullptr;
-            g_subprocess_communicate_utf8_finish(proc, result, &out, &err_text, nullptr);
-            if (out != nullptr) {
-                attach_state->output = out;
-                g_free(out);
-            }
-            if (err_text != nullptr) {
-                g_free(err_text);
-            }
-            attach_state->done.store(true);
-            if (attach_state->owns_refs.load()) {
-                // Timeout path transferred ownership: release here, whenever
-                // the callback eventually fires. No UAF either way (heap state).
-                g_object_unref(attach_state->process);
-                g_main_context_unref(attach_state->context);
-                attach_state->owns_refs.store(false);
-            }
-        },
-        holder);
-
+    const int out_fd = pipe_fds[0];
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(config_.attach_timeout_ms);
+    std::string output;
     bool timed_out = false;
-    bool transferred = false; // main-thread local: sole decider of cleanup below
-    while (!state->done.load()) {
+    bool interrupted = false;
+    bool saw_eof = false;
+    while (!saw_eof) {
+        if (interrupt_requested_.load()) {
+            interrupted = true;
+            break;
+        }
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    deadline - std::chrono::steady_clock::now())
                                    .count();
         if (remaining <= 0) {
             timed_out = true;
-            g_subprocess_force_exit(process);
-            // Drain (bounded grace) so the completion callback fires while
-            // `state` is still owned here; never return with it pending.
-            const auto grace = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (!state->done.load() && std::chrono::steady_clock::now() < grace) {
-                g_main_context_iteration(context, FALSE);
-                g_poll(nullptr, 0, 10);
-            }
-            if (!state->done.load()) {
-                // Callback still pending (e.g. a grandchild holds stdout):
-                // transfer context/process ownership to it instead of
-                // unreffing live objects here, and pump the transferred
-                // context from a detached thread until the callback fires
-                // and releases the refs (an orphaned context nobody iterates
-                // would leak permanently). The transfer decision is made
-                // BEFORE spawning and branched on locally below, so the
-                // cross-thread owns_refs flag can never double-release: if
-                // the callback already fired, it saw owns_refs=false and did
-                // not unref — at worst a leak in that narrow race, never UAF.
-                state->owns_refs.store(true);
-                transferred = true;
-                GMainContext* pump_context = state->context;
-                std::thread([pump_context, state]() {
-                    while (!state->done.load()) {
-                        g_main_context_iteration(pump_context, TRUE);
-                    }
-                }).detach();
+            break;
+        }
+        pollfd pfd{};
+        pfd.fd = out_fd;
+        pfd.events = POLLIN;
+        const int ready = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(remaining, 100)));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            continue;
+        }
+        char buffer[8192];
+        const ssize_t n = ::read(out_fd, buffer, sizeof(buffer));
+        if (n == 0) {
+            saw_eof = true;
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
             }
             break;
         }
-        g_main_context_iteration(context, FALSE);
-        g_poll(nullptr, 0, 10);
+        if (output.size() + static_cast<std::size_t>(n) > 256 * 1024) {
+            timed_out = true; // oversized attach output is a failure either way
+            error = "gateway attach output exceeds size cap";
+            break;
+        }
+        output.append(buffer, static_cast<std::size_t>(n));
     }
-    g_main_context_pop_thread_default(context);
-    int exit_status = -1;
-    if (!transferred) {
-        g_main_context_unref(context);
-        g_subprocess_wait(process, nullptr, nullptr);
-        exit_status = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : -1;
-        g_object_unref(process);
+    if (timed_out || interrupted) {
+        ::kill(-pid, SIGKILL); // whole process group, grandchildren included
     }
-
-    if (timed_out) {
+    ::close(out_fd);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    const int exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (interrupted) {
+        error = "gateway attach interrupted";
+        return false;
+    }
+    if (timed_out && error.empty()) {
         error = "hermes gateway attach timed out";
         return false;
     }
-    const auto payload = JsonValue::parse(state->output);
+    const auto payload = JsonValue::parse(output);
     if (!payload.has_value() || !payload->is_object()) {
         error = "gateway attach returned unparseable output (exit " + std::to_string(exit_status) + ")";
         return false;
@@ -349,6 +338,7 @@ bool SessionBridge::resolve_endpoint(std::string& url, std::vector<std::string>&
 
 bool SessionBridge::connect(std::string& error) {
     CallGuard guard(this);
+    interrupt_requested_.store(false);
     disconnect();
     transport_dead_ = false;
 
@@ -926,10 +916,12 @@ bool SessionBridge::delete_session_id(const std::string& id, long long revision,
 }
 
 void SessionBridge::interrupt() {
+    interrupt_requested_.store(true);
     std::lock_guard<std::mutex> lock(transport_mutex_);
     if (transport_) {
         transport_->close();
     }
+    handshake_done_ = false; // connected() fails fast; RPC entry checks reject instead of burning deadlines
 }
 
 SessionBridge::SubmitOutcome SessionBridge::submit_prompt(

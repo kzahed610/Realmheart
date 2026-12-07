@@ -150,6 +150,7 @@ private:
     WsMessageAssembler assembler_;
     bool handshake_done_ = false;
     bool saw_ready_ = false;
+    std::atomic<bool> interrupt_requested_{false}; // set by interrupt(); attach loop polls it
 
     long long next_rpc_id_ = 1;
     bool transport_dead_ = false;

@@ -935,8 +935,24 @@ void test_failed_completion_paths() {
             core.handle(CompanionEvent::reply_completed("the undelivered text", token, true));
         const Effect* failure = find_kind(effects, EffectKind::ReplyFailed);
         require(failure != nullptr && failure->text == "the undelivered text",
-                "failed normal completion emits ReplyFailed carrying the user text");
+                "failed normal completion emits ReplyFailed carrying the failure detail");
+        require(failure->user_text == "hello there",
+                "ReplyFailed carries the stashed user prompt for entry-restore");
         require_state(core, CompanionState::IdleVisible, "failed completion unsticks Thinking");
+    }
+    // Voice turn + failed: mirrors the empty-completion path (re-arm listening).
+    {
+        BehaviourCore core = listening_core();
+        const auto sent = core.handle(CompanionEvent::speech_final("hello there"));
+        const std::string token = token_of(sent, EffectKind::SendPrompt);
+        const auto effects =
+            core.handle(CompanionEvent::reply_completed("gateway exploded", token, true));
+        const Effect* failure = find_kind(effects, EffectKind::ReplyFailed);
+        require(failure != nullptr && failure->user_text == "hello there",
+                "failed voice completion carries the stashed prompt");
+        require_state(core, CompanionState::Listening, "failed voice completion re-arms Listening");
+        require(has(effects, EffectKind::StartListening), "failed voice completion restarts listening");
+        require(core.voice_active(), "voice flag retained on failed voice completion");
     }
     // Hidden token + failed: treated as NO_REPLY (stay quiet), never prose-as-nudge.
     {

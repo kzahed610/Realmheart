@@ -87,6 +87,7 @@ enum class EffectKind {
 struct Effect {
     EffectKind kind = EffectKind::ShowWidget;
     std::string text;
+    std::string user_text; // ReplyFailed only: stashed prompt to restore into the entry
     std::string token;
     std::vector<std::string> attachments;
     TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
@@ -250,6 +251,7 @@ private:
     QuietReason quiet_reason_ = QuietReason::None;
 
     std::string outstanding_normal_token_; // token of the in-flight user prompt, "" if none
+    std::string last_sent_text_; // prompt stashed at send_now for ReplyFailed entry-restore
     std::string held_reply_text_;          // withheld reply text while QuietHeld (voice resume)
     std::uint64_t turn_seq_ = 0;
 
