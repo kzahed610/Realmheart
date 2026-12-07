@@ -48,13 +48,15 @@ private:
 
     void build_window();
     void build_hotspot();
-    void fire_core(const services::companion::CompanionEvent& event);
     void apply_effects(const std::vector<services::companion::Effect>& effects);
     void set_revealed(bool revealed);
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
     void set_subtitle(const std::string& text);
     void submit_entry_text();
+    // Runs one core event, applies its effects, and returns them so callers
+    // can tell acceptance (SendPrompt/SendHeldStatus) from a silent drop.
+    std::vector<services::companion::Effect> fire_core(const services::companion::CompanionEvent& event);
 
     static gboolean on_core_timeout(gpointer data);
     static void on_entry_activate(GtkEntry* /*entry*/, gpointer data);

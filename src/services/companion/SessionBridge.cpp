@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <utility>
 
 namespace realmheart::services::companion {
@@ -247,8 +248,17 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
             if (!state->done) {
                 // Callback still pending (e.g. a grandchild holds stdout):
                 // transfer context/process ownership to it instead of
-                // unreffing live objects here.
+                // unreffing live objects here, and pump the transferred
+                // context from a detached thread until the callback fires
+                // and releases the refs (an orphaned context nobody iterates
+                // would leak permanently).
                 state->owns_refs = true;
+                GMainContext* pump_context = state->context;
+                std::thread([pump_context, state]() {
+                    while (!state->done) {
+                        g_main_context_iteration(pump_context, TRUE);
+                    }
+                }).detach();
             }
             break;
         }

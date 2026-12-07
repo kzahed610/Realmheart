@@ -307,8 +307,11 @@ void CompanionController::build_hotspot() {
     gtk_window_present(GTK_WINDOW(hotspot_window_));
 }
 
-void CompanionController::fire_core(const services::companion::CompanionEvent& event) {
-    apply_effects(core_.handle(event));
+std::vector<services::companion::Effect> CompanionController::fire_core(
+    const services::companion::CompanionEvent& event) {
+    auto effects = core_.handle(event);
+    apply_effects(effects);
+    return effects;
 }
 
 void CompanionController::apply_effects(const std::vector<services::companion::Effect>& effects) {
@@ -494,7 +497,17 @@ void CompanionController::submit_entry_text() {
         return;
     }
     gtk_editable_set_text(GTK_EDITABLE(entry_), "");
-    fire_core(services::companion::CompanionEvent::prompt_submit_requested(text));
+    const auto effects = fire_core(services::companion::CompanionEvent::prompt_submit_requested(text));
+    const bool accepted = std::any_of(effects.begin(), effects.end(), [](const services::companion::Effect& effect) {
+        return effect.kind == services::companion::EffectKind::SendPrompt ||
+               effect.kind == services::companion::EffectKind::SendHeldStatus;
+    });
+    if (!accepted) {
+        // Core dropped the submit (e.g. mid-turn): put the text back instead
+        // of silently discarding what the user typed.
+        gtk_editable_set_text(GTK_EDITABLE(entry_), text.c_str());
+        set_subtitle("Still thinking — your message is back in the box");
+    }
 }
 
 gboolean CompanionController::on_core_timeout(gpointer data) {
