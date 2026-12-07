@@ -617,6 +617,19 @@ bool SessionBridge::delete_session(std::string& error) {
         error = "no bound session";
         return false;
     }
+    // Fences captured at bind go stale the moment a turn settles (the turn
+    // bumps revision+generation), so refresh them from a resume snapshot
+    // first; a resume also re-subscribes this connection to the session.
+    JsonValue::Object resume_params;
+    resume_params.emplace_back("session_id", JsonValue(session_id_));
+    if (const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error)) {
+        if (const JsonValue* revision = resumed->find("revision")) {
+            session_revision_ = revision->as_int(session_revision_);
+        }
+        if (const JsonValue* generation = resumed->find("execution_generation")) {
+            session_generation_ = generation->as_int(session_generation_);
+        }
+    }
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
     params.emplace_back("request_id", JsonValue("companion-delete-" + std::to_string(next_rpc_id_)));

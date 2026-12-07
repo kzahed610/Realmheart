@@ -296,6 +296,12 @@ private:
             }
         } else if (method == "prompt.cancel") {
             respond(id, object_of({{"status", JsonValue("terminal")}}));
+        } else if (method == "session.resume") {
+            respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
+                                   {"revision", JsonValue(7)},
+                                   {"execution_generation", JsonValue(3)},
+                                   {"running", JsonValue(false)},
+                                   {"message_count", JsonValue(4)}}));
         } else if (method == "session.mutate") {
             respond(id, object_of({{"deleted_ids", JsonValue(JsonValue::Array{JsonValue("local-fake-session-1")})},
                                    {"operation", JsonValue("delete")}}));
@@ -459,8 +465,9 @@ void test_cancel_and_stats_and_attach() {
     require(mutate.has_value() && mutate->params.find("operation") != nullptr &&
                 mutate->params.find("operation")->as_string() == "delete",
             "delete sends session.mutate delete");
-    require(mutate.has_value() && mutate->params.find("expected_revision") != nullptr,
-            "delete carries revision fence");
+    require(mutate.has_value() && mutate->params.find("expected_revision") != nullptr &&
+                mutate->params.find("expected_revision")->as_int() == 7,
+            "delete refreshes stale bind-time fences via resume (7, not bind-time 0)");
 }
 
 void test_submit_before_bind_fails_cleanly() {
