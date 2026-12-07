@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -76,7 +77,7 @@ void test_ws_rfc_vectors() {
     const std::vector<std::uint8_t> expected_plain = {0x81, 0x05, 'H', 'e', 'l', 'l', 'o'};
     require(plain == expected_plain, "RFC6455 unmasked Hello vector");
 
-    WsDecoder decoder;
+    WsDecoder decoder(true);
     decoder.feed(masked.data(), masked.size());
     const auto frame = decoder.next_frame();
     require(frame.has_value() && frame->fin && frame->opcode == kWsText, "masked vector decodes");
@@ -89,7 +90,7 @@ void test_ws_fragmentation_and_clients() {
     const auto part1 = encode_ws_frame(false, kWsText, std::string_view("Hel"), mask);
     const auto part2 = encode_ws_frame(true, kWsContinuation, std::string_view("lo"), mask);
 
-    WsDecoder decoder;
+    WsDecoder decoder(true);
     WsMessageAssembler assembler;
     std::optional<WsFrame> message;
     for (const std::uint8_t byte : part1) {
@@ -174,6 +175,17 @@ void test_handshake_helpers() {
 
     const HandshakeResponse refused = parse_handshake_response("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     require(!refused.upgrade_ok && refused.status == 200, "non-101 response refused");
+
+    const HandshakeResponse not_upgrade = parse_handshake_response(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: NotUpgrade\r\n\r\n");
+    require(!not_upgrade.upgrade_ok, "Connection substring does not count as upgrade token");
+    const HandshakeResponse token_list = parse_handshake_response(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n");
+    require(token_list.upgrade_ok, "Connection token list parsed");
+
+    HandshakeRequestInput hostile = input;
+    hostile.host = "127.0.0.1\r\nInjected: yes";
+    require(build_handshake_request(hostile).empty(), "CRLF in handshake host rejected");
 }
 
 void test_ws_url_parsing() {
@@ -189,6 +201,11 @@ void test_ws_url_parsing() {
     require(!parse_ws_url("http://127.0.0.1/api/ws").has_value(), "http scheme rejected");
     require(!parse_ws_url("ws://").has_value(), "empty authority rejected");
     require(!parse_ws_url("ws://127.0.0.1:notaport/api").has_value(), "bad port rejected");
+    require(!parse_ws_url("ws://user@127.0.0.1:9/api/ws").has_value(), "userinfo rejected");
+    require(!parse_ws_url("ws://[::1]junk/api").has_value(), "trailing junk after bracket rejected");
+    require(!parse_ws_url("ws://[::1]:99999/api").has_value(), "out-of-range v6 port rejected");
+    const auto v6 = parse_ws_url("ws://[::1]:41609/api/ws");
+    require(v6.has_value() && v6->host == "::1" && v6->port == 41609, "bracketed v6 parses");
 }
 
 void test_rpc_envelopes() {
@@ -236,6 +253,96 @@ void test_rpc_envelopes() {
             "server notification classified");
 }
 
+void test_decoder_hardening() {
+    const std::array<std::uint8_t, 4> mask{0x37, 0xfa, 0x21, 0x3d};
+    const auto masked = encode_ws_frame(true, kWsText, std::string_view("Hello"), mask);
+    {
+        WsDecoder client_side; // expect_masked=false: masked server frames are protocol errors
+        client_side.feed(masked.data(), masked.size());
+        require(!client_side.next_frame().has_value() && client_side.error(),
+                "masked frame rejected by client-side decoder");
+    }
+    {
+        const auto plain = encode_ws_frame(true, kWsText, std::string_view("Hello"), std::nullopt);
+        WsDecoder server_side(true); // expect_masked=true: unmasked client frames are errors
+        server_side.feed(plain.data(), plain.size());
+        require(!server_side.next_frame().has_value() && server_side.error(),
+                "unmasked frame rejected by server-side decoder");
+    }
+    {
+        // 127-form with MSB set must be rejected, not wrap into a huge length.
+        const std::uint8_t header[] = {0x81, 0x7F, 0x80, 0, 0, 0, 0, 0, 0, 0};
+        WsDecoder decoder;
+        decoder.feed(header, sizeof(header));
+        require(!decoder.next_frame().has_value() && decoder.error(), "127-form MSB rejected");
+    }
+    {
+        // Non-minimal 126-form for a 5-byte payload.
+        const std::uint8_t frame[] = {0x81, 126, 0, 5, 'H', 'e', 'l', 'l', 'o'};
+        WsDecoder decoder;
+        decoder.feed(frame, sizeof(frame));
+        require(!decoder.next_frame().has_value() && decoder.error(), "non-minimal 126-form rejected");
+    }
+    {
+        // Declared length above the cap is an error at header time, not "incomplete".
+        const std::uint64_t huge = kMaxWsPayloadBytes + 1;
+        std::uint8_t header[10] = {0x81, 127};
+        for (int i = 0; i < 8; ++i) {
+            header[2 + i] = static_cast<std::uint8_t>((huge >> (56 - 8 * i)) & 0xFF);
+        }
+        WsDecoder decoder;
+        decoder.feed(header, sizeof(header));
+        require(!decoder.next_frame().has_value() && decoder.error(), "over-cap declared length rejected");
+    }
+    {
+        WsMessageAssembler assembler;
+        WsFrame stray;
+        stray.opcode = kWsContinuation;
+        stray.payload = {'x'};
+        require(!assembler.feed(stray).has_value() && assembler.error(), "stray continuation is an error");
+    }
+    {
+        WsMessageAssembler assembler;
+        WsFrame first;
+        first.fin = false;
+        first.opcode = kWsText;
+        first.payload = {'H', 'i'};
+        require(!assembler.feed(first).has_value() && !assembler.error(), "fragment start accepted");
+        WsFrame intruder;
+        intruder.fin = true;
+        intruder.opcode = kWsText;
+        intruder.payload = {'x'};
+        require(!assembler.feed(intruder).has_value() && assembler.error(),
+                "data frame mid-fragment is an error");
+    }
+    {
+        WsMessageAssembler assembler;
+        WsFrame first;
+        first.fin = false;
+        first.opcode = kWsText;
+        first.payload.assign(static_cast<std::size_t>(9ull * 1024 * 1024), 'a');
+        require(!assembler.feed(first).has_value() && !assembler.error(), "9MiB fragment accepted");
+        WsFrame second;
+        second.fin = true;
+        second.opcode = kWsContinuation;
+        second.payload.assign(static_cast<std::size_t>(9ull * 1024 * 1024), 'b');
+        require(!assembler.feed(second).has_value() && assembler.error(),
+                "reassembly over the message cap is an error");
+    }
+}
+
+void test_json_invariants() {
+    require(!JsonValue::parse(R"("\uDC00")").has_value(), "lone low surrogate rejected");
+    std::string invalid_utf8 = "\"";
+    invalid_utf8.push_back(static_cast<char>(0xFF));
+    invalid_utf8.push_back('"');
+    require(!JsonValue::parse(invalid_utf8).has_value(), "invalid raw UTF-8 rejected");
+    const auto huge = JsonValue::parse("1e30");
+    require(huge.has_value() && huge->as_int(42) == 42, "as_int falls back out of range instead of UB");
+    require(JsonValue(std::numeric_limits<double>::infinity()).dump() == "null",
+            "non-finite dump emits null, never invalid JSON");
+}
+
 } // namespace
 
 int main() {
@@ -247,6 +354,8 @@ int main() {
     test_ws_control_and_errors();
     test_handshake_helpers();
     test_ws_url_parsing();
+    test_decoder_hardening();
+    test_json_invariants();
     test_rpc_envelopes();
 
     std::cout << "Gateway protocol tests passed (" << g_checks << " checks)\n";

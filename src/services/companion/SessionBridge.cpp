@@ -5,9 +5,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <utility>
 
 namespace realmheart::services::companion {
@@ -18,16 +20,41 @@ namespace {
 class GSocketByteStream final : public ByteStream {
 public:
     explicit GSocketByteStream(GSocketConnection* connection)
-        : connection_(connection), fd_(g_socket_get_fd(g_socket_connection_get_socket(connection))) {}
+        : connection_(connection), fd_(g_socket_get_fd(g_socket_connection_get_socket(connection))) {
+        // Writes poll for POLLOUT under a deadline instead of blocking forever.
+        g_socket_set_blocking(g_socket_connection_get_socket(connection_), FALSE);
+    }
 
     ~GSocketByteStream() override { close(); }
 
+    void set_write_timeout_ms(int timeout_ms) override { write_timeout_ms_ = timeout_ms; }
+
     bool write_all(const std::uint8_t* data, std::size_t len, std::string& error) override {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(write_timeout_ms_);
         std::size_t sent = 0;
         while (sent < len) {
+            pollfd pfd{};
+            pfd.fd = fd_;
+            pfd.events = POLLOUT;
+            int ready = 0;
+            do {
+                ready = ::poll(&pfd, 1, 100);
+            } while (ready < 0 && errno == EINTR);
+            if (ready < 0) {
+                error = std::string("poll failed: ") + std::strerror(errno);
+                return false;
+            }
+            if (ready == 0) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    error = "write timed out";
+                    return false;
+                }
+                continue;
+            }
             const ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
             if (n < 0) {
-                if (errno == EINTR) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                     continue;
                 }
                 error = std::string("send failed: ") + std::strerror(errno);
@@ -79,6 +106,7 @@ public:
 private:
     GSocketConnection* connection_ = nullptr;
     int fd_ = -1;
+    int write_timeout_ms_ = 10000;
 };
 
 std::unique_ptr<ByteStream> make_gsocket_transport(const std::string& host, int port, std::string& error) {
@@ -152,12 +180,17 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
         bool done = false;
         std::string output;
     };
-    AttachState state;
+    // Heap state with shared ownership: the async callback holds its own
+    // reference through the holder, so a timeout return can never dangle.
+    auto state = std::make_shared<AttachState>();
+    auto* holder = new std::shared_ptr<AttachState>(state);
     g_subprocess_communicate_utf8_async(
         process, nullptr, nullptr,
         [](GObject* source, GAsyncResult* result, gpointer user_data) {
+            auto* holder_ptr = static_cast<std::shared_ptr<AttachState>*>(user_data);
+            std::shared_ptr<AttachState> attach_state = *holder_ptr;
+            delete holder_ptr;
             auto* proc = G_SUBPROCESS(source);
-            auto* attach_state = static_cast<AttachState*>(user_data);
             gchar* out = nullptr;
             gchar* err_text = nullptr;
             g_subprocess_communicate_utf8_finish(proc, result, &out, &err_text, nullptr);
@@ -170,24 +203,36 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
             }
             attach_state->done = true;
         },
-        &state);
+        holder);
 
-    GMainContext* context = g_main_context_default();
+    // Dedicated context: attach must not dispatch unrelated main-loop sources
+    // (e.g. a future GTK loop) reentrantly mid-connect.
+    GMainContext* context = g_main_context_new();
+    g_main_context_push_thread_default(context);
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(config_.attach_timeout_ms);
     bool timed_out = false;
-    while (!state.done) {
+    while (!state->done) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    deadline - std::chrono::steady_clock::now())
                                    .count();
         if (remaining <= 0) {
             timed_out = true;
             g_subprocess_force_exit(process);
+            // Drain (bounded grace) so the completion callback fires while
+            // `state` is still owned here; never return with it pending.
+            const auto grace = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!state->done && std::chrono::steady_clock::now() < grace) {
+                g_main_context_iteration(context, FALSE);
+                g_poll(nullptr, 0, 10);
+            }
             break;
         }
         g_main_context_iteration(context, FALSE);
         g_poll(nullptr, 0, 10);
     }
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
     g_subprocess_wait(process, nullptr, nullptr);
     const int exit_status = g_subprocess_get_exit_status(process);
     g_object_unref(process);
@@ -196,7 +241,7 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
         error = "hermes gateway attach timed out";
         return false;
     }
-    const auto payload = JsonValue::parse(state.output);
+    const auto payload = JsonValue::parse(state->output);
     if (!payload.has_value() || !payload->is_object()) {
         error = "gateway attach returned unparseable output (exit " + std::to_string(exit_status) + ")";
         return false;
@@ -260,12 +305,21 @@ bool SessionBridge::connect(std::string& error) {
     }
     const auto parsed_url = parse_ws_url(url);
     if (!parsed_url.has_value()) {
-        error = "unparseable gateway url: " + url;
+        error = "unparseable gateway url";
         last_error_ = error;
         return false;
     }
+    const bool loopback = parsed_url->host == "127.0.0.1" || parsed_url->host == "::1" ||
+                          parsed_url->host == "localhost" || parsed_url->host.starts_with("127.");
     if (parsed_url->secure) {
-        error = "wss gateway endpoints are not supported (loopback ws only in v1)";
+        error = "wss gateway endpoints are not supported in v1";
+        last_error_ = error;
+        return false;
+    }
+    if (!loopback) {
+        // The ticket travels as a subprotocol and prompts are plaintext:
+        // both are only ever sent to a loopback gateway in v1.
+        error = "plaintext ws to a non-loopback endpoint is refused in v1";
         last_error_ = error;
         return false;
     }
@@ -279,6 +333,7 @@ bool SessionBridge::connect(std::string& error) {
         last_error_ = error;
         return false;
     }
+    transport_->set_write_timeout_ms(config_.rpc_timeout_ms);
 
     if (!dial_and_handshake(*parsed_url, subprotocols, error)) {
         last_error_ = error;
@@ -291,15 +346,18 @@ bool SessionBridge::connect(std::string& error) {
     // anything dispatched ahead of it) before declaring connected.
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(config_.rpc_timeout_ms);
-    while (!saw_ready_ && std::chrono::steady_clock::now() < deadline) {
-        std::string message;
-        if (!read_message(100, message)) {
-            if (transport_dead_) {
-                break;
+    {
+        CallGuard guard(this);
+        while (!saw_ready_ && std::chrono::steady_clock::now() < deadline) {
+            std::string message;
+            if (!read_message(100, message)) {
+                if (transport_dead_) {
+                    break;
+                }
+                continue;
             }
-            continue;
+            dispatch_message(message);
         }
-        dispatch_message(message);
     }
     if (!saw_ready_) {
         error = transport_dead_ ? last_error_ : "gateway.ready frame not received";
@@ -324,7 +382,12 @@ bool SessionBridge::dial_and_handshake(const WsUrl& url, const std::vector<std::
     input.path = url.path;
     input.subprotocols = subprotocols;
     input.key_base64 = key;
-    if (!write_all_transport(*transport_, build_handshake_request(input), error)) {
+    const std::string request = build_handshake_request(input);
+    if (request.empty()) {
+        error = "invalid handshake fields";
+        return false;
+    }
+    if (!write_all_transport(*transport_, request, error)) {
         return false;
     }
 
@@ -356,9 +419,18 @@ bool SessionBridge::dial_and_handshake(const WsUrl& url, const std::vector<std::
         error = "handshake refused (status " + std::to_string(response.status) + ")";
         return false;
     }
-    if (!response.accept.empty() && response.accept != websocket_accept_key(key)) {
+    if (response.accept != websocket_accept_key(key)) {
         error = "handshake accept mismatch";
         return false;
+    }
+    if (!response.subprotocol.empty()) {
+        const bool offered = std::find(subprotocols.begin(), subprotocols.end(), response.subprotocol) !=
+                             subprotocols.end();
+        const bool is_ticket = response.subprotocol.starts_with("hermes-gateway-ticket.");
+        if (!offered || is_ticket) {
+            error = "handshake selected an unacceptable subprotocol";
+            return false;
+        }
     }
     if (response.header_bytes < buffer.size()) {
         decoder_.feed(reinterpret_cast<const std::uint8_t*>(buffer.data()) + response.header_bytes,
@@ -380,6 +452,9 @@ void SessionBridge::disconnect() {
     outstanding_token_.clear();
     outstanding_admission_.clear();
     session_id_.clear();
+    session_revision_ = 0;
+    session_generation_ = 0;
+    pending_events_.clear();
     next_rpc_id_ = 1;
 }
 
@@ -415,6 +490,11 @@ bool SessionBridge::read_message(int timeout_ms, std::string& out) {
                 continue;
             }
             if (frame->opcode == kWsClose) {
+                // Answer with a Close echo before tearing down (RFC 6455 §5.5.1).
+                const auto echo = encode_ws_frame(true, kWsClose, frame->payload.data(),
+                                                  frame->payload.size(), random_mask());
+                std::string ignored;
+                transport_->write_all(echo.data(), echo.size(), ignored);
                 last_error_ = "gateway closed the connection";
                 transport_dead_ = true;
                 return false;
@@ -422,6 +502,11 @@ bool SessionBridge::read_message(int timeout_ms, std::string& out) {
             if (auto message = assembler_.feed(*frame)) {
                 out.assign(message->payload.begin(), message->payload.end());
                 return true;
+            }
+            if (assembler_.error()) {
+                last_error_ = assembler_.error_message();
+                transport_dead_ = true;
+                return false;
             }
         }
         const long long remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -457,6 +542,38 @@ void SessionBridge::dispatch_message(const std::string& text) {
     }
 }
 
+void SessionBridge::enter_call() {
+    ++call_depth_;
+}
+
+void SessionBridge::leave_call() {
+    if (--call_depth_ <= 0) {
+        call_depth_ = 0;
+        flush_events();
+    }
+}
+
+void SessionBridge::queue_event(BridgeEvent event) {
+    pending_events_.push_back(std::move(event));
+}
+
+void SessionBridge::flush_events() {
+    if (flushing_events_) {
+        return; // outer flush loop keeps draining, including reentrant queues
+    }
+    if (!callback_) {
+        pending_events_.clear();
+        return;
+    }
+    flushing_events_ = true;
+    while (!pending_events_.empty()) {
+        BridgeEvent event = std::move(pending_events_.front());
+        pending_events_.pop_front();
+        callback_(event);
+    }
+    flushing_events_ = false;
+}
+
 void SessionBridge::handle_event_frame(const RpcMessage& message) {
     const JsonValue& params = message.params;
     const std::string type = json_string_field(params, "type");
@@ -469,18 +586,23 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         saw_ready_ = true;
         return;
     }
+    // Correlate by bound session when the envelope carries one (the gateway
+    // stamps session_id on session events): foreign-session events drop.
+    if (const JsonValue* sid = params.is_object() ? params.find("session_id") : nullptr;
+        sid != nullptr && sid->is_string() && !session_id_.empty() &&
+        sid->as_string() != session_id_) {
+        return;
+    }
     if (type == "message.delta") {
         const JsonValue* text = body.is_object() ? body.find("text") : nullptr;
         if (text == nullptr || !text->is_string()) {
             return; // null text = segment boundary; nothing to render as a delta
         }
-        if (callback_) {
-            BridgeEvent event;
-            event.kind = BridgeEvent::Kind::ReplyDelta;
-            event.core_token = outstanding_token_;
-            event.text = text->as_string();
-            callback_(event);
-        }
+        BridgeEvent event;
+        event.kind = BridgeEvent::Kind::ReplyDelta;
+        event.core_token = outstanding_token_;
+        event.text = text->as_string();
+        queue_event(std::move(event));
         return;
     }
     if (type == "message.complete") {
@@ -504,9 +626,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         }
         outstanding_token_.clear();
         outstanding_admission_.clear();
-        if (callback_) {
-            callback_(event);
-        }
+        queue_event(std::move(event));
         return;
     }
     if (type == "session.usage") {
@@ -524,9 +644,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
                 event.compressions = count->as_int(-1);
             }
         }
-        if (callback_) {
-            callback_(event);
-        }
+        queue_event(std::move(event));
         return;
     }
     // message.interim / reasoning.* / tool.* etc.: surface concern (Phase 3), dropped here.
@@ -536,15 +654,19 @@ bool SessionBridge::pump(int timeout_ms) {
     if (!transport_) {
         return false;
     }
-    std::string message;
-    if (read_message(timeout_ms, message)) {
-        dispatch_message(message);
+    {
+        CallGuard guard(this);
+        std::string message;
+        if (read_message(timeout_ms, message)) {
+            dispatch_message(message);
+        }
     }
     return !transport_dead_;
 }
 
 std::optional<JsonValue> SessionBridge::rpc_call(const std::string& method, JsonValue params,
                                                  std::string& error) {
+    CallGuard guard(this);
     const long long id = next_rpc_id_++;
     if (!send_text_frame(build_rpc_request(id, method, std::move(params)), error)) {
         last_error_ = error;
@@ -600,13 +722,17 @@ bool SessionBridge::bind_session(std::string& error) {
         last_error_ = error;
         return false;
     }
+    const JsonValue* revision = result->find("revision");
+    const JsonValue* generation = result->find("execution_generation");
+    if (revision == nullptr || generation == nullptr || !revision->is_number() ||
+        !generation->is_number()) {
+        error = "session.create returned no revision fences";
+        last_error_ = error;
+        return false;
+    }
     session_id_ = id;
-    if (const JsonValue* revision = result->find("revision")) {
-        session_revision_ = revision->as_int(0);
-    }
-    if (const JsonValue* generation = result->find("execution_generation")) {
-        session_generation_ = generation->as_int(0);
-    }
+    session_revision_ = revision->as_int(0);
+    session_generation_ = generation->as_int(0);
     outstanding_token_.clear();
     outstanding_admission_.clear();
     return true;
@@ -622,13 +748,22 @@ bool SessionBridge::delete_session(std::string& error) {
     // first; a resume also re-subscribes this connection to the session.
     JsonValue::Object resume_params;
     resume_params.emplace_back("session_id", JsonValue(session_id_));
-    if (const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error)) {
-        if (const JsonValue* revision = resumed->find("revision")) {
-            session_revision_ = revision->as_int(session_revision_);
-        }
-        if (const JsonValue* generation = resumed->find("execution_generation")) {
-            session_generation_ = generation->as_int(session_generation_);
-        }
+    const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error);
+    if (!resumed.has_value()) {
+        error = "delete aborted: fence refresh failed: " + error;
+        last_error_ = error;
+        return false;
+    }
+    if (json_string_field(*resumed, "session_id") != session_id_) {
+        error = "delete aborted: resume returned a different session";
+        last_error_ = error;
+        return false;
+    }
+    if (const JsonValue* revision = resumed->find("revision")) {
+        session_revision_ = revision->as_int(session_revision_);
+    }
+    if (const JsonValue* generation = resumed->find("execution_generation")) {
+        session_generation_ = generation->as_int(session_generation_);
     }
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
@@ -642,6 +777,8 @@ bool SessionBridge::delete_session(std::string& error) {
         return false;
     }
     session_id_.clear();
+    session_revision_ = 0;
+    session_generation_ = 0;
     outstanding_token_.clear();
     outstanding_admission_.clear();
     return true;
@@ -656,6 +793,19 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
         last_error_ = outcome.error;
         return outcome;
     }
+    if (core_token.empty()) {
+        outcome.error = "empty core token";
+        last_error_ = outcome.error;
+        return outcome;
+    }
+    if (!outstanding_token_.empty()) {
+        outcome.error = "a turn is already outstanding";
+        last_error_ = outcome.error;
+        return outcome;
+    }
+    // Register before the RPC: events landing during the wait (fast
+    // completions) must correlate to this turn, not the previous one.
+    outstanding_token_ = core_token;
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
     params.emplace_back("text", JsonValue(text));
@@ -679,11 +829,17 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
 
     const auto result = rpc_call("prompt.submit", JsonValue(std::move(params)), outcome.error);
     if (!result.has_value()) {
+        outstanding_token_.clear();
+        return outcome;
+    }
+    outcome.admission_id = json_string_field(*result, "admission_id");
+    if (outcome.admission_id.empty()) {
+        outcome.error = "submit returned no admission_id";
+        last_error_ = outcome.error;
+        outstanding_token_.clear();
         return outcome;
     }
     outcome.ok = true;
-    outcome.admission_id = json_string_field(*result, "admission_id");
-    outstanding_token_ = core_token;
     outstanding_admission_ = outcome.admission_id;
     return outcome;
 }
@@ -704,7 +860,10 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
     if (!result.has_value()) {
         return false;
     }
-    if (admission_id == outstanding_admission_) {
+    // Clear outstanding only when the receipt says the turn is already
+    // terminal; otherwise its interrupted message.complete (still to come)
+    // clears it and carries the core token to BehaviourCore.
+    if (admission_id == outstanding_admission_ && json_string_field(*result, "status") == "terminal") {
         outstanding_token_.clear();
         outstanding_admission_.clear();
     }

@@ -96,6 +96,9 @@ struct ParseState {
         while (pos < text.size()) {
             const char c = text[pos++];
             if (c == '"') {
+                if (!g_utf8_validate(out.data(), out.size(), nullptr)) {
+                    return fail("invalid UTF-8 in string");
+                }
                 return true;
             }
             if (c == '\\') {
@@ -133,6 +136,8 @@ struct ParseState {
                             } else {
                                 return fail("unpaired surrogate");
                             }
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            return fail("unpaired low surrogate");
                         }
                         append_utf8(out, cp);
                         break;
@@ -308,7 +313,11 @@ void dump_escaped(const std::string& text, std::string& out) {
 }
 
 void dump_number(double value, std::string& out) {
-    if (std::isfinite(value) && std::floor(value) == value && std::fabs(value) < 9.0e15) {
+    if (!std::isfinite(value)) {
+        out += "null"; // JSON has no inf/nan literals; never emit invalid JSON
+        return;
+    }
+    if (std::floor(value) == value && std::fabs(value) < 9.0e15) {
         out += std::to_string(static_cast<long long>(value));
         return;
     }
@@ -382,7 +391,12 @@ double JsonValue::as_number(double fallback) const {
 
 long long JsonValue::as_int(long long fallback) const {
     if (is_number()) {
-        return static_cast<long long>(std::get<double>(storage_));
+        const double value = std::get<double>(storage_);
+        // Out-of-range/NaN double→integer conversion is UB; fall back instead.
+        if (!std::isfinite(value) || value >= 9223372036854775808.0 || value < -9223372036854775808.0) {
+            return fallback;
+        }
+        return static_cast<long long>(value);
     }
     return fallback;
 }
@@ -501,6 +515,11 @@ std::optional<WsFrame> WsDecoder::next_frame() {
     const std::uint8_t rsv = b0 & 0x70;
     const std::uint8_t opcode = b0 & 0x0F;
     const bool masked = (b1 & 0x80) != 0;
+    if (masked != expect_masked_) {
+        error_ = true;
+        error_message_ = "frame masking does not match connection direction";
+        return std::nullopt;
+    }
     std::uint64_t payload_len = b1 & 0x7F;
     std::size_t header = 2;
 
@@ -515,8 +534,18 @@ std::optional<WsFrame> WsDecoder::next_frame() {
         }
         payload_len = (static_cast<std::uint64_t>(buffer_[header]) << 8) | buffer_[header + 1];
         header += 2;
+        if (payload_len < 126) {
+            error_ = true;
+            error_message_ = "non-minimal 126-form length";
+            return std::nullopt;
+        }
     } else if (payload_len == 127) {
         if (buffer_.size() < header + 8) {
+            return std::nullopt;
+        }
+        if ((buffer_[header] & 0x80) != 0) {
+            error_ = true;
+            error_message_ = "127-form length with MSB set";
             return std::nullopt;
         }
         payload_len = 0;
@@ -524,6 +553,16 @@ std::optional<WsFrame> WsDecoder::next_frame() {
             payload_len = (payload_len << 8) | buffer_[header + i];
         }
         header += 8;
+        if (payload_len < 65536) {
+            error_ = true;
+            error_message_ = "non-minimal 127-form length";
+            return std::nullopt;
+        }
+    }
+    if (payload_len > kMaxWsPayloadBytes) {
+        error_ = true;
+        error_message_ = "frame payload exceeds size cap";
+        return std::nullopt;
     }
 
     const bool is_control = opcode >= 0x8;
@@ -546,8 +585,8 @@ std::optional<WsFrame> WsDecoder::next_frame() {
         std::memcpy(mask_key.data(), buffer_.data() + header, 4);
         header += 4;
     }
-    if (buffer_.size() < header + payload_len) {
-        return std::nullopt; // incomplete: wait for more bytes
+    if (buffer_.size() < header || payload_len > buffer_.size() - header) {
+        return std::nullopt; // incomplete: wait for more bytes (overflow-safe check)
     }
 
     WsFrame frame;
@@ -565,9 +604,19 @@ std::optional<WsFrame> WsDecoder::next_frame() {
 }
 
 std::optional<WsFrame> WsMessageAssembler::feed(const WsFrame& frame) {
+    if (error_) {
+        return std::nullopt;
+    }
     if (frame.opcode == kWsContinuation) {
         if (!in_fragment_) {
-            return std::nullopt; // stray continuation: drop
+            error_ = true;
+            error_message_ = "stray continuation frame";
+            return std::nullopt;
+        }
+        if (frame.payload.size() > kMaxWsMessageBytes - data_.size()) {
+            error_ = true;
+            error_message_ = "reassembled message exceeds size cap";
+            return std::nullopt;
         }
         data_.insert(data_.end(), frame.payload.begin(), frame.payload.end());
         if (!frame.fin) {
@@ -582,6 +631,16 @@ std::optional<WsFrame> WsMessageAssembler::feed(const WsFrame& frame) {
         return done;
     }
     if (frame.opcode == kWsText || frame.opcode == kWsBinary) {
+        if (in_fragment_) {
+            error_ = true;
+            error_message_ = "data frame during fragmented message";
+            return std::nullopt;
+        }
+        if (frame.payload.size() > kMaxWsMessageBytes) {
+            error_ = true;
+            error_message_ = "message exceeds size cap";
+            return std::nullopt;
+        }
         if (frame.fin) {
             return frame;
         }
@@ -612,6 +671,19 @@ std::string websocket_accept_key(std::string_view sec_websocket_key_base64) {
 }
 
 std::string build_handshake_request(const HandshakeRequestInput& input) {
+    const auto clean_field = [](const std::string& field) {
+        return field.find_first_of("\r\n") == std::string::npos;
+    };
+    if (input.host.empty() || input.key_base64.empty() || !clean_field(input.host) ||
+        !clean_field(input.path) || !clean_field(input.key_base64)) {
+        return {};
+    }
+    for (const std::string& protocol : input.subprotocols) {
+        if (!clean_field(protocol) || protocol.find(' ') != std::string::npos ||
+            protocol.find(',') != std::string::npos) {
+            return {};
+        }
+    }
     std::string out = "GET " + input.path + " HTTP/1.1\r\n";
     out += "Host: " + input.host;
     if (input.port != 0) {
@@ -681,8 +753,22 @@ HandshakeResponse parse_handshake_response(std::string_view response) {
             } else if (iequals(name, "upgrade")) {
                 has_upgrade = iequals(value, "websocket");
             } else if (iequals(name, "connection")) {
-                has_connection_upgrade = value.find("Upgrade") != std::string::npos ||
-                                         value.find("upgrade") != std::string::npos;
+                // Token list ("keep-alive, Upgrade"): exact token match, not substring.
+                std::size_t token_pos = 0;
+                const std::string_view value_view(value);
+                while (token_pos <= value_view.size()) {
+                    const std::size_t comma = value_view.find(',', token_pos);
+                    const std::string token = trim_view(value_view.substr(
+                        token_pos,
+                        comma == std::string_view::npos ? std::string_view::npos : comma - token_pos));
+                    if (iequals(token, "upgrade")) {
+                        has_connection_upgrade = true;
+                    }
+                    if (comma == std::string_view::npos) {
+                        break;
+                    }
+                    token_pos = comma + 1;
+                }
             }
         }
         if (next == std::string_view::npos) {
@@ -710,8 +796,8 @@ std::optional<WsUrl> parse_ws_url(std::string_view url) {
     const std::size_t slash = rest.find('/');
     const std::string_view authority = slash == std::string_view::npos ? rest : rest.substr(0, slash);
     out.path = slash == std::string_view::npos ? "/" : std::string(rest.substr(slash));
-    if (authority.empty()) {
-        return std::nullopt;
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return std::nullopt; // empty authority or userinfo: never dial either
     }
     if (authority.front() == '[') {
         const std::size_t close = authority.find(']');
@@ -723,10 +809,13 @@ std::optional<WsUrl> parse_ws_url(std::string_view url) {
             long long port = 0;
             const auto parsed = std::from_chars(authority.data() + close + 2,
                                                 authority.data() + authority.size(), port);
-            if (parsed.ec != std::errc{} || parsed.ptr != authority.data() + authority.size()) {
+            if (parsed.ec != std::errc{} || parsed.ptr != authority.data() + authority.size() ||
+                port <= 0 || port > 65535) {
                 return std::nullopt;
             }
             out.port = static_cast<int>(port);
+        } else if (close + 1 < authority.size()) {
+            return std::nullopt; // trailing junk after the bracketed host
         }
     } else {
         const std::size_t colon = authority.rfind(':');

@@ -81,8 +81,15 @@ inline std::vector<std::uint8_t> encode_ws_frame(bool fin, std::uint8_t opcode, 
 }
 
 // Incremental frame decoder: feed arbitrary chunks, pop complete frames.
+// Direction is strict per RFC 6455: a client-side decoder (expect_masked=false,
+// the production case) rejects masked server frames, and vice versa.
+inline constexpr std::uint64_t kMaxWsPayloadBytes = 16ull * 1024 * 1024;
+inline constexpr std::uint64_t kMaxWsMessageBytes = 16ull * 1024 * 1024;
+
 class WsDecoder {
 public:
+    explicit WsDecoder(bool expect_masked = false) : expect_masked_(expect_masked) {}
+
     void feed(const std::uint8_t* data, std::size_t len);
     void feed(std::string_view data) {
         feed(reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
@@ -92,6 +99,7 @@ public:
     [[nodiscard]] const std::string& error_message() const { return error_message_; }
 
 private:
+    bool expect_masked_ = false;
     std::vector<std::uint8_t> buffer_;
     bool error_ = false;
     std::string error_message_;
@@ -102,9 +110,13 @@ private:
 class WsMessageAssembler {
 public:
     std::optional<WsFrame> feed(const WsFrame& frame);
+    [[nodiscard]] bool error() const { return error_; }
+    [[nodiscard]] const std::string& error_message() const { return error_message_; }
 
 private:
     bool in_fragment_ = false;
+    bool error_ = false;
+    std::string error_message_;
     std::uint8_t opcode_ = kWsText;
     std::vector<std::uint8_t> data_;
 };

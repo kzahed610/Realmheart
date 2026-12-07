@@ -3,6 +3,7 @@
 #include "services/companion/GatewayProtocol.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -20,6 +21,8 @@ public:
     virtual bool write_all(const std::uint8_t* data, std::size_t len, std::string& error) = 0;
     // nullopt = timeout (no data); empty vector = EOF; otherwise the bytes read.
     virtual std::optional<std::vector<std::uint8_t>> read_some(int timeout_ms) = 0;
+    // Bound for write_all; transports that can block indefinitely must honor it.
+    virtual void set_write_timeout_ms(int /*timeout_ms*/) {}
     virtual void close() = 0;
 };
 
@@ -110,6 +113,20 @@ private:
     void handle_event_frame(const RpcMessage& message);
     std::optional<JsonValue> rpc_call(const std::string& method, JsonValue params, std::string& error);
 
+    // Reentrancy control: BridgeEvents are queued by dispatch and delivered
+    // to the callback only when the outermost bridge call returns, so a
+    // callback may safely call back into the bridge (submit next prompt etc).
+    void enter_call();
+    void leave_call();
+    void queue_event(BridgeEvent event);
+    void flush_events();
+
+    struct CallGuard {
+        SessionBridge* self;
+        explicit CallGuard(SessionBridge* bridge) : self(bridge) { self->enter_call(); }
+        ~CallGuard() { self->leave_call(); }
+    };
+
     BridgeConfig config_;
     EventCallback callback_;
 
@@ -121,6 +138,9 @@ private:
 
     long long next_rpc_id_ = 1;
     bool transport_dead_ = false;
+    int call_depth_ = 0;
+    bool flushing_events_ = false;
+    std::deque<BridgeEvent> pending_events_;
     std::string session_id_;
     long long session_revision_ = 0;
     long long session_generation_ = 0;

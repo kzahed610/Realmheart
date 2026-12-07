@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -36,12 +38,31 @@ public:
     explicit FdByteStream(int fd) : fd_(fd) {}
     ~FdByteStream() override { close(); }
 
+    void set_write_timeout_ms(int timeout_ms) override { write_timeout_ms_ = timeout_ms; }
+
     bool write_all(const std::uint8_t* data, std::size_t len, std::string& error) override {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(write_timeout_ms_);
         std::size_t sent = 0;
         while (sent < len) {
-            const ssize_t n = ::write(fd_, data + sent, len - sent);
+            pollfd pfd{};
+            pfd.fd = fd_;
+            pfd.events = POLLOUT;
+            const int ready = ::poll(&pfd, 1, 100);
+            if (ready < 0 && errno != EINTR) {
+                error = std::strerror(errno);
+                return false;
+            }
+            if (ready == 0) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    error = "write timed out (test transport)";
+                    return false;
+                }
+                continue;
+            }
+            const ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
             if (n < 0) {
-                if (errno == EINTR) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                     continue;
                 }
                 error = std::strerror(errno);
@@ -81,12 +102,13 @@ public:
 
 private:
     int fd_ = -1;
+    int write_timeout_ms_ = 10000;
 };
 
 bool write_all_fd(int fd, const std::string& data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
-        const ssize_t n = ::write(fd, data.data() + sent, data.size() - sent);
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
         if (n <= 0) {
             return false;
         }
@@ -157,6 +179,18 @@ public:
         return std::nullopt;
     }
 
+    // Script knobs (set from the test thread before connect/submit).
+    bool send_scripted_reply_on_submit = true;
+    bool omit_admission_on_submit = false;
+    bool omit_accept_on_handshake = false;
+    bool omit_create_fences = false;
+    bool fail_resume = false;
+    std::string cancel_status = "started";
+    std::string selected_subprotocol = "hermes-gateway-v1";
+    int submit_count = 0;
+
+    void inject_event(const std::string& type, const JsonValue& payload) { send_event(type, payload); }
+
 private:
     std::function<void(FakeGateway&)> on_submit; // runs after the submit response is sent
 
@@ -166,7 +200,7 @@ private:
         const std::size_t len = frame.size();
         std::size_t sent = 0;
         while (sent < len) {
-            const ssize_t n = ::write(fd_, frame.data() + sent, len - sent);
+            const ssize_t n = ::send(fd_, frame.data() + sent, len - sent, MSG_NOSIGNAL);
             if (n <= 0) {
                 return;
             }
@@ -218,15 +252,14 @@ private:
         const std::string request = read_until(fd_, "\r\n\r\n");
         const std::string key = header_value(request, "Sec-WebSocket-Key");
         const std::string accept = websocket_accept_key(key);
+        const std::string accept_line = omit_accept_on_handshake
+                                            ? std::string()
+                                            : "Sec-WebSocket-Accept: " + accept + "\r\n";
         const std::string response =
             "HTTP/1.1 101 Switching Protocols\r\n"
             "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " +
-            accept +
-            "\r\n"
-            "Sec-WebSocket-Protocol: hermes-gateway-v1\r\n"
-            "\r\n";
+            "Connection: Upgrade\r\n" +
+            accept_line + "Sec-WebSocket-Protocol: " + selected_subprotocol + "\r\n\r\n";
         if (!write_all_fd(fd_, response)) {
             return;
         }
@@ -236,7 +269,7 @@ private:
                               {"heartbeat", JsonValue(true)},
                               {"replay_epoch", JsonValue("test-epoch")}}));
 
-        WsDecoder decoder;
+        WsDecoder decoder(true); // client frames arrive masked
         while (!stop_) {
             pollfd pfd{};
             pfd.fd = fd_;
@@ -280,23 +313,36 @@ private:
         if (method == "ping") {
             respond(id, object_of({{"pong", JsonValue(true)}}));
         } else if (method == "session.create") {
-            respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
-                                   {"revision", JsonValue(0)},
-                                   {"execution_generation", JsonValue(0)}}));
+            if (omit_create_fences) {
+                respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")}}));
+            } else {
+                respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
+                                       {"revision", JsonValue(0)},
+                                       {"execution_generation", JsonValue(0)}}));
+            }
         } else if (method == "prompt.submit") {
-            respond(id, object_of({{"admission_id", JsonValue("adm-1")},
-                                   {"status", JsonValue("started")}}));
+            ++submit_count;
+            if (omit_admission_on_submit) {
+                respond(id, object_of({{"status", JsonValue("started")}}));
+            } else {
+                respond(id, object_of({{"admission_id", JsonValue("adm-" + std::to_string(submit_count))},
+                                       {"status", JsonValue("started")}}));
+            }
             if (on_submit) {
                 on_submit(*this);
-            } else {
+            } else if (send_scripted_reply_on_submit) {
                 send_event("message.delta", object_of({{"text", JsonValue("Hel")}}));
                 send_event("message.delta", object_of({{"text", JsonValue("lo")}}));
                 send_event("message.complete",
                            object_of({{"text", JsonValue("Hello")}, {"status", JsonValue("complete")}}));
             }
         } else if (method == "prompt.cancel") {
-            respond(id, object_of({{"status", JsonValue("terminal")}}));
+            respond(id, object_of({{"status", JsonValue(cancel_status)}}));
         } else if (method == "session.resume") {
+            if (fail_resume) {
+                respond_error(id, 4001, "resume refused (test)");
+                return;
+            }
             respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
                                    {"revision", JsonValue(7)},
                                    {"execution_generation", JsonValue(3)},
@@ -493,15 +539,178 @@ void test_connect_failure_is_honest() {
     require(!bridge.connected(), "bridge not connected after failure");
 }
 
+void test_submit_guards_and_cancel_retention() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->send_scripted_reply_on_submit = false;
+
+    const auto empty_token = rig.bridge.submit_prompt("", "hi", "", false, {});
+    require(!empty_token.ok, "empty core token refused");
+
+    const auto first = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(first.ok, "first submit accepted: " + first.error);
+
+    const auto second = rig.bridge.submit_prompt("turn-2", "again", "", false, {});
+    require(!second.ok, "submit while outstanding refused");
+
+    require(rig.bridge.cancel_prompt(first.admission_id, error), "cancel accepted: " + error);
+    const auto third = rig.bridge.submit_prompt("turn-2", "again", "", false, {});
+    require(!third.ok, "cancel ack (started) retains outstanding until terminal complete");
+
+    JsonValue::Object payload;
+    payload.emplace_back("text", JsonValue("partial"));
+    payload.emplace_back("status", JsonValue("interrupted"));
+    rig.gateway->inject_event("message.complete", JsonValue(std::move(payload)));
+    require(rig.pump_until_completed(), "interrupted completion delivered after cancel");
+    const BridgeEvent& done = rig.events.back();
+    require(done.core_token == "turn-1" && done.status == "interrupted",
+            "terminal complete carries the cancelled turn token");
+
+    const auto fourth = rig.bridge.submit_prompt("turn-2", "again", "", false, {});
+    require(fourth.ok, "submit allowed once terminal complete lands: " + fourth.error);
+}
+
+void test_missing_admission_fails_submit() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->omit_admission_on_submit = true;
+    rig.gateway->send_scripted_reply_on_submit = false;
+    const auto outcome = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(!outcome.ok, "submit without admission_id fails");
+    rig.gateway->omit_admission_on_submit = false;
+    const auto retry = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(retry.ok, "outstanding cleared after admission-less submit: " + retry.error);
+}
+
+void test_callback_reentrancy() {
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair created");
+    FakeGateway gateway(fds[1]);
+    gateway.start();
+
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.rpc_timeout_ms = 5000;
+    const int client_fd = fds[0];
+    config.transport_factory = [client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(client_fd));
+    };
+
+    std::vector<BridgeEvent> events;
+    bool submitted_second = false;
+    SessionBridge::SubmitOutcome second;
+    std::unique_ptr<SessionBridge> bridge;
+    bridge = std::make_unique<SessionBridge>(config, [&](const BridgeEvent& event) {
+        events.push_back(event);
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-1" &&
+            !submitted_second) {
+            submitted_second = true;
+            second = bridge->submit_prompt("turn-2", "again", "", false, {});
+        }
+    });
+
+    std::string error;
+    require(bridge->connect(error), "connect: " + error);
+    require(bridge->bind_session(error), "bind: " + error);
+    const auto first = bridge->submit_prompt("turn-1", "hello", "", false, {});
+    require(first.ok, "first submit accepted: " + first.error);
+    for (int i = 0; i < 200; ++i) {
+        bridge->pump(50);
+        bool saw_second = false;
+        for (const auto& event : events) {
+            if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-2") {
+                saw_second = true;
+            }
+        }
+        if (saw_second) {
+            break;
+        }
+    }
+    require(submitted_second, "callback submitted the follow-up turn");
+    require(second.ok && second.admission_id == "adm-2",
+            "reentrant submit succeeds with its own admission: " + second.error);
+    bool saw_turn2_complete = false;
+    for (const auto& event : events) {
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-2") {
+            saw_turn2_complete = true;
+        }
+    }
+    require(saw_turn2_complete, "follow-up completion delivered with its token");
+}
+
+void test_handshake_strictness_and_loopback() {
+    {
+        Rig rig;
+        rig.gateway->omit_accept_on_handshake = true;
+        std::string error;
+        require(!rig.bridge.connect(error), "missing Sec-WebSocket-Accept refused");
+    }
+    {
+        Rig rig;
+        rig.gateway->selected_subprotocol = "bogus-proto";
+        std::string error;
+        require(!rig.bridge.connect(error), "unoffered subprotocol refused");
+    }
+    {
+        int factory_calls = 0;
+        BridgeConfig config;
+        config.ws_url_override = "ws://203.0.113.1:9/api/ws";
+        config.subprotocols_override = {"hermes-gateway-v1"};
+        config.transport_factory = [&factory_calls](const std::string&, int, std::string& error) {
+            ++factory_calls;
+            error = "must not dial";
+            return std::unique_ptr<ByteStream>(nullptr);
+        };
+        SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+        std::string error;
+        require(!bridge.connect(error), "non-loopback plaintext ws refused");
+        require(factory_calls == 0, "transport never dialled for non-loopback ws");
+        require(error.find("loopback") != std::string::npos, "loopback refusal explains itself");
+    }
+}
+
+void test_bind_requires_fences_and_delete_resume_abort() {
+    {
+        Rig rig;
+        std::string error;
+        require(rig.bridge.connect(error), "connect: " + error);
+        rig.gateway->omit_create_fences = true;
+        require(!rig.bridge.bind_session(error), "bind without fences refused");
+        require(rig.bridge.session_id().empty(), "no session stored without fences");
+    }
+    {
+        Rig rig;
+        std::string error;
+        require(rig.bridge.connect(error), "connect: " + error);
+        require(rig.bridge.bind_session(error), "bind: " + error);
+        rig.gateway->fail_resume = true;
+        require(!rig.bridge.delete_session(error), "delete aborts when fence refresh fails");
+        require(!rig.gateway->find("session.mutate").has_value(),
+                "no mutate sent after failed fence refresh");
+        require(!rig.bridge.session_id().empty(), "session retained after aborted delete");
+    }
+}
+
 } // namespace
 
 int main() {
+    std::signal(SIGPIPE, SIG_IGN); // socketpair teardowns race the fake gateway thread
     test_connect_and_bind();
     test_submit_stream_and_complete();
     test_hidden_submit_shape();
     test_cancel_and_stats_and_attach();
     test_submit_before_bind_fails_cleanly();
     test_connect_failure_is_honest();
+    test_submit_guards_and_cancel_retention();
+    test_missing_admission_fails_submit();
+    test_callback_reentrancy();
+    test_handshake_strictness_and_loopback();
+    test_bind_requires_fences_and_delete_resume_abort();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;
