@@ -129,6 +129,8 @@ private:
     bool revealed_ = false;
     double docked_fraction_ = 1.0;
     std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;
+    int hotspot_region_width_ = 0;
+    int hotspot_region_height_ = 0;
 
     // Bridge worker (slice 2): owns the SessionBridge on its own thread;
     // commands flow UI→worker, events marshal back via idle callbacks.

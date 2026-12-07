@@ -309,9 +309,29 @@ void CompanionController::build_hotspot() {
     gtk_widget_set_hexpand(button, TRUE);
     gtk_widget_set_vexpand(button, TRUE);
     g_signal_connect(button, "clicked", G_CALLBACK(on_hotspot_clicked), this);
-    gtk_window_set_child(GTK_WINDOW(hotspot_window_), button);
 
-    gtk_widget_add_tick_callback(hotspot_window_, on_hotspot_tick, nullptr, nullptr);
+    // The sidebar hotspot carries a commit-pixel drawing area for a reason:
+    // a fully transparent window may never commit a frame, and uncommitted
+    // layer surfaces are neither listed nor hit-testable. Mirror that here.
+    auto* commit_pixel = gtk_drawing_area_new();
+    gtk_widget_set_can_target(commit_pixel, FALSE);
+    gtk_widget_set_hexpand(commit_pixel, TRUE);
+    gtk_widget_set_vexpand(commit_pixel, TRUE);
+    gtk_drawing_area_set_draw_func(
+        GTK_DRAWING_AREA(commit_pixel),
+        [](GtkDrawingArea*, cairo_t* cr, int /*width*/, int /*height*/, gpointer /*data*/) {
+            cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
+            cairo_rectangle(cr, 0.0, 0.0, 1.0, 1.0);
+            cairo_fill(cr);
+        },
+        nullptr, nullptr);
+
+    auto* overlay = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), button);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), commit_pixel);
+    gtk_window_set_child(GTK_WINDOW(hotspot_window_), overlay);
+
+    gtk_widget_add_tick_callback(hotspot_window_, on_hotspot_tick, this, nullptr);
     gtk_window_present(GTK_WINDOW(hotspot_window_));
 }
 
@@ -571,12 +591,18 @@ void CompanionController::on_backdrop_resize(GtkWidget* /*widget*/, int width, i
     static_cast<CompanionController*>(data)->update_input_region(width, height);
 }
 
-gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer /*data*/) {
+gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
     const int width = gtk_widget_get_width(widget);
     const int height = gtk_widget_get_height(widget);
     if (width <= 0 || height <= 0) {
         return G_SOURCE_CONTINUE;
     }
+    if (width == self->hotspot_region_width_ && height == self->hotspot_region_height_) {
+        return G_SOURCE_CONTINUE;
+    }
+    self->hotspot_region_width_ = width;
+    self->hotspot_region_height_ = height;
     GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(widget));
     if (surface == nullptr) {
         return G_SOURCE_CONTINUE;
@@ -592,7 +618,9 @@ gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* 
     cairo_region_union_rectangle(region, &rect);
     gdk_surface_set_input_region(surface, region);
     cairo_region_destroy(region);
-    return G_SOURCE_REMOVE;
+    // Persistent: the first tick may see the pre-stretch default size; keep
+    // correcting the strip whenever the allocation changes (monitor moves).
+    return G_SOURCE_CONTINUE;
 }
 
 // --- Bridge worker (slice 2) ---------------------------------------------------

@@ -3811,6 +3811,9 @@ private:
         for (int index = 0; index < count; ++index) {
             create_monitor_hotspot(index);
         }
+        // Companion hotspot must exist from boot/rebuild, not only after the
+        // first toggle command (lazy creation would leave the top edge dead).
+        ensure_companion();
         const bool lock_surfaces_must_hide =
             terminal_lock_active || fallback_lock_active ||
             lock_choreography_pending_ || native_lock_visible;
