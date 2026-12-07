@@ -195,8 +195,8 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
     struct AttachState {
         GSubprocess* process = nullptr;
         GMainContext* context = nullptr;
-        bool owns_refs = false; // transferred to the callback on grace expiry
-        bool done = false;
+        std::atomic<bool> owns_refs{false}; // transferred to the callback on grace expiry
+        std::atomic<bool> done{false};
         std::string output;
     };
     // Dedicated context created BEFORE the async launch: GLib binds the
@@ -228,13 +228,13 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
             if (err_text != nullptr) {
                 g_free(err_text);
             }
-            attach_state->done = true;
-            if (attach_state->owns_refs) {
+            attach_state->done.store(true);
+            if (attach_state->owns_refs.load()) {
                 // Timeout path transferred ownership: release here, whenever
                 // the callback eventually fires. No UAF either way (heap state).
                 g_object_unref(attach_state->process);
                 g_main_context_unref(attach_state->context);
-                attach_state->owns_refs = false;
+                attach_state->owns_refs.store(false);
             }
         },
         holder);
@@ -242,7 +242,8 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(config_.attach_timeout_ms);
     bool timed_out = false;
-    while (!state->done) {
+    bool transferred = false; // main-thread local: sole decider of cleanup below
+    while (!state->done.load()) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    deadline - std::chrono::steady_clock::now())
                                    .count();
@@ -252,21 +253,26 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
             // Drain (bounded grace) so the completion callback fires while
             // `state` is still owned here; never return with it pending.
             const auto grace = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (!state->done && std::chrono::steady_clock::now() < grace) {
+            while (!state->done.load() && std::chrono::steady_clock::now() < grace) {
                 g_main_context_iteration(context, FALSE);
                 g_poll(nullptr, 0, 10);
             }
-            if (!state->done) {
+            if (!state->done.load()) {
                 // Callback still pending (e.g. a grandchild holds stdout):
                 // transfer context/process ownership to it instead of
                 // unreffing live objects here, and pump the transferred
                 // context from a detached thread until the callback fires
                 // and releases the refs (an orphaned context nobody iterates
-                // would leak permanently).
-                state->owns_refs = true;
+                // would leak permanently). The transfer decision is made
+                // BEFORE spawning and branched on locally below, so the
+                // cross-thread owns_refs flag can never double-release: if
+                // the callback already fired, it saw owns_refs=false and did
+                // not unref — at worst a leak in that narrow race, never UAF.
+                state->owns_refs.store(true);
+                transferred = true;
                 GMainContext* pump_context = state->context;
                 std::thread([pump_context, state]() {
-                    while (!state->done) {
+                    while (!state->done.load()) {
                         g_main_context_iteration(pump_context, TRUE);
                     }
                 }).detach();
@@ -278,7 +284,7 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
     }
     g_main_context_pop_thread_default(context);
     int exit_status = -1;
-    if (!state->owns_refs) {
+    if (!transferred) {
         g_main_context_unref(context);
         g_subprocess_wait(process, nullptr, nullptr);
         exit_status = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : -1;
@@ -407,14 +413,16 @@ bool SessionBridge::connect(std::string& error) {
         return false;
     }
 
-    if (config_.transport_factory) {
-        transport_ = config_.transport_factory(parsed_url->host, parsed_url->port, error);
-    } else {
-        transport_ = make_gsocket_transport(parsed_url->host, parsed_url->port, error);
-    }
-    if (!transport_) {
+    std::unique_ptr<ByteStream> created = config_.transport_factory
+                                              ? config_.transport_factory(parsed_url->host, parsed_url->port, error)
+                                              : make_gsocket_transport(parsed_url->host, parsed_url->port, error);
+    if (!created) {
         last_error_ = error;
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(transport_mutex_);
+        transport_ = std::move(created);
     }
     transport_->set_write_timeout_ms(config_.rpc_timeout_ms);
 
@@ -524,9 +532,12 @@ bool SessionBridge::dial_and_handshake(const WsUrl& url, const std::vector<std::
 
 void SessionBridge::disconnect() {
     CallGuard guard(this);
-    if (transport_) {
-        transport_->close();
-        transport_.reset();
+    {
+        std::lock_guard<std::mutex> lock(transport_mutex_);
+        if (transport_) {
+            transport_->close();
+            transport_.reset();
+        }
     }
     decoder_ = WsDecoder{};
     assembler_ = WsMessageAssembler{};
@@ -862,41 +873,8 @@ bool SessionBridge::delete_session(std::string& error) {
         last_error_ = error;
         return false;
     }
-    // Fences captured at bind go stale the moment a turn settles (the turn
-    // bumps revision+generation), so refresh them from a resume snapshot
-    // first; a resume also re-subscribes this connection to the session.
-    JsonValue::Object resume_params;
-    resume_params.emplace_back("session_id", JsonValue(session_id_));
-    const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error);
-    if (!resumed.has_value()) {
-        error = "delete aborted: fence refresh failed: " + error;
-        last_error_ = error;
-        return false;
-    }
-    if (json_string_field(*resumed, "session_id") != session_id_) {
-        error = "delete aborted: resume returned a different session";
-        last_error_ = error;
-        return false;
-    }
-    const JsonValue* revision = resumed->find("revision");
-    const JsonValue* generation = resumed->find("execution_generation");
-    if (revision == nullptr || generation == nullptr || !revision->is_number() ||
-        !generation->is_number()) {
-        error = "delete aborted: resume returned no revision fences";
-        last_error_ = error;
-        return false;
-    }
-    session_revision_ = revision->as_int(session_revision_);
-    session_generation_ = generation->as_int(session_generation_);
-    JsonValue::Object params;
-    params.emplace_back("session_id", JsonValue(session_id_));
-    params.emplace_back("request_id", JsonValue(unique_request_id("companion-delete-")));
-    params.emplace_back("expected_revision", JsonValue(session_revision_));
-    params.emplace_back("expected_generation", JsonValue(session_generation_));
-    params.emplace_back("operation", JsonValue("delete"));
-    params.emplace_back("payload", JsonValue(JsonValue::Object{}));
-    const auto result = rpc_call("session.mutate", JsonValue(std::move(params)), error);
-    if (!result.has_value()) {
+    const std::string id = session_id_;
+    if (!delete_session_id(id, session_revision_, session_generation_, error)) {
         return false;
     }
     session_id_.clear();
@@ -905,6 +883,53 @@ bool SessionBridge::delete_session(std::string& error) {
     outstanding_token_.clear();
     outstanding_admission_.clear();
     return true;
+}
+
+bool SessionBridge::delete_session_id(const std::string& id, long long revision, long long generation,
+                                      std::string& error) {
+    CallGuard guard(this);
+    if (!connected() || id.empty()) {
+        error = "no bound session";
+        return false;
+    }
+    // Fences go stale the moment a turn settles, so refresh them from a
+    // resume snapshot for THIS id first; abort on any mismatch.
+    JsonValue::Object resume_params;
+    resume_params.emplace_back("session_id", JsonValue(id));
+    const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error);
+    if (!resumed.has_value()) {
+        error = "delete aborted: fence refresh failed: " + error;
+        last_error_ = error;
+        return false;
+    }
+    if (json_string_field(*resumed, "session_id") != id) {
+        error = "delete aborted: resume returned a different session";
+        last_error_ = error;
+        return false;
+    }
+    const JsonValue* rev = resumed->find("revision");
+    const JsonValue* gen = resumed->find("execution_generation");
+    if (rev == nullptr || gen == nullptr || !rev->is_number() || !gen->is_number()) {
+        error = "delete aborted: resume returned no revision fences";
+        last_error_ = error;
+        return false;
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(id));
+    params.emplace_back("request_id", JsonValue(unique_request_id("companion-delete-")));
+    params.emplace_back("expected_revision", JsonValue(rev->as_int(revision)));
+    params.emplace_back("expected_generation", JsonValue(gen->as_int(generation)));
+    params.emplace_back("operation", JsonValue("delete"));
+    params.emplace_back("payload", JsonValue(JsonValue::Object{}));
+    const auto result = rpc_call("session.mutate", JsonValue(std::move(params)), error);
+    return result.has_value();
+}
+
+void SessionBridge::interrupt() {
+    std::lock_guard<std::mutex> lock(transport_mutex_);
+    if (transport_) {
+        transport_->close();
+    }
 }
 
 SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
@@ -974,6 +999,7 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
         // Early completion already settled this turn during the RPC wait:
         // tombstone its admission instead of resurrecting the binding.
         settled_admission_ = outcome.admission_id;
+        outcome.settled_during_submit = true;
     }
     return outcome;
 }

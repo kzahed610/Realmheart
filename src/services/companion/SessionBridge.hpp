@@ -2,10 +2,12 @@
 
 #include "services/companion/GatewayProtocol.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -82,10 +84,20 @@ public:
 
     bool bind_session(std::string& error); // create hidden titled session; stores session_id
     bool delete_session(std::string& error); // session.mutate delete with bind-time fences
+    // Delete an arbitrary (e.g. orphaned by a rebind) session by id: refreshes
+    // its fences via resume, then mutates. Does not touch bound-session state.
+    bool delete_session_id(const std::string& id, long long revision, long long generation,
+                           std::string& error);
+    // Close the transport from another thread (bounded join on shutdown):
+    // blocked reads/writes wake with errors instead of parking forever.
+    void interrupt();
+    [[nodiscard]] long long session_revision() const { return session_revision_; }
+    [[nodiscard]] long long session_generation() const { return session_generation_; }
     [[nodiscard]] const std::string& session_id() const { return session_id_; }
 
     struct SubmitOutcome {
         bool ok = false;
+        bool settled_during_submit = false; // completion landed during the submit RPC itself
         std::string admission_id;
         std::string error;
     };
@@ -133,6 +145,7 @@ private:
     EventCallback callback_;
 
     std::unique_ptr<ByteStream> transport_;
+    std::mutex transport_mutex_; // guards transport_ assignment/reset vs interrupt()
     WsDecoder decoder_;
     WsMessageAssembler assembler_;
     bool handshake_done_ = false;

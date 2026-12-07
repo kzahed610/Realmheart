@@ -81,6 +81,7 @@ enum class EffectKind {
     SetGatewayStatus, // gateway_reachable + text: reason
     SendHeldStatus,   // text: status line shown while a send waits on annotation
     PresentNudge,     // text: nudge being surfaced
+    ReplyFailed,      // text: user-facing failure detail for a token that never reached the model
 };
 
 struct Effect {
@@ -120,6 +121,7 @@ struct CompanionEvent {
         CompactionCountObserved, // count field
         SessionRenewed,          // flag: success
         InboxCardDismissed,      // token: notice id
+        UserRequestedNewSession, // UI button: cancel current turn state, start fresh
     };
 
     Kind kind = Kind::ComponentEnabled;
@@ -132,6 +134,7 @@ struct CompanionEvent {
     Urgency urgency = Urgency::Normal;
     TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
     int count = 0;
+    bool failed = false; // ReplyCompleted: turn failed before reaching the model
     std::uint64_t generation = 0; // TimeoutFired: arming generation the fire answers
 
     bool operator==(const CompanionEvent&) const = default;
@@ -143,7 +146,7 @@ struct CompanionEvent {
     static CompanionEvent user_closed_widget();
     static CompanionEvent prompt_submit_requested(std::string text);
     static CompanionEvent reply_delta(std::string text, std::string token);
-    static CompanionEvent reply_completed(std::string text, std::string token);
+    static CompanionEvent reply_completed(std::string text, std::string token, bool failed = false);
     static CompanionEvent proactive_notice(std::string notice_id, std::string summary,
                                            NoticeSource source, Urgency urgency);
     static CompanionEvent telemetry_notice(std::string notice_id, std::string summary,
@@ -160,6 +163,7 @@ struct CompanionEvent {
     static CompanionEvent compaction_count_observed(int count);
     static CompanionEvent session_renewed(bool success);
     static CompanionEvent inbox_card_dismissed(std::string notice_id);
+    static CompanionEvent user_requested_new_session();
 };
 
 // Pure companion behaviour state machine (Architecture §3): typed events in,
@@ -234,7 +238,7 @@ private:
     void send_now(std::vector<Effect>& effects, const std::string& text);
     void handle_speech_final(std::vector<Effect>& effects, const std::string& text);
     void handle_reply_completed(std::vector<Effect>& effects, const std::string& text,
-                                const std::string& token);
+                                const std::string& token, bool failed);
     void handle_quiet_context(std::vector<Effect>& effects, bool active, QuietReason reason);
 
     CompanionConfig config_;

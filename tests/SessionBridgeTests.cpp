@@ -897,6 +897,7 @@ void test_complete_before_submit_response() {
         }
     }
     require(submitted_second, "callback submitted turn-2 after early completion");
+    require(second.settled_during_submit, "turn-2 also settled during its submit RPC");
     require(second.ok && second.admission_id == "adm-2",
             "turn-2 admission binding survives complete-before-response: " + second.error);
     bool saw_turn2 = false;
@@ -1067,6 +1068,47 @@ void test_attach_grandchild_holds_stdout() {
     std::filesystem::remove(script);
 }
 
+int count_open_fds() {
+    int count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+        (void)entry;
+        ++count;
+    }
+    return count;
+}
+
+void test_attach_grandchild_releases_eventually() {
+    // Grandchild holds stdout for ~3s: attach times out, ownership transfers
+    // to a pump thread, and every fd is released once EOF lands (~3s).
+    const int baseline_fds = count_open_fds();
+    const std::string script = write_fake_hermes_script("#!/bin/sh\nsleep 3 &\nwait\n");
+    BridgeConfig config;
+    config.hermes_binary = script;
+    config.attach_timeout_ms = 400;
+    config.transport_factory = [](const std::string&, int, std::string& error) {
+        error = "dial refused (test)";
+        return std::unique_ptr<ByteStream>(nullptr);
+    };
+    SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+    std::string error;
+    require(!bridge.connect(error), "grandchild-held attach fails connect");
+    require(error.find("timed out") != std::string::npos, "grandchild attach reports timeout: " + error);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    int settled_fds = -1;
+    while (std::chrono::steady_clock::now() < deadline) {
+        settled_fds = count_open_fds();
+        if (settled_fds <= baseline_fds + 2) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    require(settled_fds >= 0 && settled_fds <= baseline_fds + 2,
+            "attach fds released after grandchild exit (baseline=" + std::to_string(baseline_fds) +
+                " settled=" + std::to_string(settled_fds) + ")");
+    std::filesystem::remove(script);
+}
+
 } // namespace
 
 int main() {
@@ -1092,6 +1134,7 @@ int main() {
     test_admission_tombstone_window();
     test_cancel_unknown_synthesizes();
     test_attach_grandchild_holds_stdout();
+    test_attach_grandchild_releases_eventually();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;

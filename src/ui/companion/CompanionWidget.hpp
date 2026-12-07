@@ -134,6 +134,7 @@ private:
     // commands flow UI→worker, events marshal back via idle callbacks.
     std::thread bridge_thread_;
     std::atomic<bool> bridge_stop_{false};
+    std::atomic<services::companion::SessionBridge*> worker_bridge_{nullptr};
     std::mutex bridge_mutex_;
     std::condition_variable bridge_cv_;
     std::deque<BridgeCommand> bridge_commands_;

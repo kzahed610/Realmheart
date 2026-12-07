@@ -898,6 +898,57 @@ void test_nudging_annotation_teardown() {
     }
 }
 
+void test_user_requested_new_session() {
+    // IdleVisible: plain StartNewSession, state unchanged.
+    {
+        BehaviourCore core = visible_core();
+        const auto effects = core.handle(CompanionEvent::user_requested_new_session());
+        require(has(effects, EffectKind::StartNewSession), "button emits StartNewSession");
+        require_state(core, CompanionState::IdleVisible, "idle-visible stays after new-session request");
+    }
+    // Thinking with an outstanding turn: cancel it, then start new.
+    {
+        std::string token;
+        BehaviourCore core = thinking_core(&token);
+        const auto effects = core.handle(CompanionEvent::user_requested_new_session());
+        const Effect* cancel = find_kind(effects, EffectKind::CancelPrompt);
+        require(cancel != nullptr && cancel->token == token, "new-session cancels the outstanding turn");
+        require(has(effects, EffectKind::StartNewSession), "new-session requested after cancel");
+        require_state(core, CompanionState::IdleVisible, "thinking returns to idle-visible on new session");
+    }
+    // Listening (voice): stop listening and exit voice mode.
+    {
+        BehaviourCore core = listening_core();
+        const auto effects = core.handle(CompanionEvent::user_requested_new_session());
+        require(has(effects, EffectKind::StopListening), "voice stopped on new-session request");
+        require(!core.voice_active(), "voice mode exited on new-session request");
+        require_state(core, CompanionState::IdleVisible, "listening returns to idle-visible");
+    }
+}
+
+void test_failed_completion_paths() {
+    // Normal token + failed: ReplyFailed effect, turn unstuck.
+    {
+        std::string token;
+        BehaviourCore core = thinking_core(&token);
+        const auto effects =
+            core.handle(CompanionEvent::reply_completed("the undelivered text", token, true));
+        const Effect* failure = find_kind(effects, EffectKind::ReplyFailed);
+        require(failure != nullptr && failure->text == "the undelivered text",
+                "failed normal completion emits ReplyFailed carrying the user text");
+        require_state(core, CompanionState::IdleVisible, "failed completion unsticks Thinking");
+    }
+    // Hidden token + failed: treated as NO_REPLY (stay quiet), never prose-as-nudge.
+    {
+        BehaviourCore core;
+        const std::string hidden_token = quiet_held_core(core);
+        const auto effects =
+            core.handle(CompanionEvent::reply_completed("anything", hidden_token, true));
+        require_state(core, CompanionState::QuietHeld, "failed hidden completion stays quiet-held");
+        require(!has(effects, EffectKind::PresentNudge), "failure prose never presented as nudge");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -933,6 +984,8 @@ int main() {
     test_empty_token_annotation_flushes();
     test_annotation_discard_nonvoice_close();
     test_nudging_annotation_teardown();
+    test_user_requested_new_session();
+    test_failed_completion_paths();
 
     std::cout << "Companion BehaviourCore tests passed (" << g_checks << " checks)\n";
     return 0;

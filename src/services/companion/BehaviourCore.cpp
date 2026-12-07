@@ -67,10 +67,11 @@ CompanionEvent CompanionEvent::reply_delta(std::string text, std::string token) 
     return event;
 }
 
-CompanionEvent CompanionEvent::reply_completed(std::string text, std::string token) {
+CompanionEvent CompanionEvent::reply_completed(std::string text, std::string token, bool failed) {
     CompanionEvent event = simple(Kind::ReplyCompleted);
     event.text = std::move(text);
     event.token = std::move(token);
+    event.failed = failed;
     return event;
 }
 
@@ -149,6 +150,10 @@ CompanionEvent CompanionEvent::inbox_card_dismissed(std::string notice_id) {
     CompanionEvent event = simple(Kind::InboxCardDismissed);
     event.token = std::move(notice_id);
     return event;
+}
+
+CompanionEvent CompanionEvent::user_requested_new_session() {
+    return simple(Kind::UserRequestedNewSession);
 }
 
 // --- BehaviourCore ------------------------------------------------------------
@@ -422,12 +427,22 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
 }
 
 void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const std::string& text,
-                                           const std::string& token) {
+                                           const std::string& token, bool failed) {
     const bool empty = trim_copy(text).empty();
 
     // Normal user turn: route strictly by outstanding token.
     if (!token.empty() && token == outstanding_normal_token_) {
         outstanding_normal_token_.clear();
+        if (failed) {
+            // Never reached the model (bridge-side failure): surface a
+            // failure notice instead of a fabricated reply, and unstick.
+            Effect failure;
+            failure.kind = EffectKind::ReplyFailed;
+            failure.text = text;
+            effects.push_back(std::move(failure));
+            state_ = CompanionState::IdleVisible;
+            return;
+        }
         if (empty) {
             // Degenerate completion: clear the turn, surface nothing new.
             if (quiet_active_) {
@@ -481,7 +496,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
 
     // Hidden quiet-handshake turn: route strictly by quiet token.
     if (state_ == CompanionState::QuietHeld && !token.empty() && token == quiet_turn_token_) {
-        const bool no_reply = is_no_reply(text);
+        const bool no_reply = failed || is_no_reply(text);
         const std::string held = held_reply_text_;
 
         if (quiet_phase_ == QuietPhase::AwaitingHiddenReply) {
@@ -737,6 +752,59 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         return effects;
     }
 
+    if (event.kind == CompanionEvent::Kind::UserRequestedNewSession) {
+        // UI button: abandon the current turn/session state entirely and
+        // start fresh through the bridge renewal path.
+        if (!outstanding_normal_token_.empty()) {
+            Effect cancel;
+            cancel.kind = EffectKind::CancelPrompt;
+            cancel.token = outstanding_normal_token_;
+            effects.push_back(std::move(cancel));
+            outstanding_normal_token_.clear();
+        }
+        if ((quiet_phase_ == QuietPhase::AwaitingHiddenReply ||
+             quiet_phase_ == QuietPhase::AwaitingNudgeReply) &&
+            !quiet_turn_token_.empty()) {
+            Effect cancel;
+            cancel.kind = EffectKind::CancelPrompt;
+            cancel.token = quiet_turn_token_;
+            effects.push_back(std::move(cancel));
+            Effect remove;
+            remove.kind = EffectKind::DeleteTurn;
+            remove.token = quiet_turn_token_;
+            effects.push_back(std::move(remove));
+        }
+        clear_annotation_state();
+        if (voice_active_) {
+            if (state_ == CompanionState::Speaking) {
+                Effect stop;
+                stop.kind = EffectKind::StopTts;
+                effects.push_back(std::move(stop));
+            }
+            Effect stop_listening;
+            stop_listening.kind = EffectKind::StopListening;
+            effects.push_back(std::move(stop_listening));
+            for (const TimeoutKind kind : {TimeoutKind::SilenceAfterWake, TimeoutKind::FollowupSilence}) {
+                Effect cancel_timeout;
+                cancel_timeout.kind = EffectKind::CancelTimeout;
+                cancel_timeout.timeout_kind = kind;
+                effects.push_back(std::move(cancel_timeout));
+            }
+            voice_active_ = false;
+        }
+        clear_quiet_hold();
+        new_session_reflex_pending_ = true;
+        Effect start_new;
+        start_new.kind = EffectKind::StartNewSession;
+        effects.push_back(std::move(start_new));
+        if (state_ == CompanionState::Listening || state_ == CompanionState::Thinking ||
+            state_ == CompanionState::Speaking || state_ == CompanionState::QuietHeld ||
+            state_ == CompanionState::Nudging) {
+            state_ = CompanionState::IdleVisible;
+        }
+        return effects;
+    }
+
     // Annotation send gate (§5.2): accepted wherever a surface can be marking.
     if (event.kind == CompanionEvent::Kind::AnnotationMarkStarted ||
         event.kind == CompanionEvent::Kind::AnnotationCompleted ||
@@ -796,7 +864,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             } else if (event.kind == CompanionEvent::Kind::WakeWordDetected && !quiet_active_) {
                 enter_listening(effects, true);
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
-                handle_reply_completed(effects, event.text, event.token);
+                handle_reply_completed(effects, event.text, event.token, event.failed);
             }
             break;
 
@@ -826,7 +894,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 }
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
                 // Turn finished while the widget was reopened mid-flight.
-                handle_reply_completed(effects, event.text, event.token);
+                handle_reply_completed(effects, event.text, event.token, event.failed);
             }
             break;
 
@@ -880,7 +948,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                     effects.push_back(std::move(delta));
                 }
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
-                handle_reply_completed(effects, event.text, event.token);
+                handle_reply_completed(effects, event.text, event.token, event.failed);
             } else if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
                 exit_voice(effects, false);
                 Effect hide;
@@ -921,7 +989,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
 
         case CompanionState::QuietHeld:
             if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
-                handle_reply_completed(effects, event.text, event.token);
+                handle_reply_completed(effects, event.text, event.token, event.failed);
             } else if (event.kind == CompanionEvent::Kind::UserOpenedWidget) {
                 if (quiet_phase_ == QuietPhase::AwaitingHiddenReply ||
                     quiet_phase_ == QuietPhase::AwaitingNudgeReply) {
