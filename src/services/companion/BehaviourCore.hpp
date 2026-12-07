@@ -1,0 +1,251 @@
+#pragma once
+
+#include "services/companion/ReflexMatcher.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace realmheart::services::companion {
+
+// Companion states (Architecture §3.1). Voice mode is an orthogonal flag:
+// Listening/Thinking/Speaking while voice_active_ is the §7.1 pipeline.
+enum class CompanionState {
+    Disabled,     // optional component not installed/enabled
+    Dormant,      // enabled, gateway unreachable
+    IdleHidden,   // resting; background hooks active, no surface
+    IdleVisible,  // home widget open
+    Listening,    // voice: STT capturing (interim subtitles live)
+    Thinking,     // prompt sent, reply streaming
+    Speaking,     // TTS playing buffered reply
+    QuietHeld,    // result ready but quiet context active; withheld
+    Nudging,      // urgent/approved nudge being surfaced
+};
+
+enum class QuietReason {
+    None,
+    Fullscreen,
+    Game,
+    Locked,
+    UserApp,
+};
+
+enum class NoticeSource {
+    PluginTool,
+    Cron,
+    Telemetry,
+    Session,
+};
+
+enum class Urgency {
+    Low,
+    Normal,
+    Urgent,
+};
+
+enum class TimeoutKind {
+    SilenceAfterWake,
+    FollowupSilence,
+};
+
+struct CompanionConfig {
+    // Voice-phase tuning targets (Architecture §7.4 named constants live here).
+    int silence_after_wake_ms = 5000;
+    int followup_silence_ms = 8000;
+    int compaction_renewal_threshold = 3;
+    std::string wake_phrase = "hey hermes";
+    std::string no_reply_token = "NO_REPLY";
+};
+
+enum class EffectKind {
+    ShowWidget,
+    HideWidget,
+    SendPrompt,       // text + attachments to the pinned session (token identifies the turn)
+    SendHiddenTurn,   // hidden model-facing instruction turn (quiet handshake)
+    CancelPrompt,     // token: turn to cancel (prompt.cancel)
+    DeleteTurn,       // token: turn whose session data must be removed (rewind, §6.3 step 5)
+    SpeakText,        // hand reply text to the TTS chunker
+    SpeakCanned,      // text: canned clip key (new-session ack/result)
+    StopTts,
+    StartListening,
+    StopListening,
+    ShowSubtitle,     // interim STT text for the subtitle line
+    ReplyDelta,       // streaming reply fragment for the transcript area
+    ScheduleTimeout,  // timeout_kind + timeout_ms; fired back as TimeoutFired
+    CancelTimeout,    // timeout_kind
+    PresentInboxCard, // token: notice id, text: summary
+    DismissCard,      // token: notice id (durable dismissal record is bridge-side)
+    QueueContextTrace, // text: one-line trace for the next LLM call (§7.3)
+    StartNewSession,
+    RecommendSessionRenewal,
+    SetGatewayStatus, // gateway_reachable + text: reason
+    SendHeldStatus,   // text: status line shown while a send waits on annotation
+    PresentNudge,     // text: nudge being surfaced
+};
+
+struct Effect {
+    EffectKind kind = EffectKind::ShowWidget;
+    std::string text;
+    std::string token;
+    std::vector<std::string> attachments;
+    TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
+    int timeout_ms = 0;
+    bool gateway_reachable = false;
+
+    bool operator==(const Effect&) const = default;
+};
+
+struct CompanionEvent {
+    enum class Kind {
+        ComponentEnabled,
+        ComponentDisabled,
+        GatewayReachability,
+        UserOpenedWidget,
+        UserClosedWidget,
+        PromptSubmitRequested, // typed text path
+        ReplyDelta,
+        ReplyCompleted,
+        ProactiveNotice,       // plugin tool / cron / session notice
+        TelemetryNotice,       // intake seam: verdict already decided outside
+        QuietContextChanged,
+        WakeWordDetected,
+        SpeechInterim,
+        SpeechFinal,
+        TtsPlaybackFinished,
+        AnnotationMarkStarted,
+        AnnotationCompleted,   // token: attachment id
+        AnnotationCancelled,
+        TimeoutFired,
+        CompactionCountObserved, // count field
+        SessionRenewed,          // flag: success
+        InboxCardDismissed,      // token: notice id
+    };
+
+    Kind kind = Kind::ComponentEnabled;
+    std::string text;
+    std::string token;
+    // Generic flag: gateway reachable / quiet active / telemetry should-surface / renewal success.
+    bool flag = false;
+    QuietReason quiet_reason = QuietReason::None;
+    NoticeSource notice_source = NoticeSource::PluginTool;
+    Urgency urgency = Urgency::Normal;
+    TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
+    int count = 0;
+
+    bool operator==(const CompanionEvent&) const = default;
+
+    static CompanionEvent component_enabled();
+    static CompanionEvent component_disabled();
+    static CompanionEvent gateway_reachability(bool reachable);
+    static CompanionEvent user_opened_widget();
+    static CompanionEvent user_closed_widget();
+    static CompanionEvent prompt_submit_requested(std::string text);
+    static CompanionEvent reply_delta(std::string text);
+    static CompanionEvent reply_completed(std::string text);
+    static CompanionEvent proactive_notice(std::string notice_id, std::string summary,
+                                           NoticeSource source, Urgency urgency);
+    static CompanionEvent telemetry_notice(std::string notice_id, std::string summary,
+                                           bool should_surface);
+    static CompanionEvent quiet_context_changed(bool active, QuietReason reason);
+    static CompanionEvent wake_word_detected();
+    static CompanionEvent speech_interim(std::string text);
+    static CompanionEvent speech_final(std::string text);
+    static CompanionEvent tts_playback_finished();
+    static CompanionEvent annotation_mark_started();
+    static CompanionEvent annotation_completed(std::string attachment_id);
+    static CompanionEvent annotation_cancelled();
+    static CompanionEvent timeout_fired(TimeoutKind kind);
+    static CompanionEvent compaction_count_observed(int count);
+    static CompanionEvent session_renewed(bool success);
+    static CompanionEvent inbox_card_dismissed(std::string notice_id);
+};
+
+// Pure companion behaviour state machine (Architecture §3): typed events in,
+// typed effects out. No GTK, no IO, no clock reads — timeouts are effects the
+// caller schedules and fires back as TimeoutFired events, which keeps the
+// machine deterministic under a fake clock in tests.
+//
+// Interpretation decisions where the architecture leaves a seam (each is
+// locked by a test and flagged for review):
+//  - A hidden-round urgent nudge is held until quiet exit; a NO_REPLY round
+//    asks again with a second hidden turn on quiet exit (§6.3 steps 2-4).
+//  - Wake word only enters voice mode from IdleHidden/IdleVisible; it is
+//    ignored mid-turn and while QuietHeld.
+//  - Closing the widget during a voice turn exits voice mode.
+class BehaviourCore {
+public:
+    explicit BehaviourCore(CompanionConfig config = {});
+
+    // Effects are the return value; callers that only drive transitions may discard them.
+    std::vector<Effect> handle(const CompanionEvent& event);
+
+    [[nodiscard]] CompanionState state() const { return state_; }
+    [[nodiscard]] bool voice_active() const { return voice_active_; }
+    [[nodiscard]] bool quiet_active() const { return quiet_active_; }
+    [[nodiscard]] QuietReason quiet_reason() const { return quiet_reason_; }
+
+private:
+    enum class QuietPhase {
+        None,
+        AwaitingHiddenReply,   // round 1: NO_REPLY-or-urgent instruction in flight
+        AwaitingQuietExit,     // NO_REPLY received, or urgent nudge stored; hold
+        AwaitingNudgeReply,    // round 2: "user is done, send the nudge" in flight
+    };
+
+    struct QueuedCard {
+        std::string notice_id;
+        std::string summary;
+        bool operator==(const QueuedCard&) const = default;
+    };
+
+    [[nodiscard]] std::string next_turn_token();
+    [[nodiscard]] bool is_no_reply(const std::string& text) const;
+    [[nodiscard]] std::string quiet_reason_name(QuietReason reason) const;
+    [[nodiscard]] std::string hidden_round1_text() const;
+    [[nodiscard]] std::string hidden_round2_text() const;
+
+    // Shared helpers; all append to effects and may change state_.
+    void flush_queued_cards(std::vector<Effect>& effects);
+    void queue_or_present_card(std::vector<Effect>& effects, const std::string& notice_id,
+                               const std::string& summary, Urgency urgency);
+    void exit_voice(std::vector<Effect>& effects, bool stop_speech);
+    void clear_quiet_hold();
+    void enter_listening(std::vector<Effect>& effects, bool show_widget);
+    void send_now(std::vector<Effect>& effects, const std::string& text);
+    void handle_speech_final(std::vector<Effect>& effects, const std::string& text);
+    void handle_reply_completed(std::vector<Effect>& effects, const std::string& text);
+    void handle_quiet_context(std::vector<Effect>& effects, bool active, QuietReason reason);
+
+    CompanionConfig config_;
+    ReflexMatcher reflex_matcher_;
+
+    CompanionState state_ = CompanionState::Disabled;
+    bool voice_active_ = false;
+    bool quiet_active_ = false;
+    QuietReason quiet_reason_ = QuietReason::None;
+
+    bool turn_outstanding_ = false; // a SendPrompt/SendHiddenTurn awaits its ReplyCompleted
+    std::uint64_t turn_seq_ = 0;
+
+    // Voice listen cycle bookkeeping (silence abort).
+    bool listen_had_speech_ = false;
+
+    // Annotation send gate (§5.2).
+    bool annotation_active_ = false;
+    bool has_held_text_ = false;
+    std::string held_text_;
+    std::vector<std::string> pending_attachments_;
+
+    // Quiet handshake (§6.3).
+    QuietPhase quiet_phase_ = QuietPhase::None;
+    std::string quiet_turn_token_;
+    bool has_pending_nudge_ = false;
+    std::string pending_nudge_text_;
+
+    std::vector<QueuedCard> queued_cards_;
+
+    bool renewal_recommended_ = false;
+    bool new_session_reflex_pending_ = false;
+};
+
+} // namespace realmheart::services::companion
