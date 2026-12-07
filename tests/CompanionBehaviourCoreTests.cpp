@@ -852,6 +852,52 @@ void test_annotation_discard_nonvoice_close() {
     }
 }
 
+void test_nudging_annotation_teardown() {
+    // Thinking-mark → quiet-hold → nudge → close → reopen → submit: the stale
+    // attachment must not ride the next prompt (round-3 MINOR).
+    {
+        BehaviourCore core = visible_core();
+        auto submitted = core.handle(CompanionEvent::prompt_submit_requested("hi"));
+        const std::string token = token_of(submitted, EffectKind::SendPrompt);
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Fullscreen));
+        auto effects = core.handle(CompanionEvent::reply_completed("answer", token));
+        const std::string hidden_token = token_of(effects, EffectKind::SendHiddenTurn);
+        core.handle(CompanionEvent::reply_completed("nudge text", hidden_token));
+        core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+        require_state(core, CompanionState::Nudging, "nudge surfaced");
+        core.handle(CompanionEvent::user_closed_widget());
+        core.handle(CompanionEvent::user_opened_widget());
+        effects = core.handle(CompanionEvent::prompt_submit_requested("next"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "Nudging close discards pending marks");
+    }
+    // Held variant: acknowledging the nudge discards the phantom hold, so the
+    // next typed prompt sends immediately instead of waiting for a mark.
+    {
+        BehaviourCore core = visible_core();
+        auto submitted = core.handle(CompanionEvent::prompt_submit_requested("first"));
+        const std::string token = token_of(submitted, EffectKind::SendPrompt);
+        core.handle(CompanionEvent::user_closed_widget());
+        core.handle(CompanionEvent::user_opened_widget());
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::prompt_submit_requested("typed held"));
+        core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Locked));
+        auto effects = core.handle(CompanionEvent::reply_completed("answer", token));
+        const std::string hidden_token = token_of(effects, EffectKind::SendHiddenTurn);
+        core.handle(CompanionEvent::reply_completed("nudge", hidden_token));
+        core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+        require_state(core, CompanionState::Nudging, "nudge surfaced with held text pending");
+        core.handle(CompanionEvent::user_opened_widget());
+        effects = core.handle(CompanionEvent::prompt_submit_requested("next"));
+        require_state(core, CompanionState::Thinking, "post-nudge submit sends immediately, not held");
+        require(!has(effects, EffectKind::SendHeldStatus), "no phantom hold after nudge acknowledge");
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "post-nudge submit carries no stale marks");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -886,6 +932,7 @@ int main() {
     test_interim_after_hold_no_rearm();
     test_empty_token_annotation_flushes();
     test_annotation_discard_nonvoice_close();
+    test_nudging_annotation_teardown();
 
     std::cout << "Companion BehaviourCore tests passed (" << g_checks << " checks)\n";
     return 0;

@@ -946,9 +946,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
 
         case CompanionState::Nudging:
             if (event.kind == CompanionEvent::Kind::UserOpenedWidget) {
+                // Acknowledging a nudge is also an annotation exit: pending
+                // marks/held text from before the hold must not leak forward.
+                clear_annotation_state();
                 clear_quiet_hold();
                 state_ = CompanionState::IdleVisible;
             } else if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
+                clear_annotation_state();
                 clear_quiet_hold();
                 state_ = CompanionState::IdleHidden;
                 Effect hide;
