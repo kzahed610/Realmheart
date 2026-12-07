@@ -196,6 +196,7 @@ public:
     // Script knobs (set from the test thread before connect/submit).
     bool send_scripted_reply_on_submit = true;
     bool complete_before_submit_response = false;
+    std::string late_completion_admission; // one-shot: stale completion sent before next submit response
     bool resume_omit_fences = false;
     bool omit_admission_on_submit = false;
     bool omit_accept_on_handshake = false;
@@ -339,6 +340,13 @@ private:
         } else if (method == "prompt.submit") {
             ++submit_count;
             const std::string admission = "adm-" + std::to_string(submit_count);
+            if (!late_completion_admission.empty()) {
+                send_event("message.complete",
+                           object_of({{"text", JsonValue("late")},
+                                      {"status", JsonValue("complete")},
+                                      {"admission_id", JsonValue(late_completion_admission)}}));
+                late_completion_admission.clear();
+            }
             if (complete_before_submit_response && !omit_admission_on_submit) {
                 send_event("message.complete",
                            object_of({{"text", JsonValue("early-done")},
@@ -979,6 +987,86 @@ void test_slow_drip_write_deadline() {
     ::close(fds[1]);
 }
 
+void test_admission_tombstone_window() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->send_scripted_reply_on_submit = false;
+    rig.gateway->cancel_status = "terminal";
+    const auto first = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(first.ok, "first submit accepted: " + first.error);
+    require(rig.bridge.cancel_prompt(first.admission_id, error), "cancel accepted: " + error);
+    rig.events.clear();
+
+    // Turn-1's late natural completion arrives during turn-2's submit RPC,
+    // before turn-2's admission is assigned: the tombstone must drop it.
+    rig.gateway->late_completion_admission = "adm-1";
+    const auto second = rig.bridge.submit_prompt("turn-2", "again", "", false, {});
+    require(second.ok && second.admission_id == "adm-2",
+            "turn-2 accepted despite late turn-1 completion: " + second.error);
+    for (const auto& event : rig.events) {
+        require(!(event.kind == BridgeEvent::Kind::ReplyCompleted && event.text == "late"),
+                "tombstoned late completion dropped, not delivered");
+    }
+    const auto third = rig.bridge.submit_prompt("turn-3", "third", "", false, {});
+    require(!third.ok, "turn-2 still outstanding after stale drop");
+
+    JsonValue::Object payload;
+    payload.emplace_back("text", JsonValue("done2"));
+    payload.emplace_back("status", JsonValue("complete"));
+    payload.emplace_back("admission_id", JsonValue(second.admission_id));
+    rig.gateway->inject_event("message.complete", JsonValue(std::move(payload)));
+    require(rig.pump_until_completed(), "turn-2 completion delivered");
+    require(rig.events.back().core_token == "turn-2", "turn-2 completion carries its token");
+}
+
+void test_cancel_unknown_synthesizes() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+    rig.gateway->send_scripted_reply_on_submit = false;
+    rig.gateway->cancel_status = "unknown";
+    const auto first = rig.bridge.submit_prompt("turn-1", "hi", "", false, {});
+    require(first.ok, "submit accepted: " + first.error);
+    require(rig.bridge.cancel_prompt(first.admission_id, error), "cancel accepted: " + error);
+    bool synthesized = false;
+    for (const auto& event : rig.events) {
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted && event.core_token == "turn-1" &&
+            event.status == "interrupted") {
+            synthesized = true;
+        }
+    }
+    require(synthesized, "unknown receipt synthesizes interrupted completion");
+    const auto second = rig.bridge.submit_prompt("turn-2", "again", "", false, {});
+    require(second.ok, "bridge not wedged after unknown receipt: " + second.error);
+}
+
+void test_attach_grandchild_holds_stdout() {
+    // Script backgrounds a grandchild that inherits stdout: force-exit kills
+    // the shell but EOF never arrives; attach must still return promptly
+    // (ownership transferred to the completion holder, no hang, no UAF).
+    const std::string script = write_fake_hermes_script("#!/bin/sh\nsleep 30 &\nwait\n");
+    BridgeConfig config;
+    config.hermes_binary = script;
+    config.attach_timeout_ms = 400;
+    config.transport_factory = [](const std::string&, int, std::string& error) {
+        error = "dial refused (test)";
+        return std::unique_ptr<ByteStream>(nullptr);
+    };
+    SessionBridge bridge(std::move(config), [](const BridgeEvent&) {});
+    std::string error;
+    const auto started = std::chrono::steady_clock::now();
+    require(!bridge.connect(error), "grandchild-held attach fails connect");
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    require(error.find("timed out") != std::string::npos, "grandchild attach reports timeout: " + error);
+    require(elapsed_ms < 6000, "grandchild-held attach bounded by timeout+grace");
+    std::filesystem::remove(script);
+}
+
 } // namespace
 
 int main() {
@@ -1001,6 +1089,9 @@ int main() {
     test_loopback_strictness();
     test_delete_guards();
     test_slow_drip_write_deadline();
+    test_admission_tombstone_window();
+    test_cancel_unknown_synthesizes();
+    test_attach_grandchild_holds_stdout();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;

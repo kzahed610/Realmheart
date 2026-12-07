@@ -810,8 +810,13 @@ public:
     }
 
     void ensure_companion() {
+        const int monitor_index = invocation_monitor_index();
+        if (companion_ && companion_monitor_index_ != monitor_index) {
+            companion_.reset();
+        }
         if (!companion_) {
-            companion_ = std::make_unique<companion::CompanionController>(application_);
+            companion_monitor_index_ = monitor_index;
+            companion_ = std::make_unique<companion::CompanionController>(application_, monitor_index);
         }
     }
 
@@ -3748,12 +3753,14 @@ private:
         workspace_overview_.reset();
         launcher_overlay_.reset();
         notes_overlay_.reset();
+        companion_.reset();
         toast_.reset();
         osd_.reset();
         now_playing_.reset();
         overview_monitor_index_ = -1;
         launcher_monitor_index_ = -1;
         notes_monitor_index_ = -1;
+        companion_monitor_index_ = -1;
         sidebar_monitor_index_ = -1;
         toast_monitor_index_ = -1;
         osd_monitor_index_ = -1;
@@ -4375,6 +4382,7 @@ private:
     GtkWindow* sidebar_backdrop_ = nullptr;
     std::unique_ptr<sidebar::RightSidebar> sidebar_;
     std::unique_ptr<companion::CompanionController> companion_;
+    int companion_monitor_index_ = -1;
     int sidebar_monitor_index_ = -1;
     guint right_sidebar_prewarm_id_ = 0;
     effects::TransitionTimeline sidebar_transition_{

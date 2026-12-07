@@ -364,6 +364,14 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 append_transcript("[notice] " + effect.text, false);
                 break;
             case EffectKind::SendPrompt:
+                // Echo only core-accepted prompts (including annotation-held
+                // flushes): the core emits SendPrompt only when it sends.
+                // Dropped submits (e.g. while Thinking) never reach here.
+                append_transcript(effect.text, true);
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
             case EffectKind::SendHiddenTurn:
             case EffectKind::CancelPrompt:
             case EffectKind::DeleteTurn:
@@ -395,8 +403,16 @@ void CompanionController::set_revealed(bool revealed) {
     if (revealed_) {
         gtk_window_present(GTK_WINDOW(window_));
         if (entry_ != nullptr) {
+            gtk_widget_set_can_focus(entry_, TRUE);
             gtk_widget_grab_focus(entry_);
         }
+    } else {
+        // Concealed: release keyboard focus so keystrokes cannot land in the
+        // invisible entry (and Enter cannot silently submit into it).
+        if (entry_ != nullptr) {
+            gtk_widget_set_can_focus(entry_, FALSE);
+        }
+        gtk_window_set_focus(GTK_WINDOW(window_), nullptr);
     }
     update_input_region(gtk_widget_get_width(reveal_), gtk_widget_get_height(reveal_));
 }
@@ -477,7 +493,6 @@ void CompanionController::submit_entry_text() {
     if (trimmed_start == std::string::npos) {
         return;
     }
-    append_transcript(text, true);
     gtk_editable_set_text(GTK_EDITABLE(entry_), "");
     fire_core(services::companion::CompanionEvent::prompt_submit_requested(text));
 }

@@ -146,6 +146,10 @@ private:
     long long session_generation_ = 0;
     std::string outstanding_token_;
     std::string outstanding_admission_;
+    // Last settled admission (completed or cancel-synthesized): late events
+    // carrying it are dropped even while the next turn's admission is not
+    // yet assigned. Cleared when a new admission is assigned at submit.
+    std::string settled_admission_;
     std::string last_error_;
 };
 

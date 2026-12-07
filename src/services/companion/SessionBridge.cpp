@@ -181,6 +181,9 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
     }
 
     struct AttachState {
+        GSubprocess* process = nullptr;
+        GMainContext* context = nullptr;
+        bool owns_refs = false; // transferred to the callback on grace expiry
         bool done = false;
         std::string output;
     };
@@ -193,6 +196,8 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
     // Heap state with shared ownership: the async callback holds its own
     // reference through the holder, so a timeout return can never dangle.
     auto state = std::make_shared<AttachState>();
+    state->process = process;
+    state->context = context;
     auto* holder = new std::shared_ptr<AttachState>(state);
     g_subprocess_communicate_utf8_async(
         process, nullptr, nullptr,
@@ -212,6 +217,13 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
                 g_free(err_text);
             }
             attach_state->done = true;
+            if (attach_state->owns_refs) {
+                // Timeout path transferred ownership: release here, whenever
+                // the callback eventually fires. No UAF either way (heap state).
+                g_object_unref(attach_state->process);
+                g_main_context_unref(attach_state->context);
+                attach_state->owns_refs = false;
+            }
         },
         holder);
 
@@ -232,16 +244,25 @@ bool SessionBridge::run_attach(std::string& url, std::vector<std::string>& subpr
                 g_main_context_iteration(context, FALSE);
                 g_poll(nullptr, 0, 10);
             }
+            if (!state->done) {
+                // Callback still pending (e.g. a grandchild holds stdout):
+                // transfer context/process ownership to it instead of
+                // unreffing live objects here.
+                state->owns_refs = true;
+            }
             break;
         }
         g_main_context_iteration(context, FALSE);
         g_poll(nullptr, 0, 10);
     }
     g_main_context_pop_thread_default(context);
-    g_main_context_unref(context);
-    g_subprocess_wait(process, nullptr, nullptr);
-    const int exit_status = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : -1;
-    g_object_unref(process);
+    int exit_status = -1;
+    if (!state->owns_refs) {
+        g_main_context_unref(context);
+        g_subprocess_wait(process, nullptr, nullptr);
+        exit_status = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : -1;
+        g_object_unref(process);
+    }
 
     if (timed_out) {
         error = "hermes gateway attach timed out";
@@ -496,6 +517,7 @@ void SessionBridge::disconnect() {
     session_id_.clear();
     session_revision_ = 0;
     session_generation_ = 0;
+    settled_admission_.clear();
     pending_events_.clear();
     next_rpc_id_ = 1;
 }
@@ -637,10 +659,18 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
     }
     // Correlate by admission when the payload carries one: a stale turn's
     // late delta/completion must neither stamp nor clear the live turn.
+    // Settled admissions stay tombstoned (even during the next turn's RPC
+    // window, before its admission is assigned) so late completions drop.
     if (const JsonValue* admission = body.is_object() ? body.find("admission_id") : nullptr;
-        admission != nullptr && admission->is_string() && !outstanding_admission_.empty() &&
-        admission->as_string() != outstanding_admission_) {
-        return;
+        admission != nullptr && admission->is_string()) {
+        const std::string admission_id = admission->as_string();
+        const bool stale_settled = !settled_admission_.empty() && admission_id == settled_admission_ &&
+                                   admission_id != outstanding_admission_;
+        const bool mismatches_live = !outstanding_admission_.empty() &&
+                                     admission_id != outstanding_admission_;
+        if (stale_settled || mismatches_live) {
+            return;
+        }
     }
     if (type == "message.delta") {
         const JsonValue* text = body.is_object() ? body.find("text") : nullptr;
@@ -681,6 +711,9 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
             } else if (const JsonValue* count = usage->find("compression_count")) {
                 event.compressions = count->as_int(-1);
             }
+        }
+        if (!outstanding_admission_.empty()) {
+            settled_admission_ = outstanding_admission_;
         }
         outstanding_token_.clear();
         outstanding_admission_.clear();
@@ -913,7 +946,14 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
         return outcome;
     }
     outcome.ok = true;
-    outstanding_admission_ = outcome.admission_id;
+    if (outstanding_token_ == core_token) {
+        outstanding_admission_ = outcome.admission_id;
+        settled_admission_.clear();
+    } else {
+        // Early completion already settled this turn during the RPC wait:
+        // tombstone its admission instead of resurrecting the binding.
+        settled_admission_ = outcome.admission_id;
+    }
     return outcome;
 }
 
@@ -934,17 +974,22 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
     if (!result.has_value()) {
         return false;
     }
-    // Terminal receipt: the turn is over. If its completion event hasn't
-    // landed yet, synthesize the interrupted completion now (queued; it
-    // flushes when this call returns) and clear. A late natural completion
-    // afterwards is dropped by admission/token correlation. Non-terminal
-    // receipts retain outstanding until the terminal complete arrives.
-    if (admission_id == outstanding_admission_ && json_string_field(*result, "status") == "terminal") {
+    // Locally terminal receipts (terminal, unknown, anything not actively
+    // running): the turn is over. If its completion event hasn't landed
+    // yet, synthesize the interrupted completion now (queued; it flushes
+    // when this call returns), tombstone the admission, and clear. A late
+    // natural completion afterwards drops by admission correlation.
+    // Started/queued receipts retain outstanding until the terminal
+    // complete arrives and clears it.
+    const std::string receipt_status = json_string_field(*result, "status");
+    const bool locally_terminal = receipt_status != "started" && receipt_status != "queued";
+    if (admission_id == outstanding_admission_ && locally_terminal) {
         BridgeEvent synthesized;
         synthesized.kind = BridgeEvent::Kind::ReplyCompleted;
         synthesized.core_token = outstanding_token_;
         synthesized.status = "interrupted";
         queue_event(std::move(synthesized));
+        settled_admission_ = admission_id;
         outstanding_token_.clear();
         outstanding_admission_.clear();
     }

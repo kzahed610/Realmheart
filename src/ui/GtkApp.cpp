@@ -261,6 +261,7 @@ void activate_companion_widget(GtkApplication* app, gpointer data) {
         );
     }
 
+    attach_escape_controller(controller->companion->window(), app);
     controller->companion->show();
 }
 

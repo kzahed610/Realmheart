@@ -32,6 +32,7 @@ public:
     void show();
     void hide();
     [[nodiscard]] bool visible() const { return revealed_; }
+    [[nodiscard]] GtkWidget* window() const { return window_; }
 
     // Morph parameter for the silhouette: 1.0 = docked at the top edge
     // (outward-curved junctions), 0.0 = free rectangle with border radius.
