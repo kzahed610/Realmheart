@@ -1,0 +1,88 @@
+#pragma once
+
+#include "services/companion/BehaviourCore.hpp"
+
+#include <gtk/gtk.h>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace realmheart::ui::companion {
+
+// Home-widget controller (Architecture §5.1): owns the BehaviourCore, the
+// layer-shell widget window, and the top-centre edge hotspot. Core effects
+// drive surface state; the optional effect hook receives effects the surface
+// does not consume itself (bridge wiring lands with the controller consumer).
+class CompanionController {
+public:
+    using EffectHook = std::function<void(const services::companion::Effect&)>;
+
+    CompanionController(GtkApplication* application, int monitor_index = -1);
+    ~CompanionController();
+
+    CompanionController(const CompanionController&) = delete;
+    CompanionController& operator=(const CompanionController&) = delete;
+
+    void set_effect_hook(EffectHook hook) { effect_hook_ = std::move(hook); }
+
+    void toggle();
+    void show();
+    void hide();
+    [[nodiscard]] bool visible() const { return revealed_; }
+
+    // Morph parameter for the silhouette: 1.0 = docked at the top edge
+    // (outward-curved junctions), 0.0 = free rectangle with border radius.
+    void set_docked_fraction(double docked);
+    [[nodiscard]] double docked_fraction_for_draw() const { return docked_fraction_; }
+
+private:
+    struct TimeoutPayload {
+        CompanionController* self = nullptr;
+        services::companion::TimeoutKind kind = services::companion::TimeoutKind::SilenceAfterWake;
+        std::uint64_t generation = 0;
+    };
+
+    void build_window();
+    void build_hotspot();
+    void fire_core(const services::companion::CompanionEvent& event);
+    void apply_effects(const std::vector<services::companion::Effect>& effects);
+    void set_revealed(bool revealed);
+    void update_input_region(int width, int height);
+    void append_transcript(const std::string& text, bool from_user);
+    void set_subtitle(const std::string& text);
+    void submit_entry_text();
+
+    static gboolean on_core_timeout(gpointer data);
+    static void on_entry_activate(GtkEntry* /*entry*/, gpointer data);
+    static void on_send_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_hotspot_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
+    static void on_hotspot_resize(GtkWidget* widget, GtkAllocation* allocation, gpointer /*data*/);
+
+    GtkApplication* application_ = nullptr;
+    int monitor_index_ = -1;
+    services::companion::BehaviourCore core_;
+    EffectHook effect_hook_;
+
+    GtkWidget* window_ = nullptr;
+    GtkWidget* hotspot_window_ = nullptr;
+    GtkWidget* reveal_ = nullptr;
+    GtkWidget* backdrop_fill_ = nullptr;
+    GtkWidget* backdrop_contour_ = nullptr;
+    GtkWidget* transcript_label_ = nullptr;
+    GtkWidget* scrolled_ = nullptr;
+    GtkWidget* subtitle_label_ = nullptr;
+    GtkWidget* status_label_ = nullptr;
+    GtkWidget* entry_ = nullptr;
+
+    std::string transcript_text_;
+    bool revealed_ = false;
+    double docked_fraction_ = 1.0;
+    std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;
+};
+
+} // namespace realmheart::ui::companion

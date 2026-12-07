@@ -43,6 +43,7 @@
 #include "ui/lockscreen/LockSurface.hpp"
 #include "ui/powermenu/PowerMenuProcess.hpp"
 #include "ui/sidebar/RightSidebar.hpp"
+#include "ui/companion/CompanionWidget.hpp"
 #include "ui/sidebar/SidebarFrame.hpp"
 #include "ui/wallpaper/WallpaperBackend.hpp"
 #include "ui/wallpaper/WallpaperController.hpp"
@@ -790,6 +791,28 @@ public:
 
     void toggle_right_sidebar() {
         toggle_right_sidebar_on_monitor(invocation_monitor_index());
+    }
+
+    void toggle_companion_widget() {
+        ensure_companion();
+        companion_->toggle();
+    }
+
+    void show_companion_widget() {
+        ensure_companion();
+        companion_->show();
+    }
+
+    void hide_companion_widget() {
+        if (companion_) {
+            companion_->hide();
+        }
+    }
+
+    void ensure_companion() {
+        if (!companion_) {
+            companion_ = std::make_unique<companion::CompanionController>(application_);
+        }
     }
 
     // Hotspot hover warm-up: map the sidebar invisibly (content at 1/255 alpha,
@@ -4351,6 +4374,7 @@ private:
     int active_monitor_index_ = 0;
     GtkWindow* sidebar_backdrop_ = nullptr;
     std::unique_ptr<sidebar::RightSidebar> sidebar_;
+    std::unique_ptr<companion::CompanionController> companion_;
     int sidebar_monitor_index_ = -1;
     guint right_sidebar_prewarm_id_ = 0;
     effects::TransitionTimeline sidebar_transition_{
@@ -4604,6 +4628,18 @@ void toggle_right_sidebar_action(GSimpleAction*, GVariant*, gpointer user_data) 
     static_cast<ShellRuntime*>(user_data)->toggle_right_sidebar();
 }
 
+void toggle_companion_action(GSimpleAction*, GVariant*, gpointer user_data) {
+    static_cast<ShellRuntime*>(user_data)->toggle_companion_widget();
+}
+
+void show_companion_action(GSimpleAction*, GVariant*, gpointer user_data) {
+    static_cast<ShellRuntime*>(user_data)->show_companion_widget();
+}
+
+void hide_companion_action(GSimpleAction*, GVariant*, gpointer user_data) {
+    static_cast<ShellRuntime*>(user_data)->hide_companion_widget();
+}
+
 void show_osd_volume_action(GSimpleAction*, GVariant*, gpointer user_data) {
     static_cast<ShellRuntime*>(user_data)->show_osd_volume();
 }
@@ -4733,6 +4769,9 @@ void quit_action(GSimpleAction*, GVariant*, gpointer user_data) {
 
 constexpr GActionEntry kShellActions[] = {
     {"sidebar-right-toggle", toggle_right_sidebar_action, nullptr, nullptr, nullptr, {}},
+    {"companion-toggle", toggle_companion_action, nullptr, nullptr, nullptr, {}},
+    {"companion-show", show_companion_action, nullptr, nullptr, nullptr, {}},
+    {"companion-hide", hide_companion_action, nullptr, nullptr, nullptr, {}},
     {"bar-toggle", toggle_bar_action, nullptr, nullptr, nullptr, {}},
     {"character-toggle", toggle_character_action, nullptr, nullptr, nullptr, {}},
     {"character-hair-mode", set_character_hair_mode_action, "s", nullptr, nullptr, {}},

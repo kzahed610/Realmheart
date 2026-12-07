@@ -3,6 +3,7 @@
 #include "ui/lockscreen/LockSurface.hpp"
 #include "ui/bar/VerticalBar.hpp"
 #include "ui/sidebar/RightSidebar.hpp"
+#include "ui/companion/CompanionWidget.hpp"
 #include "ui/ThemeStyles.hpp"
 #include "services/BatteryService.hpp"
 #include "services/MediaService.hpp"
@@ -151,6 +152,13 @@ struct TimedSidebarController {
     std::unique_ptr<sidebar::RightSidebar> sidebar;
 };
 
+struct TimedCompanionController {
+    std::shared_ptr<services::ThemeService> theme_service =
+        std::make_shared<services::ThemeService>();
+    std::unique_ptr<ThemeStyles> theme_styles;
+    std::unique_ptr<companion::CompanionController> companion;
+};
+
 void activate_lockscreen_test(GtkApplication* app, gpointer data) {
     auto* state = static_cast<TimedLayerState*>(data);
     schedule_application_quit(state);
@@ -233,6 +241,29 @@ void activate_sidebar(GtkApplication* app, gpointer data) {
     gtk_window_present(GTK_WINDOW(controller->sidebar->get_window()));
 }
 
+void activate_companion_widget(GtkApplication* app, gpointer data) {
+    auto* state = static_cast<TimedLayerState*>(data);
+    schedule_application_quit(state);
+
+    auto* controller = static_cast<TimedCompanionController*>(
+        g_object_get_data(G_OBJECT(app), "realmheart-timed-companion-controller")
+    );
+    if (controller == nullptr) {
+        auto owned = std::make_unique<TimedCompanionController>();
+        owned->theme_styles = std::make_unique<ThemeStyles>(owned->theme_service);
+        owned->companion = std::make_unique<companion::CompanionController>(app);
+        controller = owned.release();
+        g_object_set_data_full(
+            G_OBJECT(app),
+            "realmheart-timed-companion-controller",
+            controller,
+            +[](gpointer value) { delete static_cast<TimedCompanionController*>(value); }
+        );
+    }
+
+    controller->companion->show();
+}
+
 // --- Core Runner ---
 
 int run_timed_application(const char* application_id, int timeout_seconds, GCallback activate_callback) {
@@ -258,6 +289,10 @@ int run_bar(int timeout_seconds) {
 
 int run_sidebar(int timeout_seconds) {
     return run_timed_application("dev.realmheart.sidebar", timeout_seconds, G_CALLBACK(activate_sidebar));
+}
+
+int run_companion_widget(int timeout_seconds) {
+    return run_timed_application("dev.realmheart.companion-widget", timeout_seconds, G_CALLBACK(activate_companion_widget));
 }
 
 int run_lockscreen_test(int timeout_seconds) {

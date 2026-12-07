@@ -29,6 +29,9 @@ enum class ShellCommand {
     LaunchLauncherQuery,
     ToggleWorkspaceOverview,
     ToggleManaCores,
+    ToggleCompanionWidget,
+    ShowCompanionWidget,
+    HideCompanionWidget,
     Restart,
     Quit,
 };

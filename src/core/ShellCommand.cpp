@@ -26,6 +26,9 @@ std::optional<ShellCommand> parse_shell_command(std::string_view name) {
     if (name == "launch-launcher-query") return ShellCommand::LaunchLauncherQuery;
     if (name == "workspace-overview-toggle") return ShellCommand::ToggleWorkspaceOverview;
     if (name == "mana-cores-toggle") return ShellCommand::ToggleManaCores;
+    if (name == "companion-toggle") return ShellCommand::ToggleCompanionWidget;
+    if (name == "companion-show") return ShellCommand::ShowCompanionWidget;
+    if (name == "companion-hide") return ShellCommand::HideCompanionWidget;
     if (name == "restart") return ShellCommand::Restart;
     if (name == "quit") return ShellCommand::Quit;
     return std::nullopt;
@@ -56,6 +59,9 @@ std::string_view shell_action_name(ShellCommand command) {
     case ShellCommand::LaunchLauncherQuery: return "launch-launcher-query";
     case ShellCommand::ToggleWorkspaceOverview: return "workspace-overview-toggle";
     case ShellCommand::ToggleManaCores: return "mana-cores-toggle";
+    case ShellCommand::ToggleCompanionWidget: return "companion-toggle";
+    case ShellCommand::ShowCompanionWidget: return "companion-show";
+    case ShellCommand::HideCompanionWidget: return "companion-hide";
     case ShellCommand::Restart: return "restart";
     case ShellCommand::Quit: return "quit";
     }

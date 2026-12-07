@@ -41,6 +41,12 @@ void parses_supported_shell_commands() {
             "workspace-overview-toggle should parse");
     require(parse_shell_command("mana-cores-toggle") == ShellCommand::ToggleManaCores,
             "mana-cores-toggle should parse");
+    require(parse_shell_command("companion-toggle") == ShellCommand::ToggleCompanionWidget,
+            "companion-toggle should parse");
+    require(parse_shell_command("companion-show") == ShellCommand::ShowCompanionWidget,
+            "companion-show should parse");
+    require(parse_shell_command("companion-hide") == ShellCommand::HideCompanionWidget,
+            "companion-hide should parse");
     require(parse_shell_command("restart") == ShellCommand::Restart,
             "restart should parse");
     require(parse_shell_command("quit") == ShellCommand::Quit,
@@ -75,6 +81,12 @@ void maps_commands_to_stable_action_names() {
             "workspace overview action name should be stable");
     require(shell_action_name(ShellCommand::ToggleManaCores) == "mana-cores-toggle",
             "ManaCores action name should be stable");
+    require(shell_action_name(ShellCommand::ToggleCompanionWidget) == "companion-toggle",
+            "companion toggle action name should be stable");
+    require(shell_action_name(ShellCommand::ShowCompanionWidget) == "companion-show",
+            "companion show action name should be stable");
+    require(shell_action_name(ShellCommand::HideCompanionWidget) == "companion-hide",
+            "companion hide action name should be stable");
     require(shell_action_name(ShellCommand::Restart) == "restart",
             "restart action name should be stable");
     require(shell_action_name(ShellCommand::Quit) == "quit",
@@ -105,6 +117,12 @@ void identifies_commands_that_require_arguments() {
             "workspace overview toggle should remain parameterless");
     require(!shell_command_requires_argument(ShellCommand::ToggleManaCores),
             "ManaCores toggle should remain parameterless");
+    require(!shell_command_requires_argument(ShellCommand::ToggleCompanionWidget),
+            "companion toggle should remain parameterless");
+    require(!shell_command_requires_argument(ShellCommand::ShowCompanionWidget),
+            "companion show should remain parameterless");
+    require(!shell_command_requires_argument(ShellCommand::HideCompanionWidget),
+            "companion hide should remain parameterless");
     require(!shell_command_requires_argument(ShellCommand::Restart),
             "restart should remain parameterless");
 }

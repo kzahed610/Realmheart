@@ -90,7 +90,7 @@ ThemeStyles::ThemeStyles(std::shared_ptr<services::ThemeService> theme_service)
       display_(gdk_display_get_default()) {
     if (!theme_service_) throw std::invalid_argument("ThemeStyles requires ThemeService");
 
-    constexpr std::array<std::string_view, 8> component_modules{
+    constexpr std::array<std::string_view, 9> component_modules{
         "taskbar/bar.css",
         "taskbar/icons.css",
         "taskbar/workspaces.css",
@@ -99,6 +99,7 @@ ThemeStyles::ThemeStyles(std::shared_ptr<services::ThemeService> theme_service)
         "launcher/command-receipt.css",
         "lockscreen/lockscreen.css",
         "events/event-surface.css",
+        "companion/widget.css",
     };
     try {
         component_css_ = styles::load_css_modules(component_modules);

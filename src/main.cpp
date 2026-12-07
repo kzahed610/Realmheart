@@ -29,7 +29,7 @@
 namespace {
 
 std::string get_supported_commands() {
-    std::string list = "sidebar-right-toggle, bar-toggle, character-toggle, character-hair-mode, osd-volume, osd-brightness, lock-session, logout-menu, screenshot-full, screenshot-area, extract-ocr, start-recording, stop-recording, toggle-notes, set-wallpaper, set-wallpaper-path, set-wallpaper-backend, wallpaper-backend-status, generate-theme, launch-launcher, launch-launcher-query, workspace-overview-toggle, mana-cores-toggle, restart, quit";
+    std::string list = "sidebar-right-toggle, bar-toggle, character-toggle, character-hair-mode, osd-volume, osd-brightness, lock-session, logout-menu, screenshot-full, screenshot-area, extract-ocr, start-recording, stop-recording, toggle-notes, set-wallpaper, set-wallpaper-path, set-wallpaper-backend, wallpaper-backend-status, generate-theme, launch-launcher, launch-launcher-query, workspace-overview-toggle, mana-cores-toggle, companion-toggle, companion-show, companion-hide, restart, quit";
     return list;
 }
 
@@ -45,6 +45,7 @@ void print_usage() {
               << "                                  Run the persistent Realmheart shell\n"
               << "  realmheart --command NAME        Send a command to the running shell\n"
               << "  realmheart --sidebar [--timeout N] Show the right sidebar MVP layer surface\n"
+              << "  realmheart --companion-widget [--timeout N] Show the companion widget layer surface\n"
               << "  realmheart --bar [--timeout N]     Show the safe vertical bar MVP layer surface\n"
               << "  realmheart --test-layer [--timeout N] Show a temporary GTK layer-shell test surface\n"
               << "  realmheart --lockscreen-test [--timeout N] Show the lockscreen surface\n"
@@ -392,6 +393,17 @@ int main(int argc, char** argv) {
         }
 
         return realmheart::ui::run_sidebar(timeout_seconds);
+    }
+
+    if (command == "--companion-widget") {
+        int timeout_seconds = 5;
+        const int parse_status = parse_timeout_option(argc, argv, timeout_seconds, "--companion-widget");
+        if (parse_status != 0) {
+            print_usage();
+            return parse_status;
+        }
+
+        return realmheart::ui::run_companion_widget(timeout_seconds);
     }
 
     if (command == "--test-layer") {

@@ -328,6 +328,7 @@ add_library(realmheart_ui STATIC
     src/services/companion/ReflexMatcher.cpp
     src/services/companion/GatewayProtocol.cpp
     src/services/companion/SessionBridge.cpp
+    src/ui/companion/CompanionWidget.cpp
     src/ui/NotesGeometry.cpp
     src/ui/NotesOverlay.cpp
     src/ui/components/LabelWidget.cpp
