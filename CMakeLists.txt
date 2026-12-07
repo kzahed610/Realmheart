@@ -326,6 +326,7 @@ add_library(realmheart_ui STATIC
     src/services/NotesService.cpp
     src/services/companion/BehaviourCore.cpp
     src/services/companion/ReflexMatcher.cpp
+    src/services/companion/GatewayProtocol.cpp
     src/ui/NotesGeometry.cpp
     src/ui/NotesOverlay.cpp
     src/ui/components/LabelWidget.cpp
@@ -1687,6 +1688,12 @@ if(BUILD_TESTING)
         src/services/companion/BehaviourCore.cpp
         src/services/companion/ReflexMatcher.cpp)
     realmheart_register_test(realmheart_companion_behaviour_tests)
+
+    add_executable(realmheart_gateway_protocol_tests
+        tests/GatewayProtocolTests.cpp
+        src/services/companion/GatewayProtocol.cpp)
+    target_link_libraries(realmheart_gateway_protocol_tests PRIVATE PkgConfig::GIO)
+    realmheart_register_test(realmheart_gateway_protocol_tests)
 
     add_executable(realmheart_notification_tests tests/NotificationsTests.cpp src/services/Notifications.cpp)
     realmheart_register_test(realmheart_notification_tests)

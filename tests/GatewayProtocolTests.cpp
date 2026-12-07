@@ -1,0 +1,238 @@
+#include "services/companion/GatewayProtocol.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace realmheart::services::companion;
+
+int g_checks = 0;
+
+void require(bool condition, const std::string& message) {
+    ++g_checks;
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        std::exit(1);
+    }
+}
+
+std::string payload_string(const WsFrame& frame) {
+    return std::string(frame.payload.begin(), frame.payload.end());
+}
+
+void test_json_parse_and_accessors() {
+    const auto value = JsonValue::parse(
+        R"({"a":[1,2.5,true,null,"x"],"b":{"c":-3},"nested":{"deep":[[]]}})");
+    require(value.has_value(), "nested document parses");
+    require(value->is_object(), "root is object");
+    const JsonValue* a = value->find("a");
+    require(a != nullptr && a->is_array(), "array field present");
+    const JsonValue* b = value->find("b");
+    require(b != nullptr && b->find("c") != nullptr && b->find("c")->as_int() == -3, "nested int field");
+    require(value->find("missing") == nullptr, "missing key returns nullptr");
+    require(!value->find("a")->find("x"), "find on non-object returns nullptr");
+}
+
+void test_json_round_trip_and_escapes() {
+    const std::string original = "quote \" backslash \\ newline \n tab \t ctrl \x01";
+    JsonValue value(original);
+    const std::string dumped = value.dump();
+    require(dumped.find("\\u0001") != std::string::npos, "control char escaped as \\u0001");
+    const auto reparsed = JsonValue::parse(dumped);
+    require(reparsed.has_value() && *reparsed == value, "string round-trips through dump/parse");
+
+    const auto doc = JsonValue::parse(R"({"k":"v","n":-0.5,"big":123456789,"e":1e3})");
+    require(doc.has_value(), "numbers document parses");
+    require(doc->find("e")->as_number() == 1000.0, "exponent number parses");
+    const auto doc2 = JsonValue::parse(doc->dump());
+    require(doc2.has_value() && *doc2 == *doc, "document round-trips");
+
+    const auto unicode = JsonValue::parse(R"("Aé😀")");
+    require(unicode.has_value(), "unicode escapes parse");
+    require(unicode->as_string() == std::string("A\xc3\xa9\xf0\x9f\x98\x80"),
+            "\\u escapes and surrogate pairs decode to UTF-8");
+}
+
+void test_json_rejections() {
+    require(!JsonValue::parse("{\"a\":1} trailing").has_value(), "trailing junk rejected");
+    require(!JsonValue::parse("\"unterminated").has_value(), "unterminated string rejected");
+    require(!JsonValue::parse("tru").has_value(), "bad literal rejected");
+    require(!JsonValue::parse("[1,]").has_value(), "trailing comma rejected");
+    require(!JsonValue::parse("").has_value(), "empty input rejected");
+    require(!JsonValue::parse("{\"a\":}").has_value(), "missing value rejected");
+}
+
+void test_ws_rfc_vectors() {
+    const std::array<std::uint8_t, 4> mask{0x37, 0xfa, 0x21, 0x3d};
+    const auto masked = encode_ws_frame(true, kWsText, std::string_view("Hello"), mask);
+    const std::vector<std::uint8_t> expected_masked = {0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d,
+                                                       0x7f, 0x9f, 0x4d, 0x51, 0x58};
+    require(masked == expected_masked, "RFC6455 masked Hello vector");
+
+    const auto plain = encode_ws_frame(true, kWsText, std::string_view("Hello"), std::nullopt);
+    const std::vector<std::uint8_t> expected_plain = {0x81, 0x05, 'H', 'e', 'l', 'l', 'o'};
+    require(plain == expected_plain, "RFC6455 unmasked Hello vector");
+
+    WsDecoder decoder;
+    decoder.feed(masked.data(), masked.size());
+    const auto frame = decoder.next_frame();
+    require(frame.has_value() && frame->fin && frame->opcode == kWsText, "masked vector decodes");
+    require(frame.has_value() && payload_string(*frame) == "Hello", "masked payload unmasked correctly");
+    require(!decoder.next_frame().has_value() && !decoder.error(), "decoder drains cleanly");
+}
+
+void test_ws_fragmentation_and_clients() {
+    const std::array<std::uint8_t, 4> mask{0x01, 0x02, 0x03, 0x04};
+    const auto part1 = encode_ws_frame(false, kWsText, std::string_view("Hel"), mask);
+    const auto part2 = encode_ws_frame(true, kWsContinuation, std::string_view("lo"), mask);
+
+    WsDecoder decoder;
+    WsMessageAssembler assembler;
+    std::optional<WsFrame> message;
+    for (const std::uint8_t byte : part1) {
+        decoder.feed(&byte, 1);
+        if (const auto frame = decoder.next_frame()) {
+            message = assembler.feed(*frame);
+        }
+    }
+    require(!message.has_value(), "first fragment does not complete a message");
+    decoder.feed(part2.data(), part2.size());
+    while (const auto frame = decoder.next_frame()) {
+        if (auto done = assembler.feed(*frame)) {
+            message = done;
+        }
+    }
+    require(message.has_value() && payload_string(*message) == "Hello", "fragments reassemble");
+    require(message.has_value() && message->opcode == kWsText, "reassembled opcode is the first frame's");
+
+    // Extended length (126) round-trip.
+    const std::string big(200, 'a');
+    const auto encoded = encode_ws_frame(true, kWsText, std::string_view(big), std::nullopt);
+    require(encoded.size() == 204 && encoded[1] == 126, "126 extended length used for 200 bytes");
+    WsDecoder big_decoder;
+    big_decoder.feed(encoded.data(), encoded.size());
+    const auto big_frame = big_decoder.next_frame();
+    require(big_frame.has_value() && payload_string(*big_frame) == big, "200-byte payload round-trips");
+}
+
+void test_ws_control_and_errors() {
+    const auto ping = encode_ws_frame(true, kWsPing, std::string_view("hb"), std::nullopt);
+    WsDecoder decoder;
+    decoder.feed(ping.data(), ping.size());
+    const auto frame = decoder.next_frame();
+    require(frame.has_value() && frame->opcode == kWsPing && payload_string(*frame) == "hb",
+            "ping frame decodes");
+
+    WsDecoder rsv_decoder;
+    const std::uint8_t rsv_frame[] = {0xC1, 0x00}; // RSV1 set, zero-length text
+    rsv_decoder.feed(rsv_frame, sizeof(rsv_frame));
+    require(!rsv_decoder.next_frame().has_value() && rsv_decoder.error(), "RSV bits rejected");
+
+    WsDecoder frag_control;
+    const auto frag_ping = encode_ws_frame(false, kWsPing, std::string_view("x"), std::nullopt);
+    frag_control.feed(frag_ping.data(), frag_ping.size());
+    require(!frag_control.next_frame().has_value() && frag_control.error(),
+            "fragmented control frame rejected");
+}
+
+void test_handshake_helpers() {
+    require(websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            "RFC6455 accept vector");
+    const std::array<std::uint8_t, 16> nonce = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                                '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+    require(websocket_key_from_bytes(nonce) == "MDEyMzQ1Njc4OWFiY2RlZg==", "key base64 encoding");
+
+    HandshakeRequestInput input;
+    input.host = "127.0.0.1";
+    input.port = 41609;
+    input.path = "/api/ws";
+    input.subprotocols = {"hermes-gateway-v1", "hermes-gateway-ticket.ABC"};
+    input.key_base64 = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    const std::string request = build_handshake_request(input);
+    require(request.rfind("GET /api/ws HTTP/1.1\r\n", 0) == 0, "request line");
+    require(request.find("Host: 127.0.0.1:41609\r\n") != std::string::npos, "host header with port");
+    require(request.find("Sec-WebSocket-Protocol: hermes-gateway-v1, hermes-gateway-ticket.ABC\r\n") !=
+                std::string::npos,
+            "subprotocols joined");
+    require(request.find("\r\n\r\n") == request.size() - 4, "request ends with blank line");
+
+    const std::string response =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+        "Sec-WebSocket-Protocol: hermes-gateway-v1\r\n"
+        "\r\n";
+    const HandshakeResponse parsed = parse_handshake_response(response);
+    require(parsed.upgrade_ok && parsed.status == 101, "101 response accepted");
+    require(parsed.accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "accept header parsed");
+    require(parsed.subprotocol == "hermes-gateway-v1", "subprotocol parsed");
+    require(parsed.header_bytes == response.size(), "header length covers whole response");
+
+    const HandshakeResponse refused = parse_handshake_response("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    require(!refused.upgrade_ok && refused.status == 200, "non-101 response refused");
+}
+
+void test_rpc_envelopes() {
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue("s-1"));
+    params.emplace_back("text", JsonValue("hello"));
+    const std::string request = build_rpc_request(7, "prompt.submit", JsonValue(std::move(params)));
+    const auto parsed_request = parse_rpc_message(request);
+    require(parsed_request.has_value() && !parsed_request->is_response, "request parses as request");
+    require(parsed_request.has_value() && parsed_request->id == 7, "request id round-trips");
+    require(parsed_request.has_value() && parsed_request->method == "prompt.submit", "method round-trips");
+    require(parsed_request.has_value() && parsed_request->params.find("text") != nullptr &&
+                parsed_request->params.find("text")->as_string() == "hello",
+            "params round-trip");
+
+    const auto control = build_control_request(
+        1, "session-ticket",
+        JsonValue(JsonValue::Object{std::pair<std::string, JsonValue>("purpose", JsonValue("interactive"))}));
+    const auto control_parsed = parse_rpc_message(control);
+    require(control_parsed.has_value() && control_parsed->params.find("purpose") != nullptr,
+            "control envelope carries params");
+    const auto control_doc = JsonValue::parse(control);
+    require(control_doc.has_value() && control_doc->find("protocol") != nullptr &&
+                control_doc->find("protocol")->as_int() == 1 &&
+                control_doc->find("verb") != nullptr &&
+                control_doc->find("verb")->as_string() == "session-ticket",
+            "control envelope verb/protocol fields");
+
+    const auto response = parse_rpc_message(R"({"jsonrpc":"2.0","id":7,"result":{"pong":true}})");
+    require(response.has_value() && response->is_response && response->id == 7, "response classified");
+    require(response.has_value() && response->result.find("pong") != nullptr &&
+                response->result.find("pong")->as_bool(),
+            "response result parsed");
+
+    const auto error_response =
+        parse_rpc_message(R"({"jsonrpc":"2.0","id":3,"error":{"code":4001,"message":"invalid_params"}})");
+    require(error_response.has_value() && error_response->has_error &&
+                error_response->error_code == 4001 &&
+                error_response->error_message == "invalid_params",
+            "error response parsed");
+
+    const auto notification = parse_rpc_message(R"({"jsonrpc":"2.0","method":"session.usage","params":{"x":1}})");
+    require(notification.has_value() && !notification->is_response &&
+                notification->method == "session.usage",
+            "server notification classified");
+}
+
+} // namespace
+
+int main() {
+    test_json_parse_and_accessors();
+    test_json_round_trip_and_escapes();
+    test_json_rejections();
+    test_ws_rfc_vectors();
+    test_ws_fragmentation_and_clients();
+    test_ws_control_and_errors();
+    test_handshake_helpers();
+    test_rpc_envelopes();
+
+    std::cout << "Gateway protocol tests passed (" << g_checks << " checks)\n";
+    return 0;
+}
