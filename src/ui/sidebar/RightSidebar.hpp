@@ -60,6 +60,7 @@ class QuickControlTile;
 class WifiManagerPopover;
 class BluetoothManagerPopover;
 class NightLightPanel;
+class AudioStreamsPanel;
 
 class RightSidebar {
 public:
@@ -138,8 +139,10 @@ private:
         std::optional<std::string> active_profile;
         std::optional<double> brightness_percent;
         std::optional<double> volume_percent;
+        std::optional<double> microphone_percent;
         std::uint64_t brightness_generation = 0;
         std::uint64_t volume_generation = 0;
+        std::uint64_t microphone_generation = 0;
     };
 
     struct ConnectivityRefreshResult {
@@ -228,10 +231,13 @@ private:
     std::unique_ptr<QuickControlTile> keep_awake_tile_;
     components::SliderWidget* brightness_slider_ = nullptr;
     components::SliderWidget* volume_slider_ = nullptr;
+    components::SliderWidget* microphone_slider_ = nullptr;
     components::NotificationWidget* notification_widget_ = nullptr;
     std::unique_ptr<WifiManagerPopover> wifi_panel_;
     std::unique_ptr<BluetoothManagerPopover> bluetooth_panel_;
     std::unique_ptr<NightLightPanel> night_light_panel_;
+    std::unique_ptr<AudioStreamsPanel> playback_panel_;
+    std::unique_ptr<AudioStreamsPanel> microphone_panel_;
     std::unique_ptr<services::ConnectivityMonitor> connectivity_monitor_;
     std::shared_ptr<AsyncUiState> async_ui_state_ = std::make_shared<AsyncUiState>();
 };

@@ -3,6 +3,7 @@
 #include "core/TaskExecutor.hpp"
 #include "ui/bar/widgets/ThemedSvgIcon.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <string>
@@ -18,7 +19,9 @@ std::string value_text(double value) {
 GtkWidget* slider_icon(const std::string& label, int pixels) {
     const char* path = label == "Brightness"
         ? "Realmheart-Icons/brightness.svg"
-        : "Realmheart-Icons/speaker-2.svg";
+        : (label == "Microphone" || label == "Mic")
+            ? "Realmheart-Icons/microphone.svg"
+            : "Realmheart-Icons/speaker-2.svg";
     realmheart::ui::bar::widgets::ThemedSvgIcon icon(path, pixels);
     icon.add_css_class("realmheart-slider-icon");
     return icon.widget();
@@ -32,16 +35,54 @@ SliderWidget::SliderWidget(
     double max,
     double initial,
     Mutator on_change,
-    ConfirmedCallback on_confirmed
+    ConfirmedCallback on_confirmed,
+    GtkWidget* icon_override,
+    std::function<void()> on_icon_activated
 ) : pending_value_(initial), state_(std::make_shared<AsyncState>()) {
     state_->on_change = std::move(on_change);
     state_->on_confirmed = std::move(on_confirmed);
     state_->confirmed_value.store(initial);
+    on_icon_activated_ = std::move(on_icon_activated);
 
     box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
     gtk_widget_add_css_class(box_, "realmheart-module-slider");
-    icon_ = slider_icon(label, SliderLayout{}.icon_size);
-    gtk_box_append(GTK_BOX(box_), icon_);
+    icon_ = icon_override != nullptr
+        ? icon_override
+        : slider_icon(label, SliderLayout{}.icon_size);
+    if (on_icon_activated_) {
+        // The leading icon doubles as the row's action button (e.g. open
+        // the per-app audio panel from the volume/mic sliders).
+        GtkWidget* icon_button = gtk_button_new();
+        gtk_button_set_has_frame(GTK_BUTTON(icon_button), FALSE);
+        gtk_widget_set_focusable(icon_button, FALSE);
+        gtk_widget_set_valign(icon_button, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(icon_, GTK_ALIGN_CENTER);
+        gtk_widget_set_halign(icon_, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(icon_button, "realmheart-slider-icon-button");
+        gtk_button_set_child(GTK_BUTTON(icon_button), icon_);
+        icon_host_ = icon_button;
+        g_signal_connect(
+            icon_button,
+            "clicked",
+            G_CALLBACK(+[](GtkButton*, gpointer data) {
+                auto* self = static_cast<SliderWidget*>(data);
+                if (self->on_icon_activated_) self->on_icon_activated_();
+            }),
+            this
+        );
+        gtk_box_append(GTK_BOX(box_), icon_button);
+    } else {
+        // Inert icons get the same rectangular footprint as the buttons so
+        // every slider row starts its track at the same x.
+        GtkWidget* slot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(slot, "realmheart-slider-icon-slot");
+        gtk_widget_set_valign(slot, GTK_ALIGN_CENTER);
+        gtk_widget_set_halign(icon_, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(icon_, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(slot), icon_);
+        icon_host_ = slot;
+        gtk_box_append(GTK_BOX(box_), slot);
+    }
 
     name_label_ = gtk_label_new(label.c_str());
     gtk_widget_add_css_class(name_label_, "realmheart-slider-label");
@@ -231,8 +272,28 @@ void SliderWidget::set_layout(SliderLayout layout) {
     gtk_widget_set_size_request(box_, -1, layout.row_height);
     if (icon_ != nullptr) {
         gtk_widget_set_size_request(icon_, layout.icon_size, layout.icon_size);
+        // In the inert slot, GtkBox allots only the icon's natural width, so
+        // halign has no room to center it. Offset with a start margin derived
+        // from the slot width instead (button hosts center natively).
+        const bool slotted = icon_host_ != nullptr &&
+            gtk_widget_has_css_class(icon_host_, "realmheart-slider-icon-slot");
+        const int inset = slotted
+            ? std::max(0, (layout.icon_slot_width - layout.icon_size) / 2)
+            : 0;
+        gtk_widget_set_margin_start(icon_, inset);
+        gtk_widget_set_margin_end(icon_, 0);
+    }
+    if (icon_host_ != nullptr) {
+        // Fixed leading-slot footprint so every row's track starts at the
+        // same x (CSS min-size proved unreliable on the inert slot box).
+        gtk_widget_set_size_request(
+            icon_host_, layout.icon_slot_width, layout.icon_size + 4
+        );
     }
     if (name_label_ != nullptr) {
+        // Zero label width hides the label entirely (icon-only rows); the
+        // box then also drops its spacing around the invisible child.
+        gtk_widget_set_visible(name_label_, layout.label_width > 0);
         gtk_widget_set_size_request(name_label_, layout.label_width, -1);
     }
     if (value_label_ != nullptr) {

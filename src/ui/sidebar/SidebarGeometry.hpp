@@ -22,8 +22,9 @@ struct SidebarContentLayout {
     int slider_stack_spacing = 2;
     int slider_row_height = 36;
     int slider_row_spacing = 7;
-    int slider_icon_size = 17;
-    int slider_label_width = 69;
+    int slider_icon_size = 20;
+    int slider_label_width = 0;
+    int slider_icon_slot_width = 38;
     int slider_value_width = 34;
     int power_segment_height = 33;
 

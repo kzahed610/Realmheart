@@ -24,8 +24,11 @@ SidebarContentLayout scaled_content(double scale) noexcept {
     layout.slider_stack_spacing = scaled(2, scale);
     layout.slider_row_height = scaled(36, scale);
     layout.slider_row_spacing = scaled(7, scale);
-    layout.slider_icon_size = scaled(17, scale);
-    layout.slider_label_width = scaled(69, scale);
+    layout.slider_icon_size = scaled(20, scale);
+    // Sidebar slider rows are icon-only (labels removed); zero keeps the
+    // scale widths identical across brightness/volume/microphone.
+    layout.slider_label_width = 0;
+    layout.slider_icon_slot_width = scaled(38, scale);
     layout.slider_value_width = scaled(34, scale);
     layout.power_segment_height = scaled(33, scale);
 
