@@ -16,6 +16,21 @@ struct NotificationLimits {
     static constexpr std::size_t max_app_name_bytes = 256;
     static constexpr std::size_t max_summary_bytes = 4 * 1024;
     static constexpr std::size_t max_body_bytes = 64 * 1024;
+    static constexpr std::size_t max_actions = 8;
+    static constexpr std::size_t max_action_key_bytes = 128;
+    static constexpr std::size_t max_action_label_bytes = 256;
+};
+
+enum class NotificationUrgency : std::uint8_t {
+    Low = 0,
+    Normal = 1,
+    Critical = 2,
+};
+
+struct NotificationAction {
+    std::string key;
+    std::string label;
+    bool operator==(const NotificationAction&) const = default;
 };
 
 struct NotificationEntry {
@@ -24,6 +39,10 @@ struct NotificationEntry {
     std::string summary;
     std::string body;
     bool unread = true;
+    std::vector<NotificationAction> actions;
+    std::string app_icon;
+    std::string desktop_entry;
+    NotificationUrgency urgency = NotificationUrgency::Normal;
 };
 
 struct NotificationSnapshot {
@@ -66,6 +85,7 @@ public:
 
     void upsert(NotificationEntry entry);
     bool dismiss(std::uint32_t id);
+    bool mark_read(std::uint32_t id);
     void mark_all_read();
     void clear();
     void set_capture_active(bool active);

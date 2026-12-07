@@ -40,6 +40,7 @@ struct SidebarContentLayout {
     int notification_copy_spacing = 4;
     int notification_meta_spacing = 6;
     int notification_unread_dot_size = 5;
+    int notification_app_icon_size = 20;
 
     constexpr bool operator==(const SidebarContentLayout&) const noexcept = default;
 };
