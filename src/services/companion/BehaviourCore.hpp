@@ -90,6 +90,7 @@ struct Effect {
     std::vector<std::string> attachments;
     TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
     int timeout_ms = 0;
+    std::uint64_t generation = 0; // ScheduleTimeout arming generation (stale fires are dropped)
     bool gateway_reachable = false;
 
     bool operator==(const Effect&) const = default;
@@ -131,6 +132,7 @@ struct CompanionEvent {
     Urgency urgency = Urgency::Normal;
     TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
     int count = 0;
+    std::uint64_t generation = 0; // TimeoutFired: arming generation the fire answers
 
     bool operator==(const CompanionEvent&) const = default;
 
@@ -140,8 +142,8 @@ struct CompanionEvent {
     static CompanionEvent user_opened_widget();
     static CompanionEvent user_closed_widget();
     static CompanionEvent prompt_submit_requested(std::string text);
-    static CompanionEvent reply_delta(std::string text);
-    static CompanionEvent reply_completed(std::string text);
+    static CompanionEvent reply_delta(std::string text, std::string token);
+    static CompanionEvent reply_completed(std::string text, std::string token);
     static CompanionEvent proactive_notice(std::string notice_id, std::string summary,
                                            NoticeSource source, Urgency urgency);
     static CompanionEvent telemetry_notice(std::string notice_id, std::string summary,
@@ -154,7 +156,7 @@ struct CompanionEvent {
     static CompanionEvent annotation_mark_started();
     static CompanionEvent annotation_completed(std::string attachment_id);
     static CompanionEvent annotation_cancelled();
-    static CompanionEvent timeout_fired(TimeoutKind kind);
+    static CompanionEvent timeout_fired(TimeoutKind kind, std::uint64_t generation);
     static CompanionEvent compaction_count_observed(int count);
     static CompanionEvent session_renewed(bool success);
     static CompanionEvent inbox_card_dismissed(std::string notice_id);
@@ -167,11 +169,20 @@ struct CompanionEvent {
 //
 // Interpretation decisions where the architecture leaves a seam (each is
 // locked by a test and flagged for review):
+//  - Quiet precedence: a reply completing while a quiet context is active is
+//    held even in voice mode (never spoken over a game/lock). Voice mode is
+//    retained across the hold; surfacing speaks the nudge (Speaking) when
+//    voice is active, otherwise presents it (Nudging).
 //  - A hidden-round urgent nudge is held until quiet exit; a NO_REPLY round
 //    asks again with a second hidden turn on quiet exit (§6.3 steps 2-4).
 //  - Wake word only enters voice mode from IdleHidden/IdleVisible; it is
 //    ignored mid-turn and while QuietHeld.
 //  - Closing the widget during a voice turn exits voice mode.
+//  - Reply routing is token-checked: completions/deltas whose token does
+//    not match the outstanding normal or quiet turn are dropped as
+//    stale/duplicates, never consumed by the wrong phase.
+//  - NO_REPLY matching is normalized (trim, strip one trailing .!?, case-
+//    insensitive); an empty hidden reply also counts as NO_REPLY.
 class BehaviourCore {
 public:
     explicit BehaviourCore(CompanionConfig config = {});
@@ -210,10 +221,17 @@ private:
                                const std::string& summary, Urgency urgency);
     void exit_voice(std::vector<Effect>& effects, bool stop_speech);
     void clear_quiet_hold();
+    void clear_annotation_state();
+    void arm_listen_timeout(std::vector<Effect>& effects, TimeoutKind kind);
+    void disarm_listen_timeout(std::vector<Effect>& effects);
+    void surface_nudge(std::vector<Effect>& effects, const std::string& text);
+    // Cancel (+delete for quiet) any in-flight turn generations before teardown.
+    void emit_outstanding_cancels(std::vector<Effect>& effects, bool include_normal);
     void enter_listening(std::vector<Effect>& effects, bool show_widget);
     void send_now(std::vector<Effect>& effects, const std::string& text);
     void handle_speech_final(std::vector<Effect>& effects, const std::string& text);
-    void handle_reply_completed(std::vector<Effect>& effects, const std::string& text);
+    void handle_reply_completed(std::vector<Effect>& effects, const std::string& text,
+                                const std::string& token);
     void handle_quiet_context(std::vector<Effect>& effects, bool active, QuietReason reason);
 
     CompanionConfig config_;
@@ -224,11 +242,15 @@ private:
     bool quiet_active_ = false;
     QuietReason quiet_reason_ = QuietReason::None;
 
-    bool turn_outstanding_ = false; // a SendPrompt/SendHiddenTurn awaits its ReplyCompleted
+    std::string outstanding_normal_token_; // token of the in-flight user prompt, "" if none
+    std::string held_reply_text_;          // withheld reply text while QuietHeld (voice resume)
     std::uint64_t turn_seq_ = 0;
 
-    // Voice listen cycle bookkeeping (silence abort).
-    bool listen_had_speech_ = false;
+    // Voice listen-cycle timer bookkeeping (silence abort): armed kind +
+    // generation; interim activity re-arms (trailing silence), stale fires drop.
+    bool listen_timer_armed_ = false;
+    TimeoutKind listen_timer_kind_ = TimeoutKind::SilenceAfterWake;
+    std::uint64_t listen_generation_ = 0;
 
     // Annotation send gate (§5.2).
     bool annotation_active_ = false;

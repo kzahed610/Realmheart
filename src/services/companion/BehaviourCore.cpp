@@ -1,5 +1,6 @@
 #include "services/companion/BehaviourCore.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <utility>
 
@@ -16,6 +17,19 @@ std::string trim_copy(const std::string& text) {
         --end;
     }
     return text.substr(begin, end - begin);
+}
+
+// NO_REPLY comparison form: trimmed, one trailing sentence mark stripped,
+// ASCII-lowercased. Mirrors ReflexMatcher normalization.
+std::string normalize_token(const std::string& text) {
+    std::string out = trim_copy(text);
+    if (!out.empty() && (out.back() == '.' || out.back() == '!' || out.back() == '?')) {
+        out.pop_back();
+    }
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
 }
 
 CompanionEvent simple(CompanionEvent::Kind kind) {
@@ -46,15 +60,17 @@ CompanionEvent CompanionEvent::prompt_submit_requested(std::string text) {
     return event;
 }
 
-CompanionEvent CompanionEvent::reply_delta(std::string text) {
+CompanionEvent CompanionEvent::reply_delta(std::string text, std::string token) {
     CompanionEvent event = simple(Kind::ReplyDelta);
     event.text = std::move(text);
+    event.token = std::move(token);
     return event;
 }
 
-CompanionEvent CompanionEvent::reply_completed(std::string text) {
+CompanionEvent CompanionEvent::reply_completed(std::string text, std::string token) {
     CompanionEvent event = simple(Kind::ReplyCompleted);
     event.text = std::move(text);
+    event.token = std::move(token);
     return event;
 }
 
@@ -110,9 +126,10 @@ CompanionEvent CompanionEvent::annotation_completed(std::string attachment_id) {
 
 CompanionEvent CompanionEvent::annotation_cancelled() { return simple(Kind::AnnotationCancelled); }
 
-CompanionEvent CompanionEvent::timeout_fired(TimeoutKind kind) {
+CompanionEvent CompanionEvent::timeout_fired(TimeoutKind kind, std::uint64_t generation) {
     CompanionEvent event = simple(Kind::TimeoutFired);
     event.timeout_kind = kind;
+    event.generation = generation;
     return event;
 }
 
@@ -144,7 +161,9 @@ std::string BehaviourCore::next_turn_token() {
 }
 
 bool BehaviourCore::is_no_reply(const std::string& text) const {
-    return trim_copy(text) == config_.no_reply_token;
+    const std::string normalized = normalize_token(text);
+    // An empty hidden reply is a model saying nothing: treat as staying quiet.
+    return normalized.empty() || normalized == normalize_token(config_.no_reply_token);
 }
 
 std::string BehaviourCore::quiet_reason_name(QuietReason reason) const {
@@ -202,6 +221,44 @@ void BehaviourCore::queue_or_present_card(std::vector<Effect>& effects, const st
     }
 }
 
+void BehaviourCore::clear_annotation_state() {
+    annotation_active_ = false;
+    has_held_text_ = false;
+    held_text_.clear();
+    pending_attachments_.clear();
+}
+
+void BehaviourCore::arm_listen_timeout(std::vector<Effect>& effects, TimeoutKind kind) {
+    if (listen_timer_armed_) {
+        Effect cancel;
+        cancel.kind = EffectKind::CancelTimeout;
+        cancel.timeout_kind = listen_timer_kind_;
+        effects.push_back(std::move(cancel));
+    }
+    listen_timer_armed_ = true;
+    listen_timer_kind_ = kind;
+    ++listen_generation_;
+    Effect schedule;
+    schedule.kind = EffectKind::ScheduleTimeout;
+    schedule.timeout_kind = kind;
+    schedule.timeout_ms = kind == TimeoutKind::SilenceAfterWake ? config_.silence_after_wake_ms
+                                                                : config_.followup_silence_ms;
+    schedule.generation = listen_generation_;
+    effects.push_back(std::move(schedule));
+}
+
+void BehaviourCore::disarm_listen_timeout(std::vector<Effect>& effects) {
+    if (!listen_timer_armed_) {
+        return;
+    }
+    Effect cancel;
+    cancel.kind = EffectKind::CancelTimeout;
+    cancel.timeout_kind = listen_timer_kind_;
+    effects.push_back(std::move(cancel));
+    listen_timer_armed_ = false;
+    ++listen_generation_; // invalidate any fire already in flight for the old arming
+}
+
 void BehaviourCore::exit_voice(std::vector<Effect>& effects, bool stop_speech) {
     if (!voice_active_) {
         return;
@@ -214,14 +271,10 @@ void BehaviourCore::exit_voice(std::vector<Effect>& effects, bool stop_speech) {
     Effect stop_listening;
     stop_listening.kind = EffectKind::StopListening;
     effects.push_back(std::move(stop_listening));
-    for (const TimeoutKind kind : {TimeoutKind::SilenceAfterWake, TimeoutKind::FollowupSilence}) {
-        Effect cancel;
-        cancel.kind = EffectKind::CancelTimeout;
-        cancel.timeout_kind = kind;
-        effects.push_back(std::move(cancel));
-    }
+    disarm_listen_timeout(effects);
     voice_active_ = false;
-    listen_had_speech_ = false;
+    new_session_reflex_pending_ = false;
+    clear_annotation_state();
 }
 
 void BehaviourCore::clear_quiet_hold() {
@@ -229,12 +282,52 @@ void BehaviourCore::clear_quiet_hold() {
     quiet_turn_token_.clear();
     has_pending_nudge_ = false;
     pending_nudge_text_.clear();
+    held_reply_text_.clear();
+}
+
+void BehaviourCore::surface_nudge(std::vector<Effect>& effects, const std::string& text) {
+    if (voice_active_) {
+        state_ = CompanionState::Speaking;
+        Effect speak;
+        speak.kind = EffectKind::SpeakText;
+        speak.text = text;
+        effects.push_back(std::move(speak));
+        return;
+    }
+    state_ = CompanionState::Nudging;
+    Effect nudge;
+    nudge.kind = EffectKind::PresentNudge;
+    nudge.text = text;
+    effects.push_back(std::move(nudge));
+    Effect show;
+    show.kind = EffectKind::ShowWidget;
+    effects.push_back(std::move(show));
+}
+
+void BehaviourCore::emit_outstanding_cancels(std::vector<Effect>& effects, bool include_normal) {
+    if ((quiet_phase_ == QuietPhase::AwaitingHiddenReply ||
+         quiet_phase_ == QuietPhase::AwaitingNudgeReply) &&
+        !quiet_turn_token_.empty()) {
+        Effect cancel;
+        cancel.kind = EffectKind::CancelPrompt;
+        cancel.token = quiet_turn_token_;
+        effects.push_back(std::move(cancel));
+        Effect remove;
+        remove.kind = EffectKind::DeleteTurn;
+        remove.token = quiet_turn_token_;
+        effects.push_back(std::move(remove));
+    }
+    if (include_normal && !outstanding_normal_token_.empty()) {
+        Effect cancel;
+        cancel.kind = EffectKind::CancelPrompt;
+        cancel.token = outstanding_normal_token_;
+        effects.push_back(std::move(cancel));
+    }
 }
 
 void BehaviourCore::enter_listening(std::vector<Effect>& effects, bool show_widget) {
     state_ = CompanionState::Listening;
     voice_active_ = true;
-    listen_had_speech_ = false;
     if (show_widget) {
         Effect show;
         show.kind = EffectKind::ShowWidget;
@@ -243,14 +336,13 @@ void BehaviourCore::enter_listening(std::vector<Effect>& effects, bool show_widg
     Effect start;
     start.kind = EffectKind::StartListening;
     effects.push_back(std::move(start));
-    Effect schedule;
-    schedule.kind = EffectKind::ScheduleTimeout;
-    schedule.timeout_kind = TimeoutKind::SilenceAfterWake;
-    schedule.timeout_ms = config_.silence_after_wake_ms;
-    effects.push_back(std::move(schedule));
+    arm_listen_timeout(effects, TimeoutKind::SilenceAfterWake);
 }
 
 void BehaviourCore::send_now(std::vector<Effect>& effects, const std::string& text) {
+    if (trim_copy(text).empty()) {
+        return; // defense in depth: callers guard ingress, never send empty prompts
+    }
     Effect send;
     send.kind = EffectKind::SendPrompt;
     send.text = text;
@@ -259,28 +351,18 @@ void BehaviourCore::send_now(std::vector<Effect>& effects, const std::string& te
     pending_attachments_.clear();
     has_held_text_ = false;
     held_text_.clear();
-    turn_outstanding_ = true;
+    outstanding_normal_token_ = send.token;
     effects.push_back(std::move(send));
 }
 
 void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std::string& text) {
-    listen_had_speech_ = true;
+    if (trim_copy(text).empty()) {
+        return; // STT silence/noise artifact: not speech, disarms nothing
+    }
     const ReflexAction reflex = reflex_matcher_.match(text);
-
-    const auto cancel_silence_clocks = [this, &effects]() {
-        for (const TimeoutKind kind : {TimeoutKind::SilenceAfterWake, TimeoutKind::FollowupSilence}) {
-            Effect cancel;
-            cancel.kind = EffectKind::CancelTimeout;
-            cancel.timeout_kind = kind;
-            effects.push_back(std::move(cancel));
-        }
-    };
 
     if (reflex == ReflexAction::Mute) {
         // Exact-word mute wins over annotation holds and any pending send (§7.3).
-        annotation_active_ = false;
-        has_held_text_ = false;
-        held_text_.clear();
         exit_voice(effects, state_ == CompanionState::Speaking);
         Effect trace;
         trace.kind = EffectKind::QueueContextTrace;
@@ -291,17 +373,17 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
     }
 
     if (reflex == ReflexAction::NewSession) {
-        annotation_active_ = false;
-        has_held_text_ = false;
-        held_text_.clear();
+        clear_annotation_state();
         new_session_reflex_pending_ = true;
-        cancel_silence_clocks();
+        disarm_listen_timeout(effects);
         if (state_ == CompanionState::Speaking) {
             Effect stop;
             stop.kind = EffectKind::StopTts;
             effects.push_back(std::move(stop));
+            Effect start;
+            start.kind = EffectKind::StartListening;
+            effects.push_back(std::move(start));
             state_ = CompanionState::Listening;
-            listen_had_speech_ = true;
         }
         Effect start_new;
         start_new.kind = EffectKind::StartNewSession;
@@ -314,18 +396,14 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
         trace.kind = EffectKind::QueueContextTrace;
         trace.text = ReflexMatcher::trace_line(ReflexAction::NewSession);
         effects.push_back(std::move(trace));
-        Effect schedule;
-        schedule.kind = EffectKind::ScheduleTimeout;
-        schedule.timeout_kind = TimeoutKind::FollowupSilence;
-        schedule.timeout_ms = config_.followup_silence_ms;
-        effects.push_back(std::move(schedule));
+        arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
         return;
     }
 
     if (annotation_active_) {
         held_text_ = text;
         has_held_text_ = true;
-        cancel_silence_clocks();
+        disarm_listen_timeout(effects);
         Effect status;
         status.kind = EffectKind::SendHeldStatus;
         status.text = "Waiting for you to mark before thinking";
@@ -333,44 +411,141 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
         return;
     }
 
-    cancel_silence_clocks();
+    disarm_listen_timeout(effects);
     send_now(effects, text);
     state_ = CompanionState::Thinking;
 }
 
-void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const std::string& text) {
-    if (!turn_outstanding_) {
+void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const std::string& text,
+                                           const std::string& token) {
+    const bool empty = trim_copy(text).empty();
+
+    // Normal user turn: route strictly by outstanding token.
+    if (!token.empty() && token == outstanding_normal_token_) {
+        outstanding_normal_token_.clear();
+        if (empty) {
+            // Degenerate completion: clear the turn, surface nothing new.
+            if (quiet_active_) {
+                state_ = CompanionState::IdleVisible;
+            } else if (voice_active_) {
+                state_ = CompanionState::Listening;
+                Effect start;
+                start.kind = EffectKind::StartListening;
+                effects.push_back(std::move(start));
+                arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+            } else {
+                state_ = CompanionState::IdleVisible;
+                Effect show;
+                show.kind = EffectKind::ShowWidget;
+                effects.push_back(std::move(show));
+            }
+            return;
+        }
+
+        if (quiet_active_) {
+            // Quiet precedence over voice: never speak a held reply aloud.
+            held_reply_text_ = text;
+            state_ = CompanionState::QuietHeld;
+            quiet_phase_ = QuietPhase::AwaitingHiddenReply;
+            has_pending_nudge_ = false;
+            pending_nudge_text_.clear();
+            Effect hidden;
+            hidden.kind = EffectKind::SendHiddenTurn;
+            hidden.text = hidden_round1_text();
+            hidden.token = next_turn_token();
+            quiet_turn_token_ = hidden.token;
+            effects.push_back(std::move(hidden));
+            return;
+        }
+
+        if (voice_active_) {
+            state_ = CompanionState::Speaking;
+            Effect speak;
+            speak.kind = EffectKind::SpeakText;
+            speak.text = text;
+            effects.push_back(std::move(speak));
+            return;
+        }
+
+        state_ = CompanionState::IdleVisible;
+        Effect show;
+        show.kind = EffectKind::ShowWidget;
+        effects.push_back(std::move(show));
         return;
     }
-    turn_outstanding_ = false;
 
-    if (voice_active_) {
-        state_ = CompanionState::Speaking;
-        Effect speak;
-        speak.kind = EffectKind::SpeakText;
-        speak.text = text;
-        effects.push_back(std::move(speak));
-        return;
+    // Hidden quiet-handshake turn: route strictly by quiet token.
+    if (state_ == CompanionState::QuietHeld && !token.empty() && token == quiet_turn_token_) {
+        const bool no_reply = is_no_reply(text);
+        const std::string held = held_reply_text_;
+
+        if (quiet_phase_ == QuietPhase::AwaitingHiddenReply) {
+            quiet_turn_token_.clear();
+            if (no_reply) {
+                if (quiet_active_) {
+                    quiet_phase_ = QuietPhase::AwaitingQuietExit;
+                } else {
+                    // Quiet ended while awaiting: surface the held result now.
+                    clear_quiet_hold();
+                    if (voice_active_ && !held.empty()) {
+                        state_ = CompanionState::Speaking;
+                        Effect speak;
+                        speak.kind = EffectKind::SpeakText;
+                        speak.text = held;
+                        effects.push_back(std::move(speak));
+                    } else {
+                        state_ = CompanionState::IdleVisible;
+                        Effect show;
+                        show.kind = EffectKind::ShowWidget;
+                        effects.push_back(std::move(show));
+                    }
+                    flush_queued_cards(effects);
+                }
+            } else if (quiet_active_) {
+                pending_nudge_text_ = text;
+                has_pending_nudge_ = true;
+                quiet_phase_ = QuietPhase::AwaitingQuietExit;
+            } else {
+                clear_quiet_hold();
+                surface_nudge(effects, text);
+                flush_queued_cards(effects);
+            }
+            return;
+        }
+
+        if (quiet_phase_ == QuietPhase::AwaitingNudgeReply) {
+            quiet_turn_token_.clear();
+            if (quiet_active_) {
+                if (!no_reply) {
+                    pending_nudge_text_ = text;
+                    has_pending_nudge_ = true;
+                }
+                quiet_phase_ = QuietPhase::AwaitingQuietExit;
+            } else if (no_reply) {
+                clear_quiet_hold();
+                if (voice_active_ && !held.empty()) {
+                    state_ = CompanionState::Speaking;
+                    Effect speak;
+                    speak.kind = EffectKind::SpeakText;
+                    speak.text = held;
+                    effects.push_back(std::move(speak));
+                } else {
+                    state_ = CompanionState::IdleVisible;
+                    Effect show;
+                    show.kind = EffectKind::ShowWidget;
+                    effects.push_back(std::move(show));
+                }
+                flush_queued_cards(effects);
+            } else {
+                clear_quiet_hold();
+                surface_nudge(effects, text);
+                flush_queued_cards(effects);
+            }
+            return;
+        }
     }
 
-    if (quiet_active_) {
-        state_ = CompanionState::QuietHeld;
-        quiet_phase_ = QuietPhase::AwaitingHiddenReply;
-        has_pending_nudge_ = false;
-        pending_nudge_text_.clear();
-        Effect hidden;
-        hidden.kind = EffectKind::SendHiddenTurn;
-        hidden.text = hidden_round1_text();
-        hidden.token = next_turn_token();
-        quiet_turn_token_ = hidden.token;
-        effects.push_back(std::move(hidden));
-        return;
-    }
-
-    state_ = CompanionState::IdleVisible;
-    Effect show;
-    show.kind = EffectKind::ShowWidget;
-    effects.push_back(std::move(show));
+    // Stale or duplicate completion: dropped, never consumed by another phase.
 }
 
 void BehaviourCore::handle_quiet_context(std::vector<Effect>& effects, bool active, QuietReason reason) {
@@ -389,15 +564,9 @@ void BehaviourCore::handle_quiet_context(std::vector<Effect>& effects, bool acti
     // Quiet exit while a result is held (§6.3 step 4).
     if (quiet_phase_ == QuietPhase::AwaitingQuietExit) {
         if (has_pending_nudge_) {
-            Effect nudge;
-            nudge.kind = EffectKind::PresentNudge;
-            nudge.text = pending_nudge_text_;
-            effects.push_back(std::move(nudge));
-            Effect show;
-            show.kind = EffectKind::ShowWidget;
-            effects.push_back(std::move(show));
+            const std::string nudge_text = pending_nudge_text_;
             clear_quiet_hold();
-            state_ = CompanionState::Nudging;
+            surface_nudge(effects, nudge_text);
         } else {
             quiet_phase_ = QuietPhase::AwaitingNudgeReply;
             Effect hidden;
@@ -419,16 +588,16 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         if (state_ == CompanionState::Disabled) {
             return effects;
         }
+        emit_outstanding_cancels(effects, true);
         Effect hide;
         hide.kind = EffectKind::HideWidget;
         effects.push_back(std::move(hide));
         exit_voice(effects, state_ == CompanionState::Speaking);
-        annotation_active_ = false;
-        has_held_text_ = false;
-        held_text_.clear();
-        pending_attachments_.clear();
-        turn_outstanding_ = false;
+        clear_annotation_state();
+        outstanding_normal_token_.clear();
         clear_quiet_hold();
+        quiet_active_ = false;
+        quiet_reason_ = QuietReason::None;
         queued_cards_.clear();
         renewal_recommended_ = false;
         new_session_reflex_pending_ = false;
@@ -462,13 +631,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         }
         effects.push_back(std::move(status));
         if (state_ != CompanionState::Dormant) {
+            emit_outstanding_cancels(effects, false); // quiet generation only; normal turn outcome is bridge-owned
             exit_voice(effects, state_ == CompanionState::Speaking);
-            annotation_active_ = false;
-            has_held_text_ = false;
-            held_text_.clear();
-            pending_attachments_.clear();
-            turn_outstanding_ = false;
+            clear_annotation_state();
+            outstanding_normal_token_.clear();
             clear_quiet_hold();
+            quiet_active_ = false;
+            quiet_reason_ = QuietReason::None;
             state_ = CompanionState::Dormant;
         }
         return effects;
@@ -480,12 +649,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (event.kind == CompanionEvent::Kind::CompactionCountObserved) {
-        if (event.count >= config_.compaction_renewal_threshold) {
+        const int clamped = std::max(0, event.count);
+        if (clamped >= config_.compaction_renewal_threshold) {
             if (!renewal_recommended_) {
                 renewal_recommended_ = true;
                 Effect recommend;
                 recommend.kind = EffectKind::RecommendSessionRenewal;
-                recommend.text = std::to_string(event.count);
+                recommend.text = std::to_string(clamped);
                 effects.push_back(std::move(recommend));
             }
         } else {
@@ -510,19 +680,26 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (event.kind == CompanionEvent::Kind::SessionRenewed) {
+        if (event.flag) {
+            renewal_recommended_ = false;
+        }
         if (new_session_reflex_pending_) {
             new_session_reflex_pending_ = false;
-            Effect canned;
-            canned.kind = EffectKind::SpeakCanned;
-            canned.text = event.flag ? "new-session-done" : "new-session-failed";
-            effects.push_back(std::move(canned));
+            if (voice_active_) {
+                Effect canned;
+                canned.kind = EffectKind::SpeakCanned;
+                canned.text = event.flag ? "new-session-done" : "new-session-failed";
+                effects.push_back(std::move(canned));
+            }
         }
         return effects;
     }
 
     if (event.kind == CompanionEvent::Kind::TimeoutFired) {
-        if (state_ == CompanionState::Listening && !listen_had_speech_) {
-            // Wake/follow-up silence abort: no LLM call, no surface noise (§7.1).
+        if (state_ == CompanionState::Listening && listen_timer_armed_ &&
+            event.timeout_kind == listen_timer_kind_ && event.generation == listen_generation_) {
+            // Trailing-silence abort: no LLM call, no surface noise (§7.1).
+            listen_timer_armed_ = false;
             exit_voice(effects, false);
             state_ = CompanionState::IdleVisible;
         }
@@ -559,18 +736,16 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         }
         annotation_active_ = false;
         if (event.kind == CompanionEvent::Kind::AnnotationCompleted) {
+            if (event.token.empty()) {
+                return effects;
+            }
             pending_attachments_.push_back(event.token);
         }
         if (has_held_text_ &&
             (state_ == CompanionState::Listening || state_ == CompanionState::IdleVisible)) {
             const std::string text = held_text_;
             if (state_ == CompanionState::Listening) {
-                for (const TimeoutKind kind : {TimeoutKind::SilenceAfterWake, TimeoutKind::FollowupSilence}) {
-                    Effect cancel;
-                    cancel.kind = EffectKind::CancelTimeout;
-                    cancel.timeout_kind = kind;
-                    effects.push_back(std::move(cancel));
-                }
+                disarm_listen_timeout(effects);
             }
             send_now(effects, text);
             state_ = CompanionState::Thinking;
@@ -604,7 +779,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             } else if (event.kind == CompanionEvent::Kind::WakeWordDetected) {
                 enter_listening(effects, true);
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
-                handle_reply_completed(effects, event.text);
+                handle_reply_completed(effects, event.text, event.token);
             }
             break;
 
@@ -617,6 +792,9 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             } else if (event.kind == CompanionEvent::Kind::WakeWordDetected) {
                 enter_listening(effects, false);
             } else if (event.kind == CompanionEvent::Kind::PromptSubmitRequested) {
+                if (trim_copy(event.text).empty()) {
+                    break;
+                }
                 if (annotation_active_) {
                     held_text_ = event.text;
                     has_held_text_ = true;
@@ -630,34 +808,36 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 }
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
                 // Turn finished while the widget was reopened mid-flight.
-                handle_reply_completed(effects, event.text);
+                handle_reply_completed(effects, event.text, event.token);
             }
             break;
 
         case CompanionState::Listening:
             if (event.kind == CompanionEvent::Kind::SpeechInterim) {
-                listen_had_speech_ = true;
-                Effect subtitle;
-                subtitle.kind = EffectKind::ShowSubtitle;
-                subtitle.text = event.text;
-                effects.push_back(std::move(subtitle));
+                if (!trim_copy(event.text).empty()) {
+                    Effect subtitle;
+                    subtitle.kind = EffectKind::ShowSubtitle;
+                    subtitle.text = event.text;
+                    effects.push_back(std::move(subtitle));
+                    // Trailing-silence re-arm: interim activity resets the clock.
+                    arm_listen_timeout(effects, listen_timer_kind_);
+                }
             } else if (event.kind == CompanionEvent::Kind::SpeechFinal) {
                 handle_speech_final(effects, event.text);
             } else if (event.kind == CompanionEvent::Kind::PromptSubmitRequested) {
+                if (trim_copy(event.text).empty()) {
+                    break;
+                }
                 if (annotation_active_) {
                     held_text_ = event.text;
                     has_held_text_ = true;
+                    disarm_listen_timeout(effects);
                     Effect status;
                     status.kind = EffectKind::SendHeldStatus;
                     status.text = "Waiting for you to mark before thinking";
                     effects.push_back(std::move(status));
                 } else {
-                    for (const TimeoutKind kind : {TimeoutKind::SilenceAfterWake, TimeoutKind::FollowupSilence}) {
-                        Effect cancel;
-                        cancel.kind = EffectKind::CancelTimeout;
-                        cancel.timeout_kind = kind;
-                        effects.push_back(std::move(cancel));
-                    }
+                    disarm_listen_timeout(effects);
                     send_now(effects, event.text);
                     state_ = CompanionState::Thinking;
                 }
@@ -672,18 +852,20 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
 
         case CompanionState::Thinking:
             if (event.kind == CompanionEvent::Kind::ReplyDelta) {
-                Effect delta;
-                delta.kind = EffectKind::ReplyDelta;
-                delta.text = event.text;
-                effects.push_back(std::move(delta));
+                if (!event.token.empty() && event.token == outstanding_normal_token_) {
+                    Effect delta;
+                    delta.kind = EffectKind::ReplyDelta;
+                    delta.text = event.text;
+                    effects.push_back(std::move(delta));
+                }
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
-                handle_reply_completed(effects, event.text);
+                handle_reply_completed(effects, event.text, event.token);
             } else if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
-                voice_active_ = false;
-                state_ = CompanionState::IdleHidden;
+                exit_voice(effects, false);
                 Effect hide;
                 hide.kind = EffectKind::HideWidget;
                 effects.push_back(std::move(hide));
+                state_ = CompanionState::IdleHidden;
             }
             // SpeechFinal/WakeWord mid-think: ignored; the voice pipeline is
             // sequential (listen resumes after speaking, §7.1).
@@ -700,15 +882,10 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             } else if (event.kind == CompanionEvent::Kind::TtsPlaybackFinished) {
                 if (voice_active_) {
                     state_ = CompanionState::Listening;
-                    listen_had_speech_ = false;
                     Effect start;
                     start.kind = EffectKind::StartListening;
                     effects.push_back(std::move(start));
-                    Effect schedule;
-                    schedule.kind = EffectKind::ScheduleTimeout;
-                    schedule.timeout_kind = TimeoutKind::FollowupSilence;
-                    schedule.timeout_ms = config_.followup_silence_ms;
-                    effects.push_back(std::move(schedule));
+                    arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
                 } else {
                     state_ = CompanionState::IdleVisible;
                 }
@@ -723,51 +900,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
 
         case CompanionState::QuietHeld:
             if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
-                if (quiet_phase_ == QuietPhase::AwaitingHiddenReply) {
-                    if (is_no_reply(event.text)) {
-                        quiet_phase_ = QuietPhase::AwaitingQuietExit;
-                        quiet_turn_token_.clear();
-                    } else if (quiet_active_) {
-                        pending_nudge_text_ = event.text;
-                        has_pending_nudge_ = true;
-                        quiet_phase_ = QuietPhase::AwaitingQuietExit;
-                        quiet_turn_token_.clear();
-                    } else {
-                        Effect show;
-                        show.kind = EffectKind::ShowWidget;
-                        effects.push_back(std::move(show));
-                        clear_quiet_hold();
-                        state_ = CompanionState::IdleVisible;
-                        flush_queued_cards(effects);
-                    }
-                } else if (quiet_phase_ == QuietPhase::AwaitingNudgeReply) {
-                    if (quiet_active_) {
-                        if (!is_no_reply(event.text)) {
-                            pending_nudge_text_ = event.text;
-                            has_pending_nudge_ = true;
-                        }
-                        quiet_phase_ = QuietPhase::AwaitingQuietExit;
-                        quiet_turn_token_.clear();
-                    } else if (is_no_reply(event.text)) {
-                        clear_quiet_hold();
-                        state_ = CompanionState::IdleVisible;
-                        Effect show;
-                        show.kind = EffectKind::ShowWidget;
-                        effects.push_back(std::move(show));
-                        flush_queued_cards(effects);
-                    } else {
-                        Effect nudge;
-                        nudge.kind = EffectKind::PresentNudge;
-                        nudge.text = event.text;
-                        effects.push_back(std::move(nudge));
-                        Effect show;
-                        show.kind = EffectKind::ShowWidget;
-                        effects.push_back(std::move(show));
-                        clear_quiet_hold();
-                        state_ = CompanionState::Nudging;
-                        flush_queued_cards(effects);
-                    }
-                }
+                handle_reply_completed(effects, event.text, event.token);
             } else if (event.kind == CompanionEvent::Kind::UserOpenedWidget) {
                 if (quiet_phase_ == QuietPhase::AwaitingHiddenReply ||
                     quiet_phase_ == QuietPhase::AwaitingNudgeReply) {
@@ -782,6 +915,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                     remove.token = quiet_turn_token_;
                     effects.push_back(std::move(remove));
                 }
+                exit_voice(effects, false);
                 clear_quiet_hold();
                 state_ = CompanionState::IdleVisible;
                 flush_queued_cards(effects);

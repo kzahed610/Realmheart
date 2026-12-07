@@ -51,10 +51,16 @@ ReflexAction ReflexMatcher::match(std::string_view transcript) const {
 
     std::string_view body = text;
     if (!wake_phrase_.empty() && starts_with(body, wake_phrase_)) {
-        body.remove_prefix(wake_phrase_.size());
-        // Optional separator after the wake phrase: "hey hermes, make ...".
-        while (!body.empty() && (body.front() == ' ' || body.front() == ',' || body.front() == ':')) {
-            body.remove_prefix(1);
+        std::string_view rest = body.substr(wake_phrase_.size());
+        // Require a word boundary: concatenated STT output like
+        // "hey hermesmake a new session" must not trigger a reflex.
+        const bool boundary = rest.empty() || rest.front() == ' ' || rest.front() == ',' ||
+                              rest.front() == ':';
+        if (boundary) {
+            while (!rest.empty() && (rest.front() == ' ' || rest.front() == ',' || rest.front() == ':')) {
+                rest.remove_prefix(1);
+            }
+            body = rest;
         }
     }
 

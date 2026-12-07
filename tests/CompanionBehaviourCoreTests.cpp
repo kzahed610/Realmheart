@@ -1,5 +1,6 @@
 #include "services/companion/BehaviourCore.hpp"
 
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -56,6 +57,20 @@ void require_state(const BehaviourCore& core, CompanionState expected, const std
     require(core.state() == expected, where + ": unexpected companion state");
 }
 
+std::string token_of(const std::vector<Effect>& effects, EffectKind kind) {
+    const Effect* effect = find_kind(effects, kind);
+    return effect != nullptr ? effect->token : std::string{};
+}
+
+std::uint64_t generation_of(const std::vector<Effect>& effects, TimeoutKind kind) {
+    for (const Effect& effect : effects) {
+        if (effect.kind == EffectKind::ScheduleTimeout && effect.timeout_kind == kind) {
+            return effect.generation;
+        }
+    }
+    return 0;
+}
+
 // --- Drivers -------------------------------------------------------------------
 
 BehaviourCore landed() {
@@ -77,25 +92,34 @@ BehaviourCore listening_core() {
     return core;
 }
 
-BehaviourCore thinking_core() {
+BehaviourCore thinking_core(std::string* token_out = nullptr) {
     BehaviourCore core = visible_core();
-    core.handle(CompanionEvent::prompt_submit_requested("hello there"));
+    const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hello there"));
+    if (token_out != nullptr) {
+        *token_out = token_of(effects, EffectKind::SendPrompt);
+    }
     return core;
 }
 
 BehaviourCore speaking_core() {
     BehaviourCore core = listening_core();
-    core.handle(CompanionEvent::speech_final("hello there"));
-    core.handle(CompanionEvent::reply_completed("an answer"));
+    const auto effects = core.handle(CompanionEvent::speech_final("hello there"));
+    const std::string token = token_of(effects, EffectKind::SendPrompt);
+    core.handle(CompanionEvent::reply_completed("an answer", token));
     return core;
 }
 
 // Drives a fresh core into QuietHeld/AwaitingHiddenReply and returns the
 // hidden turn token core-side (captured from the SendHiddenTurn effect).
-std::string quiet_held_core(BehaviourCore& core) {
-    core = thinking_core();
+std::string quiet_held_core(BehaviourCore& core, std::string* normal_token_out = nullptr) {
+    core = visible_core();
+    const auto submitted = core.handle(CompanionEvent::prompt_submit_requested("hello there"));
+    const std::string normal_token = token_of(submitted, EffectKind::SendPrompt);
+    if (normal_token_out != nullptr) {
+        *normal_token_out = normal_token;
+    }
     core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Fullscreen));
-    const auto effects = core.handle(CompanionEvent::reply_completed("the withheld reply"));
+    const auto effects = core.handle(CompanionEvent::reply_completed("the withheld reply", normal_token));
     const Effect* hidden = find_kind(effects, EffectKind::SendHiddenTurn);
     require(hidden != nullptr, "quiet setup: hidden turn must be sent");
     return hidden->token;
@@ -145,12 +169,13 @@ void test_open_close_and_text_turn() {
     require(send != nullptr && send->text == "hello there", "send prompt effect carries text");
     require(send != nullptr && send->token == "turn-1", "first turn token is turn-1");
     require(send != nullptr && send->attachments.empty(), "no attachments on plain submit");
+    const std::string turn_token = send != nullptr ? send->token : std::string{};
 
-    effects = core.handle(CompanionEvent::reply_delta("an "));
+    effects = core.handle(CompanionEvent::reply_delta("an ", turn_token));
     require_state(core, CompanionState::Thinking, "delta keeps thinking");
     require(has(effects, EffectKind::ReplyDelta), "delta passthrough effect");
 
-    effects = core.handle(CompanionEvent::reply_completed("an answer"));
+    effects = core.handle(CompanionEvent::reply_completed("an answer", turn_token));
     require_state(core, CompanionState::IdleVisible, "reply completes to visible");
     require(has(effects, EffectKind::ShowWidget), "reply auto-open effect");
 
@@ -160,10 +185,11 @@ void test_open_close_and_text_turn() {
 }
 
 void test_reply_arrives_while_widget_closed() {
-    BehaviourCore core = thinking_core();
+    std::string token;
+    BehaviourCore core = thinking_core(&token);
     core.handle(CompanionEvent::user_closed_widget());
     require_state(core, CompanionState::IdleHidden, "closed mid-think");
-    const auto effects = core.handle(CompanionEvent::reply_completed("late answer"));
+    const auto effects = core.handle(CompanionEvent::reply_completed("late answer", token));
     require_state(core, CompanionState::IdleVisible, "background reply auto-opens (§3.2)");
     require(has(effects, EffectKind::ShowWidget), "background reply shows widget");
 }
@@ -175,7 +201,7 @@ void test_quiet_handshake_no_reply_then_exit_nudge() {
     require(!hidden_token.empty(), "hidden turn token captured");
 
     // Round 1: model stays silent.
-    auto effects = core.handle(CompanionEvent::reply_completed("NO_REPLY"));
+    auto effects = core.handle(CompanionEvent::reply_completed("NO_REPLY", hidden_token));
     require_state(core, CompanionState::QuietHeld, "NO_REPLY keeps held");
     require(!has(effects, EffectKind::ShowWidget), "NO_REPLY shows nothing");
 
@@ -185,8 +211,9 @@ void test_quiet_handshake_no_reply_then_exit_nudge() {
     const Effect* round2 = find_kind(effects, EffectKind::SendHiddenTurn);
     require(round2 != nullptr, "quiet exit sends round-2 hidden turn");
     require(round2 != nullptr && round2->token != hidden_token, "round-2 has its own token");
+    const std::string round2_token = round2 != nullptr ? round2->token : std::string{};
 
-    effects = core.handle(CompanionEvent::reply_completed("the nudge text"));
+    effects = core.handle(CompanionEvent::reply_completed("the nudge text", round2_token));
     require_state(core, CompanionState::Nudging, "nudge surfaces");
     require(has(effects, EffectKind::ShowWidget), "nudge auto-opens");
     const Effect* nudge = find_kind(effects, EffectKind::PresentNudge);
@@ -198,8 +225,8 @@ void test_quiet_handshake_no_reply_then_exit_nudge() {
 
 void test_quiet_handshake_urgent_round1_surfaces_on_exit() {
     BehaviourCore core;
-    quiet_held_core(core);
-    auto effects = core.handle(CompanionEvent::reply_completed("urgent: look now"));
+    const std::string hidden_token = quiet_held_core(core);
+    auto effects = core.handle(CompanionEvent::reply_completed("urgent: look now", hidden_token));
     require_state(core, CompanionState::QuietHeld, "urgent nudge still held while quiet");
     require(!has(effects, EffectKind::PresentNudge), "urgent nudge not surfaced while quiet");
 
@@ -226,23 +253,28 @@ void test_quiet_cancellation_race() {
 
     // After NO_REPLY there is no generation in flight: opening just acknowledges.
     BehaviourCore calm;
-    quiet_held_core(calm);
-    calm.handle(CompanionEvent::reply_completed("NO_REPLY"));
+    const std::string calm_token = quiet_held_core(calm);
+    calm.handle(CompanionEvent::reply_completed("NO_REPLY", calm_token));
     const auto calm_effects = calm.handle(CompanionEvent::user_opened_widget());
     require_state(calm, CompanionState::IdleVisible, "open after NO_REPLY");
     require(!has(calm_effects, EffectKind::CancelPrompt), "no generation to cancel after NO_REPLY");
 }
 
 void test_no_reply_token_matching() {
+    // Normalized matching (internal audit audit finding): padding, case, and one
+    // trailing punctuation mark do not turn NO_REPLY into nudge text.
     BehaviourCore core;
-    quiet_held_core(core);
-    core.handle(CompanionEvent::reply_completed("  NO_REPLY  "));
-    require_state(core, CompanionState::QuietHeld, "padded NO_REPLY still counts as NO_REPLY");
-    // Quiet exit now asks round 2; a punctuated token is nudge text, not NO_REPLY.
-    core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
-    const auto effects = core.handle(CompanionEvent::reply_completed("NO_REPLY."));
-    require_state(core, CompanionState::Nudging, "punctuated token is nudge text (exact match only)");
-    require(has(effects, EffectKind::PresentNudge), "punctuated token presented as nudge");
+    const std::string hidden_token = quiet_held_core(core);
+    core.handle(CompanionEvent::reply_completed("  NO_REPLY.  ", hidden_token));
+    require_state(core, CompanionState::QuietHeld, "padded punctuated NO_REPLY counts as NO_REPLY");
+    // Quiet exit now asks round 2; a lowercase token there also stays silent.
+    auto effects = core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+    const Effect* round2 = find_kind(effects, EffectKind::SendHiddenTurn);
+    require(round2 != nullptr, "round-2 hidden turn sent on quiet exit");
+    const std::string round2_token = round2 != nullptr ? round2->token : std::string{};
+    effects = core.handle(CompanionEvent::reply_completed("no_reply", round2_token));
+    require_state(core, CompanionState::IdleVisible, "lowercase no_reply in round 2 surfaces held result quietly");
+    require(!has(effects, EffectKind::PresentNudge), "token text is never presented as a nudge");
 }
 
 void test_voice_happy_path_and_mute() {
@@ -256,6 +288,7 @@ void test_voice_happy_path_and_mute() {
     require(wake_timer != nullptr && wake_timer->timeout_kind == TimeoutKind::SilenceAfterWake,
             "wake schedules silence-after-wake timeout");
     require(wake_timer != nullptr && wake_timer->timeout_ms == 5000, "silence-after-wake default 5s");
+    require(wake_timer != nullptr && wake_timer->generation == 1, "first arming is generation 1");
 
     effects = core.handle(CompanionEvent::speech_interim("hel"));
     require_state(core, CompanionState::Listening, "interim keeps listening");
@@ -264,8 +297,9 @@ void test_voice_happy_path_and_mute() {
     effects = core.handle(CompanionEvent::speech_final("hello there"));
     require_state(core, CompanionState::Thinking, "final transcript submits");
     require(has(effects, EffectKind::SendPrompt), "voice final sends prompt");
+    const std::string voice_token = token_of(effects, EffectKind::SendPrompt);
 
-    effects = core.handle(CompanionEvent::reply_completed("an answer"));
+    effects = core.handle(CompanionEvent::reply_completed("an answer", voice_token));
     require_state(core, CompanionState::Speaking, "voice reply speaks");
     const Effect* speak = find_kind(effects, EffectKind::SpeakText);
     require(speak != nullptr && speak->text == "an answer", "speak-text carries reply");
@@ -284,25 +318,55 @@ void test_voice_happy_path_and_mute() {
 }
 
 void test_silence_aborts() {
-    BehaviourCore core = listening_core();
-    auto effects = core.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake));
-    require_state(core, CompanionState::IdleVisible, "post-wake silence aborts voice");
-    require(!core.voice_active(), "silence abort clears voice");
-    require(has(effects, EffectKind::StopListening), "silence abort stops listening");
-    require(!has(effects, EffectKind::SendPrompt), "silence abort makes no LLM call");
+    // Post-wake silence: firing the current generation aborts silently.
+    {
+        BehaviourCore core = landed();
+        const auto wake = core.handle(CompanionEvent::wake_word_detected());
+        const std::uint64_t gen = generation_of(wake, TimeoutKind::SilenceAfterWake);
+        require(gen != 0, "wake arms a generation");
+        const auto effects = core.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake, gen));
+        require_state(core, CompanionState::IdleVisible, "post-wake silence aborts voice");
+        require(!core.voice_active(), "silence abort clears voice");
+        require(has(effects, EffectKind::StopListening), "silence abort stops listening");
+        require(!has(effects, EffectKind::SendPrompt), "silence abort makes no LLM call");
+    }
 
-    BehaviourCore follow = speaking_core();
-    follow.handle(CompanionEvent::tts_playback_finished());
-    require_state(follow, CompanionState::Listening, "follow-up listening after playback");
-    follow.handle(CompanionEvent::timeout_fired(TimeoutKind::FollowupSilence));
-    require_state(follow, CompanionState::IdleVisible, "follow-up silence exits voice");
-    require(!follow.voice_active(), "follow-up silence clears voice");
+    // Follow-up silence after playback aborts the same way.
+    {
+        BehaviourCore core = speaking_core();
+        const auto done = core.handle(CompanionEvent::tts_playback_finished());
+        require_state(core, CompanionState::Listening, "follow-up listening after playback");
+        const std::uint64_t gen = generation_of(done, TimeoutKind::FollowupSilence);
+        core.handle(CompanionEvent::timeout_fired(TimeoutKind::FollowupSilence, gen));
+        require_state(core, CompanionState::IdleVisible, "follow-up silence exits voice");
+        require(!core.voice_active(), "follow-up silence clears voice");
+    }
 
-    // Stale timeout after speech started must not abort.
-    BehaviourCore talked = listening_core();
-    talked.handle(CompanionEvent::speech_interim("starting to talk"));
-    talked.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake));
-    require_state(talked, CompanionState::Listening, "stale wake timeout ignored after speech");
+    // Interim activity re-arms (trailing silence): the stale generation is
+    // dropped, the re-armed generation aborts after walk-away silence.
+    {
+        BehaviourCore core = landed();
+        const auto wake = core.handle(CompanionEvent::wake_word_detected());
+        const std::uint64_t stale_gen = generation_of(wake, TimeoutKind::SilenceAfterWake);
+        const auto interim = core.handle(CompanionEvent::speech_interim("starting to talk"));
+        const std::uint64_t live_gen = generation_of(interim, TimeoutKind::SilenceAfterWake);
+        require(live_gen != 0 && live_gen != stale_gen, "interim re-arms a fresh generation");
+        core.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake, stale_gen));
+        require_state(core, CompanionState::Listening, "stale timeout generation dropped");
+        core.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake, live_gen));
+        require_state(core, CompanionState::IdleVisible, "trailing silence after interim aborts");
+    }
+
+    // New-session reflex enters follow-up listening with a live abort path.
+    {
+        BehaviourCore core = listening_core();
+        const auto effects = core.handle(CompanionEvent::speech_final("make a new session"));
+        const std::uint64_t gen = generation_of(effects, TimeoutKind::FollowupSilence);
+        require(gen != 0, "reflex arms follow-up silence");
+        core.handle(CompanionEvent::timeout_fired(TimeoutKind::FollowupSilence, gen));
+        require_state(core, CompanionState::IdleVisible, "post-reflex silence exits voice");
+        require(!core.voice_active(), "post-reflex silence clears voice");
+    }
 }
 
 void test_mute_exactness_during_speaking() {
@@ -341,6 +405,10 @@ void test_reflex_matcher_units() {
             "new-session sentence with extra words does not match");
     require(matcher.match("explain the new session feature") == ReflexAction::None,
             "mentioning new session does not match");
+    require(matcher.match("hey hermesmake a new session") == ReflexAction::None,
+            "concatenated wake prefix does not match (word boundary required)");
+    require(matcher.match("hey hermesnew session") == ReflexAction::None,
+            "concatenated short form does not match");
 }
 
 void test_new_session_reflex_flow() {
@@ -484,6 +552,204 @@ void test_wake_and_close_interpretations() {
     require(has(off, EffectKind::StopTts), "disable stops speech");
 }
 
+void test_token_routing_drops_stale_and_duplicates() {
+    // Duplicate original completion during AwaitingHiddenReply must not be
+    // consumed as the hidden reply (internal audit finding 1).
+    BehaviourCore core;
+    std::string normal_token;
+    const std::string hidden_token = quiet_held_core(core, &normal_token);
+    auto effects = core.handle(CompanionEvent::reply_completed("dup original", normal_token));
+    require_state(core, CompanionState::QuietHeld, "duplicate original dropped in quiet hold");
+    require(!has(effects, EffectKind::PresentNudge), "duplicate original not treated as nudge");
+    effects = core.handle(CompanionEvent::reply_completed("NO_REPLY", hidden_token));
+    require_state(core, CompanionState::QuietHeld, "real hidden reply routes after duplicate dropped");
+    effects = core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+    require(has(effects, EffectKind::SendHiddenTurn), "round 2 still sent after duplicate drop");
+
+    // Stale hidden reply after the cancel race + a new prompt must not be
+    // consumed as the new prompt's reply.
+    BehaviourCore raced;
+    const std::string raced_hidden = quiet_held_core(raced);
+    raced.handle(CompanionEvent::user_opened_widget()); // race: cancel + delete
+    auto submitted = raced.handle(CompanionEvent::prompt_submit_requested("fresh question"));
+    const std::string fresh_token = token_of(submitted, EffectKind::SendPrompt);
+    effects = raced.handle(CompanionEvent::reply_completed("stale hidden text", raced_hidden));
+    require_state(raced, CompanionState::Thinking, "stale hidden reply dropped after race");
+    require(effects.empty(), "stale hidden reply emits nothing");
+    raced.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+    effects = raced.handle(CompanionEvent::reply_completed("real answer", fresh_token));
+    require_state(raced, CompanionState::IdleVisible, "fresh prompt reply routes normally");
+}
+
+void test_quiet_exit_before_no_reply_not_parked() {
+    BehaviourCore core;
+    const std::string hidden_token = quiet_held_core(core);
+    core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+    require_state(core, CompanionState::QuietHeld, "still held while hidden reply in flight");
+    const auto effects = core.handle(CompanionEvent::reply_completed("NO_REPLY", hidden_token));
+    require_state(core, CompanionState::IdleVisible, "NO_REPLY after quiet exit does not park in QuietHeld");
+    require(has(effects, EffectKind::ShowWidget), "held result surfaces on quiet exit");
+}
+
+void test_quiet_during_voice_turn() {
+    BehaviourCore core = listening_core();
+    auto effects = core.handle(CompanionEvent::speech_final("hello there"));
+    const std::string token = token_of(effects, EffectKind::SendPrompt);
+    core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Game));
+    effects = core.handle(CompanionEvent::reply_completed("spoken answer", token));
+    require_state(core, CompanionState::QuietHeld, "voice reply held by quiet precedence");
+    require(!has(effects, EffectKind::SpeakText), "held voice reply is never spoken while quiet");
+    require(has(effects, EffectKind::SendHiddenTurn), "hidden round sent for voice reply");
+    const std::string hidden_token = token_of(effects, EffectKind::SendHiddenTurn);
+    require(core.voice_active(), "voice mode retained across the hold");
+
+    core.handle(CompanionEvent::reply_completed("NO_REPLY", hidden_token));
+    effects = core.handle(CompanionEvent::quiet_context_changed(false, QuietReason::None));
+    const std::string round2_token = token_of(effects, EffectKind::SendHiddenTurn);
+    effects = core.handle(CompanionEvent::reply_completed("nudge text", round2_token));
+    require_state(core, CompanionState::Speaking, "surfaced nudge is spoken in voice mode");
+    const Effect* speak = find_kind(effects, EffectKind::SpeakText);
+    require(speak != nullptr && speak->text == "nudge text", "nudge spoken via SpeakText");
+    require(core.voice_active(), "voice still active after speaking the nudge");
+}
+
+void test_empty_text_guards() {
+    BehaviourCore listener = listening_core();
+    auto effects = listener.handle(CompanionEvent::speech_final("   "));
+    require_state(listener, CompanionState::Listening, "empty final is not speech");
+    require(!has(effects, EffectKind::SendPrompt), "empty final sends nothing");
+    effects = listener.handle(CompanionEvent::speech_interim(" "));
+    require(!has(effects, EffectKind::ShowSubtitle), "empty interim shows no subtitle");
+
+    BehaviourCore typed = visible_core();
+    effects = typed.handle(CompanionEvent::prompt_submit_requested("  "));
+    require_state(typed, CompanionState::IdleVisible, "empty typed submit ignored");
+    require(!has(effects, EffectKind::SendPrompt), "empty typed submit sends nothing");
+
+    BehaviourCore voice = listening_core();
+    effects = voice.handle(CompanionEvent::speech_final("hi"));
+    const std::string voice_token = token_of(effects, EffectKind::SendPrompt);
+    effects = voice.handle(CompanionEvent::reply_completed("  ", voice_token));
+    require_state(voice, CompanionState::Listening, "empty voice reply returns to listening");
+    require(has(effects, EffectKind::StartListening), "empty voice reply re-arms listening");
+    require(!has(effects, EffectKind::SpeakText), "empty reply is never spoken");
+
+    std::string text_token;
+    BehaviourCore text_core = thinking_core(&text_token);
+    effects = text_core.handle(CompanionEvent::reply_completed("", text_token));
+    require_state(text_core, CompanionState::IdleVisible, "empty text reply completes the turn");
+}
+
+void test_annotation_teardown_on_exits() {
+    // Mark then mute: the attachment must not ride the next unrelated prompt.
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(CompanionEvent::speech_final("mute"));
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hi"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "mute discards pending marks");
+    }
+    // Mark then new-session reflex: no carry-over into the fresh session.
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(CompanionEvent::speech_final("make a new session"));
+        core.handle(CompanionEvent::session_renewed(true));
+        const auto effects = core.handle(CompanionEvent::speech_final("hi"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "new-session discards pending marks");
+    }
+    // Typed hold during Listening cancels the silence clocks (voice-held parity).
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("typed"));
+        require_state(core, CompanionState::Listening, "typed hold keeps listening");
+        require(has(effects, EffectKind::SendHeldStatus), "typed hold shows waiting status");
+        require(has(effects, EffectKind::CancelTimeout), "typed hold cancels silence clocks");
+    }
+    // Close during Listening discards the pending mark.
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(CompanionEvent::user_closed_widget());
+        core.handle(CompanionEvent::user_opened_widget());
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hi"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.empty(), "close discards pending marks");
+    }
+}
+
+void test_quiet_reset_on_disable() {
+    BehaviourCore core = landed();
+    core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Locked));
+    core.handle(CompanionEvent::component_disabled());
+    core.handle(CompanionEvent::component_enabled());
+    core.handle(CompanionEvent::gateway_reachability(true));
+    require_state(core, CompanionState::IdleHidden, "re-enabled core lands idle-hidden");
+    require(!core.quiet_active(), "quiet flag reset across disable cycle");
+    const auto effects = core.handle(CompanionEvent::proactive_notice(
+        "n-9", "summary", NoticeSource::Cron, Urgency::Normal));
+    require(has(effects, EffectKind::PresentInboxCard), "notice presented, not queued forever");
+}
+
+void test_close_during_voice_thinking_teardown() {
+    BehaviourCore core = listening_core();
+    core.handle(CompanionEvent::speech_final("hi"));
+    require_state(core, CompanionState::Thinking, "voice turn thinking");
+    require(core.voice_active(), "voice active during thinking");
+    const auto effects = core.handle(CompanionEvent::user_closed_widget());
+    require_state(core, CompanionState::IdleHidden, "close during voice thinking hides");
+    require(!core.voice_active(), "close during voice thinking exits voice mode");
+    require(has(effects, EffectKind::StopListening), "close emits mic teardown");
+}
+
+void test_new_session_from_speaking_and_renewal_gating() {
+    BehaviourCore core = speaking_core();
+    auto effects = core.handle(CompanionEvent::speech_final("make a new session"));
+    require_state(core, CompanionState::Listening, "speaking reflex returns to listening");
+    require(has(effects, EffectKind::StopTts), "speaking reflex stops TTS");
+    require(has(effects, EffectKind::StartListening), "speaking reflex re-opens the mic");
+
+    // Renewal completing after mute must not speak canned lines in text mode.
+    core.handle(CompanionEvent::speech_final("mute"));
+    effects = core.handle(CompanionEvent::session_renewed(true));
+    require(!has(effects, EffectKind::SpeakCanned), "no canned speech after voice exit");
+}
+
+void test_compaction_renewal_rearm_and_clamp() {
+    BehaviourCore core = landed();
+    require(has(core.handle(CompanionEvent::compaction_count_observed(3)),
+                EffectKind::RecommendSessionRenewal),
+            "threshold recommends renewal");
+    core.handle(CompanionEvent::session_renewed(true));
+    require(has(core.handle(CompanionEvent::compaction_count_observed(3)),
+                EffectKind::RecommendSessionRenewal),
+            "renewal re-arms the recommendation without a below-threshold observation");
+    const auto negative = core.handle(CompanionEvent::compaction_count_observed(-2));
+    require(!has(negative, EffectKind::RecommendSessionRenewal), "negative count clamped, no recommendation");
+}
+
+void test_disable_cancels_outstanding_turns() {
+    std::string token;
+    BehaviourCore core = thinking_core(&token);
+    auto effects = core.handle(CompanionEvent::component_disabled());
+    const Effect* cancel = find_kind(effects, EffectKind::CancelPrompt);
+    require(cancel != nullptr && cancel->token == token, "disable cancels the outstanding prompt");
+
+    BehaviourCore held;
+    const std::string hidden_token = quiet_held_core(held);
+    effects = held.handle(CompanionEvent::component_disabled());
+    cancel = find_kind(effects, EffectKind::CancelPrompt);
+    const Effect* remove = find_kind(effects, EffectKind::DeleteTurn);
+    require(cancel != nullptr && cancel->token == hidden_token, "disable cancels quiet generation");
+    require(remove != nullptr && remove->token == hidden_token, "disable deletes quiet generation data");
+}
+
 } // namespace
 
 int main() {
@@ -504,6 +770,16 @@ int main() {
     test_telemetry_seam_and_proactive_cards();
     test_compaction_renewal_threshold();
     test_wake_and_close_interpretations();
+    test_token_routing_drops_stale_and_duplicates();
+    test_quiet_exit_before_no_reply_not_parked();
+    test_quiet_during_voice_turn();
+    test_empty_text_guards();
+    test_annotation_teardown_on_exits();
+    test_quiet_reset_on_disable();
+    test_close_during_voice_thinking_teardown();
+    test_new_session_from_speaking_and_renewal_gating();
+    test_compaction_renewal_rearm_and_clamp();
+    test_disable_cancels_outstanding_turns();
 
     std::cout << "Companion BehaviourCore tests passed (" << g_checks << " checks)\n";
     return 0;
