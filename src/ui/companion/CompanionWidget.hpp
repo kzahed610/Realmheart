@@ -1,13 +1,19 @@
 #pragma once
 
 #include "services/companion/BehaviourCore.hpp"
+#include "services/companion/SessionBridge.hpp"
 
 #include <gtk/gtk.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace realmheart::ui::companion {
@@ -40,6 +46,34 @@ public:
     [[nodiscard]] double docked_fraction_for_draw() const { return docked_fraction_; }
 
 private:
+    struct BridgeCommand {
+        enum class Kind {
+            Submit,
+            Cancel,
+            NewSession,
+        };
+        Kind kind = Kind::Submit;
+        std::string core_token;
+        std::string text;
+        bool hidden = false;
+    };
+
+    struct MarshaledCall {
+        guint source_id = 0;
+        void* data = nullptr;
+        std::function<void(void*)> destroy;
+    };
+
+    struct MarshaledBridgeEvent {
+        CompanionController* self = nullptr;
+        services::companion::BridgeEvent event;
+    };
+
+    struct MarshaledCoreEvent {
+        CompanionController* self = nullptr;
+        services::companion::CompanionEvent event;
+    };
+
     struct TimeoutPayload {
         CompanionController* self = nullptr;
         services::companion::TimeoutKind kind = services::companion::TimeoutKind::SilenceAfterWake;
@@ -50,6 +84,15 @@ private:
     void build_hotspot();
     void apply_effects(const std::vector<services::companion::Effect>& effects);
     void set_revealed(bool revealed);
+    void start_bridge_worker();
+    void stop_bridge_worker();
+    void bridge_worker_loop();
+    void enqueue_bridge_command(BridgeCommand command);
+    void marshal_bridge_event(services::companion::BridgeEvent event);
+    void marshal_core_event(services::companion::CompanionEvent event);
+    void handle_bridge_event(services::companion::BridgeEvent&& event);
+    static gboolean on_marshaled_bridge_event(gpointer data);
+    static gboolean on_marshaled_core_event(gpointer data);
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
     void set_subtitle(const std::string& text);
@@ -64,7 +107,7 @@ private:
     static void on_hotspot_clicked(GtkButton* /*button*/, gpointer data);
     static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
-    static void on_hotspot_resize(GtkWidget* widget, GtkAllocation* allocation, gpointer /*data*/);
+    static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
 
     GtkApplication* application_ = nullptr;
     int monitor_index_ = -1;
@@ -86,6 +129,16 @@ private:
     bool revealed_ = false;
     double docked_fraction_ = 1.0;
     std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;
+
+    // Bridge worker (slice 2): owns the SessionBridge on its own thread;
+    // commands flow UI→worker, events marshal back via idle callbacks.
+    std::thread bridge_thread_;
+    std::atomic<bool> bridge_stop_{false};
+    std::mutex bridge_mutex_;
+    std::condition_variable bridge_cv_;
+    std::deque<BridgeCommand> bridge_commands_;
+    std::mutex marshaled_mutex_;
+    std::vector<MarshaledCall> marshaled_calls_;
 };
 
 } // namespace realmheart::ui::companion

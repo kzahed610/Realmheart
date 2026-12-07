@@ -1,6 +1,7 @@
 #include "services/companion/SessionBridge.hpp"
 
 #include <gio/gio.h>
+#include <glib.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -142,6 +143,16 @@ std::array<std::uint8_t, 4> random_mask() {
 
 bool write_all_transport(ByteStream& transport, const std::string& data, std::string& error) {
     return transport.write_all(reinterpret_cast<const std::uint8_t*>(data.data()), data.size(), error);
+}
+
+std::string unique_request_id(const char* prefix) {
+    // The gateway derives the session id deterministically from
+    // (profile, subject, request_id) for create-retry dedupe: a reused
+    // request_id resurrects the previous (possibly deleted) session and
+    // resume then refuses not_found. Random per attempt, always.
+    const auto hi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(g_random_int()));
+    const auto lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(g_random_int()));
+    return std::string(prefix) + std::to_string((hi << 32) | lo);
 }
 
 std::string json_string_field(const JsonValue& object, const char* key) {
@@ -810,7 +821,7 @@ bool SessionBridge::bind_session(std::string& error) {
         return false;
     }
     JsonValue::Object params;
-    params.emplace_back("request_id", JsonValue("companion-create-" + std::to_string(next_rpc_id_)));
+    params.emplace_back("request_id", JsonValue(unique_request_id("companion-create-")));
     params.emplace_back("source", JsonValue("cli"));
     params.emplace_back("title", JsonValue(config_.session_title));
     params.emplace_back("hidden", JsonValue(true));
@@ -879,7 +890,7 @@ bool SessionBridge::delete_session(std::string& error) {
     session_generation_ = generation->as_int(session_generation_);
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
-    params.emplace_back("request_id", JsonValue("companion-delete-" + std::to_string(next_rpc_id_)));
+    params.emplace_back("request_id", JsonValue(unique_request_id("companion-delete-")));
     params.emplace_back("expected_revision", JsonValue(session_revision_));
     params.emplace_back("expected_generation", JsonValue(session_generation_));
     params.emplace_back("operation", JsonValue("delete"));

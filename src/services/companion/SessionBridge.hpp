@@ -33,7 +33,9 @@ struct BridgeConfig {
     std::string hermes_binary; // empty = resolve "hermes" from PATH at connect time
     std::string session_title = "Widget Companion";
     int rpc_timeout_ms = 30000;
-    int attach_timeout_ms = 10000;
+    // Measured `hermes gateway attach` wall time on the target laptop is
+    // ~7-8s (Python CLI startup + discovery); keep generous headroom.
+    int attach_timeout_ms = 20000;
     // Test/explicit endpoint: when set, the attach subprocess is skipped and
     // the bridge dials this URL with these subprotocols directly.
     std::string ws_url_override;

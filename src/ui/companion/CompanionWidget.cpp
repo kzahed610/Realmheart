@@ -5,6 +5,7 @@
 #include <gtk4-layer-shell/gtk4-layer-shell.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <utility>
 
@@ -97,14 +98,21 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     : application_(application), monitor_index_(monitor_index) {
     build_window();
     build_hotspot();
-    // Slice 1 stands alone without a bridge: assume the gateway reachable so
-    // the surface is operable. Bridge wiring (slice 2) drives real
-    // reachability through these same events.
     fire_core(services::companion::CompanionEvent::component_enabled());
-    fire_core(services::companion::CompanionEvent::gateway_reachability(true));
+    // The bridge worker drives real gateway reachability from here.
+    start_bridge_worker();
 }
 
 CompanionController::~CompanionController() {
+    stop_bridge_worker(); // joins the worker; no new marshals after this
+    {
+        std::lock_guard<std::mutex> lock(marshaled_mutex_);
+        for (auto& call : marshaled_calls_) {
+            g_source_remove(call.source_id);
+            call.destroy(call.data);
+        }
+        marshaled_calls_.clear();
+    }
     for (auto& [kind, entry] : timeouts_) {
         (void)kind;
         g_source_remove(entry.first);
@@ -303,7 +311,7 @@ void CompanionController::build_hotspot() {
     g_signal_connect(button, "clicked", G_CALLBACK(on_hotspot_clicked), this);
     gtk_window_set_child(GTK_WINDOW(hotspot_window_), button);
 
-    g_signal_connect(hotspot_window_, "size-allocate", G_CALLBACK(on_hotspot_resize), this);
+    gtk_widget_add_tick_callback(hotspot_window_, on_hotspot_tick, nullptr, nullptr);
     gtk_window_present(GTK_WINDOW(hotspot_window_));
 }
 
@@ -371,13 +379,25 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // flushes): the core emits SendPrompt only when it sends.
                 // Dropped submits (e.g. while Thinking) never reach here.
                 append_transcript(effect.text, true);
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, false});
+                break;
+            case EffectKind::SendHiddenTurn:
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, true});
+                break;
+            case EffectKind::CancelPrompt:
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Cancel, effect.token, "", false});
+                break;
+            case EffectKind::DeleteTurn:
+                // Session rewind for the quiet cancellation race lands with
+                // the Phase 5 handshake completion.
+                set_subtitle("Turn removal arrives with quiet-mode wiring");
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
                 break;
-            case EffectKind::SendHiddenTurn:
-            case EffectKind::CancelPrompt:
-            case EffectKind::DeleteTurn:
+            case EffectKind::StartNewSession:
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", false});
+                break;
             case EffectKind::SpeakText:
             case EffectKind::SpeakCanned:
             case EffectKind::StopTts:
@@ -385,7 +405,6 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::StopListening:
             case EffectKind::DismissCard:
             case EffectKind::QueueContextTrace:
-            case EffectKind::StartNewSession:
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -546,12 +565,15 @@ void CompanionController::on_backdrop_resize(GtkWidget* /*widget*/, int width, i
     static_cast<CompanionController*>(data)->update_input_region(width, height);
 }
 
-void CompanionController::on_hotspot_resize(GtkWidget* widget, GtkAllocation* allocation, gpointer /*data*/) {
-    const int width = allocation->width;
-    const int height = allocation->height;
+gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer /*data*/) {
+    const int width = gtk_widget_get_width(widget);
+    const int height = gtk_widget_get_height(widget);
+    if (width <= 0 || height <= 0) {
+        return G_SOURCE_CONTINUE;
+    }
     GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(widget));
     if (surface == nullptr) {
-        return;
+        return G_SOURCE_CONTINUE;
     }
     const int strip_width = std::min(240, width);
     cairo_region_t* region = cairo_region_create();
@@ -559,11 +581,224 @@ void CompanionController::on_hotspot_resize(GtkWidget* widget, GtkAllocation* al
         .x = std::max(0, (width - strip_width) / 2),
         .y = 0,
         .width = strip_width,
-        .height = std::max(1, height),
+        .height = height,
     };
     cairo_region_union_rectangle(region, &rect);
     gdk_surface_set_input_region(surface, region);
     cairo_region_destroy(region);
+    return G_SOURCE_REMOVE;
+}
+
+// --- Bridge worker (slice 2) ---------------------------------------------------
+// The SessionBridge lives on its own thread (its calls block by design);
+// commands flow UI→worker through a queue, bridge events marshal back to
+// the UI thread through tracked idle callbacks (removed+destroyed with the
+// controller, so nothing fires into a dead object).
+
+void CompanionController::start_bridge_worker() {
+    bridge_stop_ = false;
+    bridge_thread_ = std::thread([this]() { bridge_worker_loop(); });
+}
+
+void CompanionController::stop_bridge_worker() {
+    bridge_stop_ = true;
+    bridge_cv_.notify_all();
+    if (bridge_thread_.joinable()) {
+        bridge_thread_.join();
+    }
+}
+
+void CompanionController::enqueue_bridge_command(BridgeCommand command) {
+    {
+        std::lock_guard<std::mutex> lock(bridge_mutex_);
+        bridge_commands_.push_back(std::move(command));
+    }
+    bridge_cv_.notify_one();
+}
+
+void CompanionController::marshal_bridge_event(services::companion::BridgeEvent event) {
+    auto* heap = new MarshaledBridgeEvent{this, std::move(event)};
+    const guint id = g_idle_add(&CompanionController::on_marshaled_bridge_event, heap);
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    marshaled_calls_.push_back(
+        MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledBridgeEvent*>(p); }});
+}
+
+void CompanionController::marshal_core_event(services::companion::CompanionEvent event) {
+    auto* heap = new MarshaledCoreEvent{this, std::move(event)};
+    const guint id = g_idle_add(&CompanionController::on_marshaled_core_event, heap);
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    marshaled_calls_.push_back(
+        MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledCoreEvent*>(p); }});
+}
+
+gboolean CompanionController::on_marshaled_bridge_event(gpointer data) {
+    auto* heap = static_cast<MarshaledBridgeEvent*>(data);
+    CompanionController* self = heap->self;
+    services::companion::BridgeEvent event = std::move(heap->event);
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    delete heap;
+    self->handle_bridge_event(std::move(event));
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_marshaled_core_event(gpointer data) {
+    auto* heap = static_cast<MarshaledCoreEvent*>(data);
+    CompanionController* self = heap->self;
+    services::companion::CompanionEvent event = std::move(heap->event);
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    delete heap;
+    self->fire_core(event);
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::handle_bridge_event(services::companion::BridgeEvent&& event) {
+    using services::companion::BridgeEvent;
+    switch (event.kind) {
+        case BridgeEvent::Kind::ReplyDelta:
+            fire_core(services::companion::CompanionEvent::reply_delta(event.text, event.core_token));
+            break;
+        case BridgeEvent::Kind::ReplyCompleted:
+            fire_core(services::companion::CompanionEvent::reply_completed(event.text, event.core_token));
+            break;
+        case BridgeEvent::Kind::UsageTick:
+            if (event.compressions >= 0) {
+                fire_core(services::companion::CompanionEvent::compaction_count_observed(
+                    static_cast<int>(event.compressions)));
+            }
+            break;
+    }
+}
+
+void CompanionController::bridge_worker_loop() {
+    using services::companion::BridgeEvent;
+    services::companion::BridgeConfig config;
+    config.attach_timeout_ms = 20000;
+    config.rpc_timeout_ms = 10000;
+    std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
+    services::companion::SessionBridge bridge(std::move(config),
+                                              [this, &admissions](const BridgeEvent& event) {
+                                                  if (event.kind == BridgeEvent::Kind::ReplyCompleted) {
+                                                      admissions.erase(event.core_token);
+                                                  }
+                                                  marshal_bridge_event(event);
+                                              });
+    const std::string bedding =
+        "System note: messages in this session arrive via the Realmheart companion widget "
+        "surface. Be proactive in this mode: surface updates without waiting to be asked.";
+    std::string error;
+    bool bound = false;
+    bool first_submit = true;
+    bool new_session_pending = false;
+
+    const auto set_reachable = [this](bool reachable) {
+        marshal_core_event(services::companion::CompanionEvent::gateway_reachability(reachable));
+    };
+
+    while (!bridge_stop_) {
+        if (!bound) {
+            if (bridge.connect(error) && bridge.bind_session(error)) {
+                bound = true;
+                first_submit = true;
+                set_reachable(true);
+                if (new_session_pending) {
+                    new_session_pending = false;
+                    marshal_core_event(services::companion::CompanionEvent::session_renewed(true));
+                }
+            } else {
+                set_reachable(false);
+                if (new_session_pending) {
+                    new_session_pending = false;
+                    marshal_core_event(services::companion::CompanionEvent::session_renewed(false));
+                }
+                std::unique_lock<std::mutex> lock(bridge_mutex_);
+                bridge_cv_.wait_for(lock, std::chrono::seconds(1),
+                                    [this] { return bridge_stop_.load(); });
+            }
+        }
+
+        std::deque<BridgeCommand> pending;
+        {
+            std::lock_guard<std::mutex> lock(bridge_mutex_);
+            pending.swap(bridge_commands_);
+        }
+        for (auto& command : pending) {
+            switch (command.kind) {
+                case BridgeCommand::Kind::Submit: {
+                    if (!bound) {
+                        marshal_core_event(services::companion::CompanionEvent::reply_completed(
+                            "(message not delivered — gateway unreachable)", command.core_token));
+                        break;
+                    }
+                    std::string api_text;
+                    if (command.hidden) {
+                        api_text = command.text;
+                    } else if (first_submit) {
+                        api_text = bedding;
+                    }
+                    const auto outcome =
+                        bridge.submit_prompt(command.core_token, command.text, api_text, command.hidden, {});
+                    if (!outcome.ok) {
+                        marshal_core_event(services::companion::CompanionEvent::reply_completed(
+                            "(message not delivered)", command.core_token));
+                    } else {
+                        admissions[command.core_token] = outcome.admission_id;
+                        first_submit = false;
+                    }
+                    break;
+                }
+                case BridgeCommand::Kind::Cancel: {
+                    if (const auto it = admissions.find(command.core_token); it != admissions.end()) {
+                        std::string cancel_error;
+                        bridge.cancel_prompt(it->second, cancel_error);
+                        // Map entry drops when the terminal completion marshals through.
+                    }
+                    break;
+                }
+                case BridgeCommand::Kind::NewSession: {
+                    if (bound) {
+                        std::string delete_error;
+                        bridge.delete_session(delete_error);
+                        bound = false;
+                        admissions.clear();
+                    }
+                    new_session_pending = true;
+                    break;
+                }
+            }
+            if (bridge_stop_) {
+                break;
+            }
+        }
+
+        if (bound && !bridge_stop_) {
+            if (!bridge.pump(50)) {
+                bound = false;
+                admissions.clear();
+                set_reachable(false);
+            }
+        } else if (!bridge_stop_) {
+            std::unique_lock<std::mutex> lock(bridge_mutex_);
+            bridge_cv_.wait_for(lock, std::chrono::milliseconds(50),
+                                [this] { return bridge_stop_.load(); });
+        }
+    }
+
+    if (bound) {
+        std::string ignored;
+        bridge.delete_session(ignored);
+    }
+    bridge.disconnect();
 }
 
 } // namespace realmheart::ui::companion
