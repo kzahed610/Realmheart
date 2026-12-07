@@ -19,11 +19,23 @@ struct NotificationLayout {
     int copy_spacing = 4;
     int meta_spacing = 6;
     int unread_dot_size = 5;
+    int app_icon_size = 20;
 };
 
 class NotificationWidget : public BaseWidget {
 public:
-    explicit NotificationWidget(services::NotificationHistory& history);
+    // Invoked when the user activates a notification action pill. The key
+    // is either a sender-provided action key or "default" for the
+    // focus/launch fallback pill on action-less notifications.
+    using ActivateCallback = std::function<void(
+        const services::NotificationEntry&,
+        const std::string&
+    )>;
+
+    explicit NotificationWidget(
+        services::NotificationHistory& history,
+        ActivateCallback on_activate = {}
+    );
     ~NotificationWidget() override;
 
     GtkWidget* get_widget() override;
@@ -39,6 +51,7 @@ private:
 
     void clear_notifications();
     void dismiss_notification(std::uint32_t id);
+    void activate_notification(std::uint32_t id, const std::string& action_key);
     void begin_drag_scroll(
         GtkGestureDrag* gesture,
         double start_x,
@@ -80,6 +93,7 @@ private:
     guint swipe_tick_id_ = 0;
     NotificationLayout layout_{};
     services::NotificationHistory& history_;
+    ActivateCallback on_activate_;
     std::shared_ptr<LifetimeState> state_ = std::make_shared<LifetimeState>();
     services::NotificationHistory::Subscription subscription_;
 };

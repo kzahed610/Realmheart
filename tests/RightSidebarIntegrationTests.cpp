@@ -107,13 +107,13 @@ void test_notification_status_uses_live_history_contract() {
     require(disconnected.status.find("daemon is inactive") != std::string::npos,
             "inactive notification status must state the live failure");
 
-    history.upsert({
-        .id = 7,
-        .app_name = "test",
-        .summary = "Unread",
-        .body = "Body",
-        .unread = true,
-    });
+    realmheart::services::NotificationEntry entry;
+    entry.id = 7;
+    entry.app_name = "test";
+    entry.summary = "Unread";
+    entry.body = "Body";
+    entry.unread = true;
+    history.upsert(entry);
     history.set_capture_active(true);
     const auto connected = services.getNotificationsStatus();
     require(connected.enabled, "active notification daemon must be available");

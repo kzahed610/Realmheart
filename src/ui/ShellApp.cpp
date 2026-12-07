@@ -1,5 +1,9 @@
 #include "ui/ShellApp.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <gio/gio.h>
+
 #include "core/ShellControl.hpp"
 #include "core/DoctorBoot.hpp"
 #include "core/RestartHandshake.hpp"
@@ -136,6 +140,114 @@ void sidebar_input_debug(Args&&... args) {
     log << g_get_monotonic_time() << " ";
     (log << ... << std::forward<Args>(args));
     log << '\n';
+}
+
+std::string ascii_lower_copy(std::string value) {
+    std::transform(
+        value.begin(),
+        value.end(),
+        value.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); }
+    );
+    return value;
+}
+
+std::string strip_desktop_suffix_copy(std::string value) {
+    constexpr std::string_view suffix = ".desktop";
+    if (value.size() > suffix.size() &&
+        value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        value.resize(value.size() - suffix.size());
+    }
+    return value;
+}
+
+// Fallback activation for notifications without sender actions: focus an
+// existing sender window when one matches, otherwise launch the sender app.
+// Runs on the task executor (bounded hyprctl capture stays off GTK thread).
+void activate_notification_app(const services::NotificationEntry& entry) {
+    std::vector<std::string> candidates;
+    const auto add_candidate = [&candidates](std::string value) {
+        if (value.empty()) return;
+        candidates.push_back(ascii_lower_copy(std::move(value)));
+    };
+    add_candidate(entry.desktop_entry);
+    add_candidate(strip_desktop_suffix_copy(entry.desktop_entry));
+    add_candidate(entry.app_name);
+
+    const auto snapshot = services::HyprlandSession::read();
+    if (snapshot.available) {
+        for (const auto& window : snapshot.windows) {
+            const std::string app_id = ascii_lower_copy(window.app_id);
+            const bool matches = std::any_of(
+                candidates.begin(),
+                candidates.end(),
+                [&app_id](const std::string& candidate) { return candidate == app_id; }
+            );
+            if (matches && services::HyprlandSession::focus_window(window.address)) {
+                return;
+            }
+        }
+    }
+
+    const auto launch_app = [](GAppInfo* app) {
+        if (app == nullptr) return false;
+        GError* error = nullptr;
+        const bool launched = g_app_info_launch(app, nullptr, nullptr, &error) != FALSE;
+        if (error != nullptr) {
+            std::cerr << "[Notifications] launch failed: " << error->message << '\n';
+            g_error_free(error);
+        }
+        return launched;
+    };
+
+    if (!entry.desktop_entry.empty()) {
+        const std::string stripped = strip_desktop_suffix_copy(entry.desktop_entry);
+        const std::string id_candidates[] = {
+            entry.desktop_entry,
+            entry.desktop_entry + ".desktop",
+            stripped,
+            stripped + ".desktop",
+        };
+        // GIO has no public lookup-by-id; scan the app list for an exact id.
+        for (const auto& id : id_candidates) {
+            GList* apps = g_app_info_get_all();
+            bool launched = false;
+            for (GList* node = apps; node != nullptr && !launched; node = node->next) {
+                auto* app = static_cast<GAppInfo*>(node->data);
+                if (id != g_app_info_get_id(app)) continue;
+                launched = launch_app(app);
+            }
+            for (GList* node = apps; node != nullptr; node = node->next) {
+                g_object_unref(node->data);
+            }
+            g_list_free(apps);
+            if (launched) return;
+        }
+    }
+
+    GList* apps = g_app_info_get_all();
+    GAppInfo* matched = nullptr;
+    for (GList* node = apps; node != nullptr && matched == nullptr; node = node->next) {
+        auto* app = static_cast<GAppInfo*>(node->data);
+        const std::string id = ascii_lower_copy(g_app_info_get_id(app));
+        const std::string id_base = ascii_lower_copy(
+            strip_desktop_suffix_copy(g_app_info_get_id(app))
+        );
+        const std::string name = ascii_lower_copy(g_app_info_get_name(app));
+        const bool by_candidate = std::any_of(
+            candidates.begin(),
+            candidates.end(),
+            [&id, &id_base, &name](const std::string& candidate) {
+                return candidate == id || candidate == id_base || candidate == name;
+            }
+        );
+        if (by_candidate) matched = app;
+    }
+    static_cast<void>(launch_app(matched));
+    for (GList* node = apps; node != nullptr; node = node->next) {
+        g_object_unref(node->data);
+    }
+    g_list_free(apps);
 }
 
 constexpr int kHotspotInputCommitFrames = 30;
@@ -695,6 +807,31 @@ public:
         }
         ensure_sidebar_initialized(monitor_index);
         if (sidebar_ != nullptr) sidebar_->set_surface_warm();
+    }
+
+    // Notification activation from sidebar action pills. Sender-provided
+    // actions go through the server (ActionInvoked to the app); the
+    // synthesized "default" key on action-less entries resolves locally
+    // by focusing or launching the sending app.
+    void activate_notification(
+        const services::NotificationEntry& entry,
+        const std::string& action_key
+    ) {
+        const bool offered = std::any_of(
+            entry.actions.begin(),
+            entry.actions.end(),
+            [&action_key](const services::NotificationAction& action) {
+                return action.key == action_key;
+            }
+        );
+        if (offered && notification_server_.invoke_action(entry.id, action_key)) {
+            return;
+        }
+
+        const auto entry_copy = entry;
+        static_cast<void>(core::shared_task_executor().post([entry_copy] {
+            activate_notification_app(entry_copy);
+        }));
     }
 
     void toggle_right_sidebar_on_monitor(int monitor_index) {
@@ -3190,6 +3327,9 @@ private:
                 },
                 [this, monitor_index](double value) {
                     show_osd_brightness_value(value, monitor_index);
+                },
+                [this](const services::NotificationEntry& entry, const std::string& key) {
+                    activate_notification(entry, key);
                 },
                 monitor_index
             );
