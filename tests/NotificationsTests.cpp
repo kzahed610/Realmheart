@@ -18,7 +18,13 @@ realmheart::services::NotificationEntry notification(
     std::string summary,
     bool unread = true
 ) {
-    return {id, "realmheart-test", std::move(summary), "body", unread};
+    realmheart::services::NotificationEntry entry;
+    entry.id = id;
+    entry.app_name = "realmheart-test";
+    entry.summary = std::move(summary);
+    entry.body = "body";
+    entry.unread = unread;
+    return entry;
 }
 
 void test_history_is_bounded_and_evicts_oldest_entries() {
@@ -89,6 +95,55 @@ void test_capture_state_is_exposed_to_observers() {
     require(history.snapshot().capture_active, "capture state must be observable by the bar");
 }
 
+void test_mark_read_targets_a_single_entry() {
+    realmheart::services::NotificationHistory history(4);
+    history.upsert(notification(1, "one"));
+    history.upsert(notification(2, "two"));
+
+    require(history.mark_read(1), "mark_read must report an existing unread entry");
+    const auto snapshot = history.snapshot();
+    require(snapshot.unread_count == 1, "mark_read must only affect its entry");
+    require(!snapshot.entries[0].unread && snapshot.entries[1].unread,
+            "only the marked entry becomes read");
+    require(!history.mark_read(1), "mark_read on a read entry must be a no-op");
+    require(!history.mark_read(99), "mark_read must report a missing entry");
+}
+
+void test_action_payload_is_bounded() {
+    realmheart::services::NotificationHistory history(4);
+    auto entry = notification(5, "actionable");
+    entry.app_icon.assign(400, 'i');
+    entry.desktop_entry.assign(400, 'd');
+    entry.actions.push_back({"", "No key"});
+    entry.actions.push_back({"no-label", ""});
+    entry.actions.emplace_back("huge", std::string(300, 'x'));
+    for (int index = 0; index < 7; ++index) {
+        entry.actions.push_back(
+            {"key-" + std::to_string(index), "Label " + std::to_string(index)}
+        );
+    }
+    entry.urgency = realmheart::services::NotificationUrgency::Critical;
+    history.upsert(entry);
+
+    const auto snapshot = history.snapshot();
+    require(snapshot.entries.size() == 1, "actionable entry must be stored");
+    const auto& stored = snapshot.entries.front();
+    require(stored.app_icon.size() <= realmheart::services::NotificationLimits::max_app_name_bytes,
+            "app icon payload must be bounded");
+    require(stored.desktop_entry.size() <= realmheart::services::NotificationLimits::max_app_name_bytes,
+            "desktop-entry payload must be bounded");
+    require(stored.urgency == realmheart::services::NotificationUrgency::Critical,
+            "urgency must survive storage");
+    // 10 offered -> capped at 8 -> 2 invalid dropped -> 6 remain.
+    require(stored.actions.size() == 6, "actions must be capped and invalid ones dropped");
+    for (const auto& action : stored.actions) {
+        require(!action.key.empty() && !action.label.empty(),
+                "stored actions must be invocable and displayable");
+        require(action.label.size() <= realmheart::services::NotificationLimits::max_action_label_bytes,
+                "action labels must be bounded");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -97,6 +152,8 @@ int main() {
     test_read_dismiss_and_clear_keep_count_consistent();
     test_subscribers_receive_changes_and_can_unsubscribe();
     test_capture_state_is_exposed_to_observers();
+    test_mark_read_targets_a_single_entry();
+    test_action_payload_is_bounded();
     std::cout << "Notification history tests passed\n";
     return 0;
 }

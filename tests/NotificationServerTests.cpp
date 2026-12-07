@@ -71,6 +71,55 @@ int main() {
         require(bounded_entry.body.size() <= realmheart::services::NotificationLimits::max_body_bytes,
                 "body payload must be bounded");
 
+        std::vector<std::pair<std::uint32_t, std::string>> action_events;
+        server.set_action_handler([&](std::uint32_t id, const std::string& key) {
+            action_events.emplace_back(id, key);
+        });
+        const auto actionable = server.notify(
+            "chat",
+            0,
+            "Actionable",
+            "Body",
+            5000,
+            {{"default", "Open"}, {"snooze", "Snooze"}},
+            "chat-icon",
+            "org.test.chat",
+            realmheart::services::NotificationUrgency::Critical
+        );
+        snapshot = history.snapshot();
+        require(snapshot.entries.back().id == actionable, "actionable notification should be stored");
+        require(snapshot.entries.back().actions.size() == 2, "sender actions must be retained");
+        require(snapshot.entries.back().app_icon == "chat-icon", "app icon must be retained");
+        require(snapshot.entries.back().desktop_entry == "org.test.chat",
+                "desktop-entry must be retained");
+        require(snapshot.entries.back().urgency == realmheart::services::NotificationUrgency::Critical,
+                "urgency must be retained");
+
+        require(server.invoke_action(actionable, "snooze"),
+                "invoking an offered action should succeed");
+        require(action_events.size() == 1 && action_events.front().first == actionable &&
+                    action_events.front().second == "snooze",
+                "action handler must receive the invoked key");
+        snapshot = history.snapshot();
+        require(!snapshot.entries.back().unread, "invoked entry must become read");
+        require(!server.contains(actionable), "invoked notification must leave active state");
+        require(snapshot.entries.size() >= 5, "invocation must preserve sidebar history");
+        require(!server.invoke_action(actionable, "snooze"),
+                "invoking an inactive notification must fail");
+
+        const auto guarded = server.notify(
+            "chat",
+            0,
+            "Guarded",
+            "Body",
+            5000,
+            {{"default", "Open"}}
+        );
+        require(!server.invoke_action(guarded, "bogus"),
+                "invoking an unoffered key must fail");
+        require(server.contains(guarded), "failed invocation must keep the notification active");
+        require(action_events.size() == 1, "failed invocation must not notify the handler");
+
         realmheart::services::NotificationHistory tiny_history(2);
         realmheart::services::NotificationServer tiny_server(tiny_history);
         std::uint32_t retired_id = 0;

@@ -60,9 +60,13 @@ NotificationDaemon::NotificationDaemon(NotificationServer& server, NotificationH
         cancel_expiration(id);
         if (connection_ != nullptr) emit_closed(connection_, id, reason);
     });
+    server_.set_action_handler([this](std::uint32_t id, const std::string& action_key) {
+        if (connection_ != nullptr) emit_action_invoked(connection_, id, action_key);
+    });
 }
 
 NotificationDaemon::~NotificationDaemon() {
+    server_.set_action_handler({});
     server_.set_closed_handler({});
     stop();
     if (context_ != nullptr) {
@@ -286,7 +290,7 @@ void NotificationDaemon::handle_method_call(
             );
             return;
         }
-        const gchar* capabilities[] = {"body", nullptr};
+        const gchar* capabilities[] = {"body", "actions", nullptr};
         g_dbus_method_invocation_return_value(
             invocation,
             g_variant_new("(@as)", g_variant_new_strv(capabilities, -1))
@@ -340,6 +344,54 @@ void NotificationDaemon::handle_method_call(
             &expire_timeout
         );
         static_cast<void>(app_icon);
+        std::string app_icon_value = app_icon != nullptr ? app_icon : "";
+
+        // Actions arrive as flat key/label pairs. Pair them up; a trailing
+        // unpaired string is dropped (bound_notification_payload enforces
+        // the remaining limits at the model boundary).
+        std::vector<NotificationAction> parsed_actions;
+        if (actions != nullptr) {
+            std::vector<std::string> flat;
+            GVariantIter iter;
+            g_variant_iter_init(&iter, actions);
+            const gchar* text = nullptr;
+            while (g_variant_iter_loop(&iter, "&s", &text)) {
+                flat.emplace_back(text != nullptr ? text : "");
+            }
+            for (std::size_t index = 0; index + 1 < flat.size(); index += 2) {
+                parsed_actions.push_back(
+                    NotificationAction{flat[index], flat[index + 1]}
+                );
+            }
+        }
+
+        // Hints we honor: urgency (byte 0/1/2) for styling and
+        // desktop-entry (string) for app-icon/focus fallback resolution.
+        // Everything else (image-data, category, ...) stays unstored in v1.
+        NotificationUrgency urgency = NotificationUrgency::Normal;
+        std::string desktop_entry;
+        if (hints != nullptr) {
+            GVariantIter hint_iter;
+            g_variant_iter_init(&hint_iter, hints);
+            const gchar* hint_key = nullptr;
+            GVariant* hint_value = nullptr;
+            while (g_variant_iter_loop(&hint_iter, "{sv}", &hint_key, &hint_value)) {
+                if (hint_key == nullptr || hint_value == nullptr) continue;
+                const std::string_view key_name(hint_key);
+                if (key_name == "urgency" &&
+                    g_variant_is_of_type(hint_value, G_VARIANT_TYPE_BYTE)) {
+                    const auto raw = g_variant_get_byte(hint_value);
+                    urgency = raw == 0
+                        ? NotificationUrgency::Low
+                        : (raw == 2 ? NotificationUrgency::Critical
+                                    : NotificationUrgency::Normal);
+                } else if (key_name == "desktop-entry" &&
+                           g_variant_is_of_type(hint_value, G_VARIANT_TYPE_STRING)) {
+                    const gchar* entry_value = g_variant_get_string(hint_value, nullptr);
+                    desktop_entry = entry_value != nullptr ? entry_value : "";
+                }
+            }
+        }
         g_variant_unref(actions);
         g_variant_unref(hints);
 
@@ -349,7 +401,11 @@ void NotificationDaemon::handle_method_call(
             replaces_id,
             summary,
             body,
-            effective_timeout
+            effective_timeout,
+            std::move(parsed_actions),
+            std::move(app_icon_value),
+            std::move(desktop_entry),
+            urgency
         );
         cancel_expiration(id);
         if (effective_timeout > 0) schedule_expiration(id, effective_timeout);
@@ -436,6 +492,26 @@ void NotificationDaemon::emit_closed(
         kInterface,
         "NotificationClosed",
         g_variant_new("(uu)", id, reason),
+        nullptr
+    );
+}
+
+void NotificationDaemon::emit_action_invoked(
+    GDBusConnection* connection,
+    std::uint32_t id,
+    const std::string& action_key
+) {
+    if (connection == nullptr || connection != connection_ ||
+        registration_id_ == 0 || g_dbus_connection_is_closed(connection)) {
+        return;
+    }
+    g_dbus_connection_emit_signal(
+        connection,
+        nullptr,
+        kObjectPath,
+        kInterface,
+        "ActionInvoked",
+        g_variant_new("(us)", id, action_key.c_str()),
         nullptr
     );
 }

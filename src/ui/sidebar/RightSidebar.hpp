@@ -68,6 +68,8 @@ public:
         services::NotificationHistory& notification_history,
         std::function<void(double)> show_volume_osd = {},
         std::function<void(double)> show_brightness_osd = {},
+        std::function<void(const services::NotificationEntry&, const std::string&)>
+            activate_notification = {},
         int monitor_index = -1
     );
     ~RightSidebar();
@@ -210,6 +212,8 @@ private:
     services::NotificationHistory& notification_history_;
     std::function<void(double)> show_volume_osd_;
     std::function<void(double)> show_brightness_osd_;
+    std::function<void(const services::NotificationEntry&, const std::string&)>
+        activate_notification_;
     GtkWidget* online_label_ = nullptr;
     GtkWidget* uptime_label_ = nullptr;
     std::vector<GtkWidget*> sidebar_sections_;

@@ -3,6 +3,9 @@
 #include "ui/bar/widgets/ThemedSvgIcon.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <gio/gio.h>
+#include <string_view>
 
 namespace realmheart::ui::components {
 namespace {
@@ -13,6 +16,93 @@ GtkWidget* empty_icon(int pixels) {
     );
     icon.add_css_class("realmheart-notifications-empty-icon");
     return icon.widget();
+}
+
+std::string strip_desktop_suffix(std::string value) {
+    constexpr std::string_view suffix = ".desktop";
+    if (value.size() > suffix.size() &&
+        value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        value.resize(value.size() - suffix.size());
+    }
+    return value;
+}
+
+// Always returns a fixed-size slot so rows align whether or not the sender
+// supplied an icon: themed app icon when resolvable, otherwise the bundled
+// bell glyph.
+GtkWidget* app_icon_widget(const services::NotificationEntry& entry, int pixels) {
+    auto finish = [pixels](GtkWidget* widget) {
+        gtk_widget_set_size_request(widget, pixels, pixels);
+        if (GTK_IS_IMAGE(widget)) {
+            gtk_image_set_pixel_size(GTK_IMAGE(widget), pixels);
+        }
+        gtk_widget_set_valign(widget, GTK_ALIGN_START);
+        gtk_widget_set_sensitive(widget, FALSE);
+        gtk_widget_set_can_target(widget, FALSE);
+        gtk_widget_add_css_class(widget, "realmheart-notification-app-icon");
+        return widget;
+    };
+
+    if (!entry.app_icon.empty() && entry.app_icon.front() == '/' &&
+        g_file_test(entry.app_icon.c_str(), G_FILE_TEST_EXISTS)) {
+        return finish(gtk_image_new_from_file(entry.app_icon.c_str()));
+    }
+
+    const std::string desktop = strip_desktop_suffix(entry.desktop_entry);
+    GtkIconTheme* theme = gtk_icon_theme_get_for_display(gdk_display_get_default());
+    if (theme != nullptr) {
+        // desktop_entry may itself be a dotted id ("org.telegram.desktop");
+        // try it verbatim before the stripped variant.
+        const std::string names[] = {entry.app_icon, entry.desktop_entry, desktop};
+        for (const auto& name : names) {
+            if (name.empty() || !gtk_icon_theme_has_icon(theme, name.c_str())) continue;
+            auto* paintable = gtk_icon_theme_lookup_icon(
+                theme, name.c_str(), nullptr, pixels, 1, GTK_TEXT_DIR_NONE, GTK_ICON_LOOKUP_NONE
+            );
+            if (paintable == nullptr) continue;
+            auto* image = gtk_image_new_from_paintable(GDK_PAINTABLE(paintable));
+            g_object_unref(paintable);
+            return finish(image);
+        }
+    }
+
+    if (!desktop.empty() || !entry.desktop_entry.empty()) {
+        const std::string id_candidates[] = {
+            entry.desktop_entry,
+            entry.desktop_entry + ".desktop",
+            desktop,
+            desktop + ".desktop",
+        };
+        // GIO has no public lookup-by-id; scan the app list for an exact id.
+        GList* apps = g_app_info_get_all();
+        GIcon* found_icon = nullptr;
+        for (const auto& id : id_candidates) {
+            if (id.empty()) continue;
+            for (GList* node = apps; node != nullptr && found_icon == nullptr; node = node->next) {
+                auto* app = static_cast<GAppInfo*>(node->data);
+                if (id != g_app_info_get_id(app)) continue;
+                if (GIcon* icon = g_app_info_get_icon(app); icon != nullptr) {
+                    found_icon = static_cast<GIcon*>(g_object_ref(icon));
+                }
+            }
+            if (found_icon != nullptr) break;
+        }
+        GtkWidget* result = nullptr;
+        if (found_icon != nullptr) {
+            result = finish(gtk_image_new_from_gicon(found_icon));
+            g_object_unref(found_icon);
+        }
+        for (GList* node = apps; node != nullptr; node = node->next) {
+            g_object_unref(node->data);
+        }
+        g_list_free(apps);
+        if (result != nullptr) return result;
+    }
+
+    realmheart::ui::bar::widgets::ThemedSvgIcon fallback(
+        "Realmheart-Icons/notifications.svg", pixels
+    );
+    return finish(fallback.widget());
 }
 
 void clear_box(GtkWidget* box) {
@@ -131,8 +221,10 @@ constexpr gint64 kSwipeAnimDurationUs = 180000;
 
 } // namespace
 
-NotificationWidget::NotificationWidget(services::NotificationHistory& history)
-    : history_(history) {
+NotificationWidget::NotificationWidget(
+    services::NotificationHistory& history,
+    ActivateCallback on_activate
+) : history_(history), on_activate_(std::move(on_activate)) {
     box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(box_, "realmheart-notifications");
     gtk_widget_set_vexpand(box_, FALSE);
@@ -409,6 +501,22 @@ void NotificationWidget::dismiss_notification(std::uint32_t id) {
     refresh();
 }
 
+void NotificationWidget::activate_notification(
+    std::uint32_t id,
+    const std::string& action_key
+) {
+    const auto snapshot = history_.snapshot();
+    const auto existing = std::find_if(
+        snapshot.entries.begin(),
+        snapshot.entries.end(),
+        [id](const services::NotificationEntry& candidate) { return candidate.id == id; }
+    );
+    if (existing == snapshot.entries.end()) return;
+    const auto entry_copy = *existing;
+    static_cast<void>(history_.mark_read(id));
+    if (on_activate_) on_activate_(entry_copy, action_key);
+}
+
 void NotificationWidget::begin_drag_scroll(
     GtkGestureDrag* gesture,
     double start_x,
@@ -503,6 +611,9 @@ void NotificationWidget::refresh() {
         );
         gtk_widget_add_css_class(row, "realmheart-notification-row");
         if (entry.unread) gtk_widget_add_css_class(row, "unread");
+        if (entry.urgency == services::NotificationUrgency::Critical) {
+            gtk_widget_add_css_class(row, "critical");
+        }
 
         GtkWidget* copy = gtk_box_new(
             GTK_ORIENTATION_VERTICAL, layout_.copy_spacing
@@ -552,12 +663,75 @@ void NotificationWidget::refresh() {
             gtk_widget_add_css_class(body, "realmheart-notification-body");
             gtk_label_set_xalign(GTK_LABEL(body), 0.0F);
             gtk_label_set_wrap(GTK_LABEL(body), TRUE);
-            gtk_label_set_wrap_mode(GTK_LABEL(body), PANGO_WRAP_WORD_CHAR);
+            // WORD (not WORD_CHAR): the 2-line ellipsize should cut at a word
+            // boundary instead of slicing mid-word ("any r..."). Long
+            // unbroken tokens still ellipsise via the line limit.
+            gtk_label_set_wrap_mode(GTK_LABEL(body), PANGO_WRAP_WORD);
             gtk_label_set_lines(GTK_LABEL(body), 2);
             gtk_label_set_ellipsize(GTK_LABEL(body), PANGO_ELLIPSIZE_END);
             gtk_box_append(GTK_BOX(copy), body);
         }
 
+        // Action pills: sender-provided actions render with their own
+        // labels; action-less entries with a desktop-entry hint get a
+        // single "Open" pill that the runtime resolves by focusing or
+        // launching the sending app. No activation callback (standalone
+        // harnesses) means no dead buttons.
+        if (on_activate_) {
+            std::vector<std::pair<std::string, std::string>> pills;
+            for (const auto& action : entry.actions) {
+                pills.emplace_back(action.key, action.label);
+            }
+            if (pills.empty() && !entry.desktop_entry.empty()) {
+                pills.emplace_back("default", "Open");
+            }
+            if (!pills.empty()) {
+                GtkWidget* actions_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+                gtk_widget_add_css_class(actions_row, "realmheart-notification-actions");
+                gtk_widget_set_margin_top(actions_row, 6);
+                for (const auto& [key, label] : pills) {
+                    GtkWidget* pill = gtk_button_new_with_label(label.c_str());
+                    gtk_widget_add_css_class(pill, "realmheart-notification-action");
+                    gtk_widget_set_focusable(pill, FALSE);
+                    gtk_widget_set_can_target(pill, TRUE);
+                    g_object_set_data(
+                        G_OBJECT(pill),
+                        "realmheart-notification-id",
+                        GUINT_TO_POINTER(entry.id)
+                    );
+                    g_object_set_data_full(
+                        G_OBJECT(pill),
+                        "realmheart-notification-action-key",
+                        g_strdup(key.c_str()),
+                        g_free
+                    );
+                    g_signal_connect_data(
+                        pill,
+                        "clicked",
+                        G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                            auto& state = **static_cast<std::shared_ptr<LifetimeState>*>(data);
+                            if (!state.alive.load() || state.owner == nullptr) return;
+                            const auto id = GPOINTER_TO_UINT(g_object_get_data(
+                                G_OBJECT(button), "realmheart-notification-id"
+                            ));
+                            const auto* key = static_cast<const gchar*>(
+                                g_object_get_data(G_OBJECT(button), "realmheart-notification-action-key")
+                            );
+                            state.owner->activate_notification(id, key != nullptr ? key : "");
+                        }),
+                        new std::shared_ptr<LifetimeState>(state_),
+                        +[](gpointer data, GClosure*) {
+                            delete static_cast<std::shared_ptr<LifetimeState>*>(data);
+                        },
+                        G_CONNECT_DEFAULT
+                    );
+                    gtk_box_append(GTK_BOX(actions_row), pill);
+                }
+                gtk_box_append(GTK_BOX(copy), actions_row);
+            }
+        }
+
+        gtk_box_append(GTK_BOX(row), app_icon_widget(entry, layout_.app_icon_size));
         gtk_box_append(GTK_BOX(row), copy);
 
         GtkWidget* dismiss = gtk_button_new_with_label("×");
@@ -704,15 +878,29 @@ void NotificationWidget::end_row_swipe(GtkGestureDrag* gesture) {
     }
     if (swipe_row_ == nullptr) return;
 
-    double start_x = 0.0, start_y = 0.0;
-    gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y);
-    double end_x = 0.0, end_y = 0.0;
-    double offset_x = 0.0;
-    if (gtk_gesture_drag_get_offset(gesture, &end_x, &end_y)) {
-        offset_x = end_x - start_x;
+    // Plain click (or a drag that never claimed horizontal intent): do
+    // nothing. No dismiss, no release animation.
+    if (!swipe_active_) {
+        gtk_widget_remove_css_class(swipe_row_, "swipe-armed");
+        if (GtkWidget* row_child = gtk_widget_get_first_child(swipe_row_);
+            row_child != nullptr) {
+            gtk_widget_remove_css_class(row_child, "swipe-armed");
+        }
+        swipe_row_ = nullptr;
+        swipe_id_ = 0;
+        swipe_offset_ = 0.0;
+        swipe_will_dismiss_ = false;
+        return;
     }
-    (void)start_y;
-    (void)end_y;
+
+    // gtk_gesture_drag_get_offset returns the delta from the drag start
+    // point (not end coordinates) — use it directly. Subtracting the start
+    // point here previously manufactured a huge phantom offset, so almost
+    // every release (including plain clicks) read as a dismiss flick.
+    double offset_x = 0.0;
+    double offset_y = 0.0;
+    static_cast<void>(gtk_gesture_drag_get_offset(gesture, &offset_x, &offset_y));
+    (void)offset_y;
 
     GtkWidget* row = swipe_row_;
     const std::uint32_t id = swipe_id_;
@@ -720,8 +908,8 @@ void NotificationWidget::end_row_swipe(GtkGestureDrag* gesture) {
         static_cast<double>(gtk_widget_get_width(row)), 1.0
     );
 
-    // Flick detection: a fast horizontal release dismisses even below the
-    // distance threshold. Rough px/ms velocity over the last gesture.
+    // Flick: a decisive drag past 90px dismisses even below the 30%
+    // distance threshold (fast short swipes).
     const bool flick = std::abs(offset_x) > 90.0;
 
     const bool dismiss =

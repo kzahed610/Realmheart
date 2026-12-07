@@ -370,13 +370,15 @@ RightSidebar::RightSidebar(
     services::NotificationHistory& notification_history,
     std::function<void(double)> show_volume_osd,
     std::function<void(double)> show_brightness_osd,
+    std::function<void(const services::NotificationEntry&, const std::string&)> activate_notification,
     int monitor_index
 ) : app_(app),
     monitor_index_(monitor_index),
     keep_awake_(std::make_shared<services::KeepAwake>()),
     notification_history_(notification_history),
     show_volume_osd_(std::move(show_volume_osd)),
-    show_brightness_osd_(std::move(show_brightness_osd)) {
+    show_brightness_osd_(std::move(show_brightness_osd)),
+    activate_notification_(std::move(activate_notification)) {
     character_enabled_ = load_character_enabled_preference();
     character_hair_mode_ = load_character_hair_mode_preference();
     async_ui_state_->owner = this;
@@ -582,6 +584,7 @@ void RightSidebar::apply_content_layout() {
             .copy_spacing = layout.notification_copy_spacing,
             .meta_spacing = layout.notification_meta_spacing,
             .unread_dot_size = layout.notification_unread_dot_size,
+            .app_icon_size = layout.notification_app_icon_size,
         });
     }
 }
@@ -1203,7 +1206,8 @@ void RightSidebar::populate_modules() {
     build_power_profiles();
 
     auto notifications = std::make_unique<components::NotificationWidget>(
-        notification_history_
+        notification_history_,
+        activate_notification_
     );
     notification_widget_ = notifications.get();
     GtkWidget* notification_widget = notifications->get_widget();

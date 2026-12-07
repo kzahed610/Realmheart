@@ -35,6 +35,20 @@ void bound_notification_payload(NotificationEntry& entry) {
     truncate_utf8_at_boundary(entry.app_name, NotificationLimits::max_app_name_bytes);
     truncate_utf8_at_boundary(entry.summary, NotificationLimits::max_summary_bytes);
     truncate_utf8_at_boundary(entry.body, NotificationLimits::max_body_bytes);
+    truncate_utf8_at_boundary(entry.app_icon, NotificationLimits::max_app_name_bytes);
+    truncate_utf8_at_boundary(entry.desktop_entry, NotificationLimits::max_app_name_bytes);
+    if (entry.actions.size() > NotificationLimits::max_actions) {
+        entry.actions.resize(NotificationLimits::max_actions);
+    }
+    for (auto& action : entry.actions) {
+        truncate_utf8_at_boundary(action.key, NotificationLimits::max_action_key_bytes);
+        truncate_utf8_at_boundary(action.label, NotificationLimits::max_action_label_bytes);
+    }
+    // Actions with an empty key (or empty label after bounding) can never be
+    // invoked or displayed; drop them instead of rendering dead buttons.
+    std::erase_if(entry.actions, [](const NotificationAction& action) {
+        return action.key.empty() || action.label.empty();
+    });
 }
 
 NotificationHistory::Subscription::~Subscription() { reset(); }
@@ -89,6 +103,21 @@ bool NotificationHistory::dismiss(std::uint32_t id) {
     }
     publish();
     return true;
+}
+
+bool NotificationHistory::mark_read(std::uint32_t id) {
+    bool changed = false;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto existing = std::find_if(entries_.begin(), entries_.end(), [id](const auto& entry) {
+            return entry.id == id;
+        });
+        if (existing == entries_.end() || !existing->unread) return false;
+        existing->unread = false;
+        changed = true;
+    }
+    if (changed) publish();
+    return changed;
 }
 
 void NotificationHistory::mark_all_read() {

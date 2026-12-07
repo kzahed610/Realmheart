@@ -62,6 +62,7 @@ private:
         GDBusMethodInvocation* invocation
     );
     void emit_closed(GDBusConnection* connection, std::uint32_t id, std::uint32_t reason);
+    void emit_action_invoked(GDBusConnection* connection, std::uint32_t id, const std::string& action_key);
     void schedule_expiration(std::uint32_t id, int timeout_ms);
     void cancel_expiration(std::uint32_t id);
 

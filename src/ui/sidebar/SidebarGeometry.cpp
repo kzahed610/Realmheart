@@ -44,6 +44,7 @@ SidebarContentLayout scaled_content(double scale) noexcept {
     layout.notification_copy_spacing = scaled(4, scale);
     layout.notification_meta_spacing = scaled(6, scale);
     layout.notification_unread_dot_size = std::max(1, scaled(5, scale));
+    layout.notification_app_icon_size = scaled(20, scale);
     return layout;
 }
 

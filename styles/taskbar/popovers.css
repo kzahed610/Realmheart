@@ -640,7 +640,9 @@ realmheart-notification-slot {
     0 6px 14px alpha(#000000, 0.14);
 }
 .realmheart-notification-row {
-  padding: 10px 11px 11px 12px;
+  /* Top/bottom padding restored for comfort now that the body label carries
+     its own min-height (below) and cannot be squeezed below two lines. */
+  padding: 8px 11px 15px 12px;
   background-image: linear-gradient(to bottom, alpha(#121a1c, 0.70), alpha(#0a1012, 0.78));
   background-color: alpha(#0b1214, 0.76);
   border: 1px solid alpha(@rh_outline, 0.16);
@@ -660,8 +662,42 @@ realmheart-notification-slot {
   border-color: alpha(@rh_primary, 0.26);
   border-left-color: alpha(@rh_primary, 0.88);
 }
+.realmheart-notification-row.critical {
+  border-color: alpha(@rh_error, 0.55);
+  border-left-color: @rh_error;
+}
+.realmheart-notification-row.critical .realmheart-notification-summary {
+  color: alpha(#ffd9d4, 0.98);
+}
+.realmheart-notification-app-icon {
+  color: alpha(@rh_primary, 0.75);
+}
+.realmheart-notification-actions {
+  margin-top: 0;
+}
+button.realmheart-notification-action {
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 10px;
+  color: alpha(@rh_primary, 0.92);
+  font-size: 0.70em;
+  font-weight: 650;
+  background-color: alpha(@rh_primary, 0.08);
+  background-image: none;
+  border: 1px solid alpha(@rh_primary, 0.32);
+  border-radius: 999px;
+  box-shadow: none;
+  outline: none;
+}
+button.realmheart-notification-action:hover {
+  background-color: alpha(@rh_primary, 0.16);
+  border-color: alpha(@rh_primary, 0.50);
+}
+button.realmheart-notification-action:active {
+  background-color: alpha(@rh_primary, 0.22);
+}
 .realmheart-notification-copy { min-width: 0; }
-.realmheart-notification-meta { min-height: 20px; }
+.realmheart-notification-meta { min-height: 18px; }
 .realmheart-notification-app {
   color: alpha(@rh_text_muted, 0.84);
   font-size: 0.70em;
@@ -677,6 +713,11 @@ realmheart-notification-slot {
   color: alpha(@rh_text, 0.86);
   font-size: 0.80em;
   font-weight: 500;
+  /* Two-line floor: the ellipsised label's own minimum is one line, so under
+     height pressure the copy box squeezed it and flat-clipped descenders.
+     Pinning the minimum to two lines (em-scaled per tier) makes the box
+     squeeze elsewhere instead. */
+  min-height: 2.4em;
 }
 .realmheart-notification-unread-dot {
   min-width: 5px;
