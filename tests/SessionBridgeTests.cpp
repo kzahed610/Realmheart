@@ -296,6 +296,9 @@ private:
             }
         } else if (method == "prompt.cancel") {
             respond(id, object_of({{"status", JsonValue("terminal")}}));
+        } else if (method == "session.mutate") {
+            respond(id, object_of({{"deleted_ids", JsonValue(JsonValue::Array{JsonValue("local-fake-session-1")})},
+                                   {"operation", JsonValue("delete")}}));
         } else if (method == "session.stats") {
             respond(id, object_of({{"compression_count", JsonValue(2)}, {"api_calls", JsonValue(5)}}));
         } else if (method == "image.attach_bytes") {
@@ -449,6 +452,15 @@ void test_cancel_and_stats_and_attach() {
 
     const auto count = rig.bridge.session_compression_count(error);
     require(count.has_value() && *count == 2, "compression_count read from session.stats");
+
+    require(rig.bridge.delete_session(error), "delete_session accepted: " + error);
+    require(rig.bridge.session_id().empty(), "session cleared after delete");
+    const auto mutate = rig.gateway->find("session.mutate");
+    require(mutate.has_value() && mutate->params.find("operation") != nullptr &&
+                mutate->params.find("operation")->as_string() == "delete",
+            "delete sends session.mutate delete");
+    require(mutate.has_value() && mutate->params.find("expected_revision") != nullptr,
+            "delete carries revision fence");
 }
 
 void test_submit_before_bind_fails_cleanly() {

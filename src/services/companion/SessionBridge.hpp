@@ -76,6 +76,7 @@ public:
     bool pump(int timeout_ms);
 
     bool bind_session(std::string& error); // create hidden titled session; stores session_id
+    bool delete_session(std::string& error); // session.mutate delete with bind-time fences
     [[nodiscard]] const std::string& session_id() const { return session_id_; }
 
     struct SubmitOutcome {
@@ -121,6 +122,8 @@ private:
     long long next_rpc_id_ = 1;
     bool transport_dead_ = false;
     std::string session_id_;
+    long long session_revision_ = 0;
+    long long session_generation_ = 0;
     std::string outstanding_token_;
     std::string outstanding_admission_;
     std::string last_error_;

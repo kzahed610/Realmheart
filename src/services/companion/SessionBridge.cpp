@@ -601,6 +601,34 @@ bool SessionBridge::bind_session(std::string& error) {
         return false;
     }
     session_id_ = id;
+    if (const JsonValue* revision = result->find("revision")) {
+        session_revision_ = revision->as_int(0);
+    }
+    if (const JsonValue* generation = result->find("execution_generation")) {
+        session_generation_ = generation->as_int(0);
+    }
+    outstanding_token_.clear();
+    outstanding_admission_.clear();
+    return true;
+}
+
+bool SessionBridge::delete_session(std::string& error) {
+    if (!connected() || session_id_.empty()) {
+        error = "no bound session";
+        return false;
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    params.emplace_back("request_id", JsonValue("companion-delete-" + std::to_string(next_rpc_id_)));
+    params.emplace_back("expected_revision", JsonValue(session_revision_));
+    params.emplace_back("expected_generation", JsonValue(session_generation_));
+    params.emplace_back("operation", JsonValue("delete"));
+    params.emplace_back("payload", JsonValue(JsonValue::Object{}));
+    const auto result = rpc_call("session.mutate", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        return false;
+    }
+    session_id_.clear();
     outstanding_token_.clear();
     outstanding_admission_.clear();
     return true;
