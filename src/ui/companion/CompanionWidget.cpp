@@ -888,25 +888,30 @@ void CompanionController::clear_override() {
 
 void CompanionController::pump_hidden_queue() {
     // Self-heal wedged EXTERNAL tokens (worker disconnect emits no
-    // completions): expired ext-hidden entries requeue once, then drop
-    // with a subtitle. User/core tokens never expire here — they settle
-    // only via terminal completions (bridge or synthetic).
+    // completions): on expiry the entry becomes a BLOCKER placeholder —
+    // it keeps its outstanding slot (refreshed deadline, marked
+    // requeued) while its text returns to the queue front exactly once,
+    // so the retry can never submit into a still-busy bridge. Settle of
+    // the original token releases the placeholder and submits the retry.
+    // User/core tokens never expire here — they settle only via terminal
+    // completions (bridge or synthetic).
     const gint64 now = g_get_monotonic_time();
     for (auto it = outstanding_tokens_.begin(); it != outstanding_tokens_.end();) {
-        if (it->second.external && it->second.deadline_us <= now) {
-            OutstandingInfo expired = std::move(it->second);
-            it = outstanding_tokens_.erase(it);
-            if (!expired.requeued && !expired.text.empty()) {
-                pending_hidden_.emplace_front(expired.text, true);
+        OutstandingInfo& info = it->second;
+        if (info.external && info.deadline_us <= now) {
+            if (!info.requeued && !info.text.empty()) {
+                pending_hidden_.emplace_front(info.text, true);
+                info.requeued = true;
+                info.deadline_us = now + 120LL * 1000000LL;
                 set_subtitle("Hidden message expired; retrying once");
-            } else if (!expired.requeued) {
-                set_subtitle("Hidden message expired; dropped");
-            } else {
-                set_subtitle("Hidden message expired after retry; dropped");
+                ++it;
+                continue;
             }
-        } else {
-            ++it;
+            it = outstanding_tokens_.erase(it);
+            set_subtitle("Hidden message expired; dropped");
+            continue;
         }
+        ++it;
     }
     while (!pending_hidden_.empty() && outstanding_tokens_.empty()) {
         auto [text, requeued] = pending_hidden_.front();
@@ -919,7 +924,25 @@ void CompanionController::pump_hidden_queue() {
 }
 
 void CompanionController::settle_outstanding_token(const std::string& token) {
-    outstanding_tokens_.erase(token);
+    const auto it = outstanding_tokens_.find(token);
+    if (it != outstanding_tokens_.end()) {
+        OutstandingInfo info = std::move(it->second);
+        outstanding_tokens_.erase(it);
+        if (info.external && !info.text.empty()) {
+            const bool already_queued =
+                !pending_hidden_.empty() && pending_hidden_.front().first == info.text &&
+                pending_hidden_.front().second;
+            if (already_queued) {
+                // Placeholder release: the retry is already queued; pump submits it.
+            } else if (!info.requeued) {
+                // Failed before/without admission: retry once when idle.
+                pending_hidden_.emplace_front(info.text, true);
+                set_subtitle("Hidden message failed; retrying once");
+            } else {
+                set_subtitle("Hidden message failed; dropped");
+            }
+        }
+    }
     pump_hidden_queue();
 }
 
@@ -1608,7 +1631,8 @@ void CompanionController::bridge_worker_loop() {
             std::lock_guard<std::mutex> lock(bridge_mutex_);
             pending.swap(bridge_commands_);
         }
-        for (auto& command : pending) {
+        for (std::size_t ci = 0; ci < pending.size(); ++ci) {
+            auto& command = pending[ci];
             switch (command.kind) {
                 case BridgeCommand::Kind::Submit: {
                     if (!bound) {
@@ -1703,6 +1727,11 @@ void CompanionController::bridge_worker_loop() {
                 }
             }
             if (bridge_stop_) {
+                for (std::size_t rest = ci + 1; rest < pending.size(); ++rest) {
+                    for (const std::string& path : pending[rest].attachments) {
+                        ::unlink(path.c_str());
+                    }
+                }
                 break;
             }
         }
@@ -1745,6 +1774,18 @@ void CompanionController::bridge_worker_loop() {
     if (!orphans.empty()) {
         g_warning("companion-worker: %zu orphaned session(s) retained at exit (delete pending)",
                   orphans.size());
+    }
+    {
+        std::deque<BridgeCommand> drained;
+        {
+            std::lock_guard<std::mutex> lock(bridge_mutex_);
+            drained.swap(bridge_commands_);
+        }
+        for (const auto& command : drained) {
+            for (const std::string& path : command.attachments) {
+                ::unlink(path.c_str());
+            }
+        }
     }
     for (auto& [token, paths] : flight_paths) {
         (void)token;

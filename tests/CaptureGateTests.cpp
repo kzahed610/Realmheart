@@ -45,11 +45,14 @@ void test_decision_table_agent() {
     auto d = decide_capture_gate(inputs(false, false, false, CaptureInitiator::Agent));
     require(d.verdict == CaptureVerdict::SendBoth, "agent clean sends both");
     d = decide_capture_gate(inputs(true, false, false, CaptureInitiator::Agent));
-    require(d.verdict == CaptureVerdict::Deny, "agent full-secret denies (no crop-only path)");
+    require(d.verdict == CaptureVerdict::Deny && !d.override_eligible && !d.needs_user_notice,
+            "agent full-secret denies without override or notice");
     d = decide_capture_gate(inputs(false, true, false, CaptureInitiator::Agent));
-    require(d.verdict == CaptureVerdict::Deny, "agent crop-secret denies");
+    require(d.verdict == CaptureVerdict::Deny && !d.override_eligible,
+            "agent crop-secret denies without override");
     d = decide_capture_gate(inputs(false, false, true, CaptureInitiator::Agent));
-    require(d.verdict == CaptureVerdict::Deny, "agent blocked context denies");
+    require(d.verdict == CaptureVerdict::Deny && !d.override_eligible,
+            "agent blocked context denies without override");
 }
 
 void test_secret_categories() {
@@ -61,6 +64,17 @@ void test_secret_categories() {
     require(capture_text_has_secret("api_key=Ab3dEf6hIjKlMnOpQrStUv"), "secret: api_key assignment");
     require(capture_text_has_secret("4111 1111 1111 1111"), "secret: luhn-valid card");
     require(capture_text_has_secret("4111.1111.1111.1111"), "secret: dotted card");
+    require(capture_text_has_secret("4222222222222"), "secret: 13-digit Visa");
+    require(capture_text_has_secret("3530111333300000"), "secret: JCB 16-digit");
+    require(capture_text_has_secret("5500005555555559"), "secret: Mastercard 16-digit");
+    require(!capture_text_has_secret("DA39A3EE5E6B4B0D3255BFEF95601890AFD80709"),
+            "clean: uppercase SHA-1 boundary shape excluded");
+    require(!capture_text_has_secret(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            "clean: SHA-256 boundary shape excluded");
+    require(capture_text_has_secret(
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08zz"),
+            "secret: glued hex suffix still flags");
     require(!capture_text_has_secret("4111 1111 111"), "clean: too-short digit run");
     require(capture_text_has_secret("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"), "secret: jwt");
     require(capture_text_has_secret(

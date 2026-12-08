@@ -1062,6 +1062,31 @@ void test_annotation_batch_and_generation() {
         require(send != nullptr && send->attachments.size() == 8,
                 "cap: cancel flushes with kept subset");
     }
+    // Post-hold re-mark completion acknowledges: flushes with the subset.
+    {
+        BehaviourCore core = listening_core();
+        auto started = mark_started();
+        started.generation = 5;
+        core.handle(started);
+        core.handle(CompanionEvent::speech_final("explain this"));
+        std::vector<std::string> many;
+        for (int i = 0; i < 10; ++i) {
+            many.push_back("/tmp/b" + std::to_string(i) + ".png");
+        }
+        auto first = CompanionEvent::annotation_completed_batch(many);
+        first.generation = 5;
+        core.handle(first); // holds (pre_size 0 < cap, drops 2)
+        auto restart = mark_started();
+        restart.generation = 6;
+        core.handle(restart);
+        auto ack = CompanionEvent::annotation_completed_batch({"/tmp/extra.png"});
+        ack.generation = 6;
+        const auto effects = core.handle(ack);
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 8 &&
+                    send->attachments[0] == "/tmp/b0.png",
+                "cap: post-hold completion acknowledges and flushes subset");
+    }
     // Untouched generation across clear: a post-clear mark with a NEW
     // widget generation cannot be completed by the pre-clear flight.
     {
