@@ -506,6 +506,13 @@ void CompanionPanel::render(const PanelDocument& document) {
         gtk_text_tag_table_remove(tag_table_, tag);
     }
     link_tags_.clear();
+    // Drop cached textures so regenerated files at the same path are
+    // re-decoded on this render (intra-render dedupe still applies).
+    for (auto& [key, texture] : texture_cache_) {
+        (void)key;
+        g_object_unref(texture);
+    }
+    texture_cache_.clear();
 
     GtkTextTag* h1 = ensure_tag(tag_table_, "panel-h1");
     tag_double(h1, "scale", 1.6);

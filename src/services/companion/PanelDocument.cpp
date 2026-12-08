@@ -1177,9 +1177,20 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
     bool dead_bracket = false;
     bool dead_paren = false;
     std::optional<std::size_t> failed_label_pos; // ']' that already failed the '(' check
+    std::optional<std::size_t> cached_bracket;   // next ']' position (proved nearest)
     const auto find_before = [&](char ch, std::size_t from) -> std::size_t {
         const std::size_t pos = s.find(ch, from);
         return (pos != std::string::npos && pos < end) ? pos : std::string::npos;
+    };
+    const auto find_bracket_from = [&](std::size_t from) -> std::size_t {
+        if (cached_bracket.has_value() && from <= *cached_bracket) {
+            return *cached_bracket;
+        }
+        const std::size_t pos = find_before(']', from);
+        if (pos != std::string::npos) {
+            cached_bracket = pos;
+        }
+        return pos;
     };
     const auto flush_literal = [&]() {
         if (!literal.empty()) {
@@ -1247,7 +1258,7 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         // Image (inline): only alt text surfaces here; block extraction
         // happens before inline parsing at paragraph level.
         if (c == '!' && i + 1 < end && s[i + 1] == '[' && !dead_bracket) {
-            const std::size_t label_end = find_before(']', i + 2);
+            const std::size_t label_end = find_bracket_from(i + 2);
             if (label_end == std::string::npos) {
                 dead_bracket = true;
             } else if (failed_label_pos.has_value() && *failed_label_pos == label_end) {
@@ -1269,7 +1280,7 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         }
         // Link: [text](url)
         if (c == '[' && !dead_bracket) {
-            const std::size_t label_end = find_before(']', i + 1);
+            const std::size_t label_end = find_bracket_from(i + 1);
             if (label_end == std::string::npos) {
                 dead_bracket = true;
             } else if (failed_label_pos.has_value() && *failed_label_pos == label_end) {
@@ -1434,7 +1445,12 @@ void enforce_image_budget(PanelDocument& document) {
             continue;
         }
         ++count;
-        bytes += block.image.bytes.size();
+        // Path images charge a nominal size against the aggregate budget
+        // (their real size is only known at the read sink).
+        constexpr std::size_t kPathImageNominalBytes = 512 * 1024;
+        bytes += block.image.bytes.empty()
+                     ? (block.image.path.empty() ? 0 : kPathImageNominalBytes)
+                     : block.image.bytes.size();
         if (count > kMaxImages || bytes > kMaxImageBytesTotal) {
             PanelBlock degraded;
             degraded.kind = PanelBlockKind::Paragraph;
@@ -1505,7 +1521,12 @@ std::optional<std::pair<unsigned int, unsigned int>> probe_panel_image_dimension
                 break;
             }
             Dims dims{0, 0};
-            if (auto embedded = png_dims_at(le32(at + 8))) {
+            const unsigned int data_offset = le32(at + 12); // dwImageOffset (not dwBytesInRes at +8)
+            const unsigned int data_size = le32(at + 8);
+            if (data_offset > b.size() || data_size > b.size() - data_offset) {
+                continue; // entry escapes the buffer: untrusted, skip
+            }
+            if (auto embedded = png_dims_at(data_offset)) {
                 dims = *embedded;
             } else {
                 dims = Dims{b[at] != 0 ? b[at] : 256u, b[at + 1] != 0 ? b[at + 1] : 256u};

@@ -390,10 +390,40 @@ void test_probe_dimensions() {
     ico[22 + 21] = 0;
     ico[22 + 22] = 0x01;
     ico[22 + 23] = 0x00; // 256
-    ico[14] = 22;        // data offset LE32 at entry+8
+    ico[14] = 24;        // dwBytesInRes (entry+8)
+    ico[18] = 22;        // dwImageOffset (entry+12)
     found = dims(ico);
     require(found.has_value() && found->first == 512 && found->second == 256,
             "probe: ICO embedded PNG dims");
+    // Negative: entry bytes claim 16x16 but embedded PNG is 20000x20000 —
+    // the probe must report the embedded dims (gate rejects downstream).
+    Bytes ico_evil(22 + 24, 0);
+    ico_evil[2] = 1;
+    ico_evil[4] = 1;
+    ico_evil[6] = 16;
+    ico_evil[7] = 16;
+    ico_evil[14] = 24; // dwBytesInRes
+    ico_evil[18] = 22; // dwImageOffset
+    std::copy(png.begin(), png.begin() + 24, ico_evil.begin() + 22);
+    found = dims(ico_evil);
+    require(found.has_value() && found->first == 20000 && found->second == 20000,
+            "probe: ICO reports embedded PNG dims, not entry bytes");
+    // WebP VP8L 320x240 (packed 14-bit fields at offset 21).
+    Bytes vp8l(32, 0);
+    std::copy(riff, riff + 4, vp8l.begin());
+    std::copy(webp_tag, webp_tag + 4, vp8l.begin() + 8);
+    vp8l[12] = 'V';
+    vp8l[13] = 'P';
+    vp8l[14] = '8';
+    vp8l[15] = 'L';
+    vp8l[20] = 0x2F;
+    const unsigned int vp8l_bits = 319u | (239u << 14);
+    vp8l[21] = static_cast<std::uint8_t>(vp8l_bits & 0xFF);
+    vp8l[22] = static_cast<std::uint8_t>((vp8l_bits >> 8) & 0xFF);
+    vp8l[23] = static_cast<std::uint8_t>((vp8l_bits >> 16) & 0xFF);
+    vp8l[24] = static_cast<std::uint8_t>((vp8l_bits >> 24) & 0xFF);
+    found = dims(vp8l);
+    require(found.has_value() && found->first == 320 && found->second == 240, "probe: VP8L dims");
     // Unknowns fail closed.
     require(!dims(Bytes{'h', 'e', 'l', 'l', 'o'}).has_value(), "probe: unknown rejected");
     require(!dims(Bytes{}).has_value(), "probe: empty rejected");
