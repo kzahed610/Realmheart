@@ -6,7 +6,9 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <optional>
 #include <utility>
@@ -197,40 +199,64 @@ constexpr std::size_t kMaxImageFileBytes = 16 * 1024 * 1024;
 
 struct DiagramLayout {
     std::map<std::string, int> layer_of;
+    std::map<int, int> layer_sizes;
     int layer_count = 1;
     int max_layer_size = 1;
 };
 
 DiagramLayout layout_diagram_layers(const PanelDiagram& diagram) {
     DiagramLayout layout;
+    std::map<std::string, std::vector<std::string>> outgoing;
+    std::map<std::string, int> indegree;
     for (const PanelNode& node : diagram.nodes) {
         layout.layer_of[node.id] = 0;
+        indegree[node.id] = 0;
     }
-    // Longest-path layering by relaxation (cycles settle by cap).
-    for (std::size_t pass = 0; pass < diagram.nodes.size(); ++pass) {
-        bool changed = false;
-        for (const PanelEdge& edge : diagram.edges) {
-            const auto from = layout.layer_of.find(edge.from);
-            const auto to = layout.layer_of.find(edge.to);
-            if (from == layout.layer_of.end() || to == layout.layer_of.end()) {
-                continue;
-            }
-            if (to->second < from->second + 1) {
-                to->second = from->second + 1;
-                changed = true;
+    for (const PanelEdge& edge : diagram.edges) {
+        if (edge.from == edge.to || layout.layer_of.count(edge.from) == 0 ||
+            layout.layer_of.count(edge.to) == 0) {
+            continue; // self-edges don't affect layering
+        }
+        outgoing[edge.from].push_back(edge.to);
+        indegree[edge.to] += 1;
+    }
+    // Kahn topological layering: longest-path layers with cycles broken —
+    // unprocessed (cyclic) remainders land in one final sink layer, so
+    // layer_count stays bounded by the longest acyclic chain + 1.
+    std::deque<std::string> ready;
+    for (const PanelNode& node : diagram.nodes) {
+        if (indegree[node.id] == 0) {
+            ready.push_back(node.id);
+        }
+    }
+    std::size_t processed = 0;
+    int max_layer = 0;
+    while (!ready.empty()) {
+        const std::string id = ready.front();
+        ready.pop_front();
+        ++processed;
+        max_layer = std::max(max_layer, layout.layer_of[id]);
+        for (const std::string& to : outgoing[id]) {
+            layout.layer_of[to] = std::max(layout.layer_of[to], layout.layer_of[id] + 1);
+            if (--indegree[to] == 0) {
+                ready.push_back(to);
             }
         }
-        if (!changed) {
-            break;
+    }
+    if (processed < diagram.nodes.size()) {
+        for (auto& [id, layer] : layout.layer_of) {
+            (void)id;
+            if (indegree[id] > 0) {
+                layer = max_layer + 1;
+            }
         }
     }
-    std::map<int, int> sizes;
     for (const auto& [id, layer] : layout.layer_of) {
         (void)id;
-        sizes[layer] += 1;
+        layout.layer_sizes[layer] += 1;
         layout.layer_count = std::max(layout.layer_count, layer + 1);
     }
-    for (const auto& [layer, size] : sizes) {
+    for (const auto& [layer, size] : layout.layer_sizes) {
         (void)layer;
         layout.max_layer_size = std::max(layout.max_layer_size, size);
     }
@@ -244,8 +270,8 @@ const double kChartPalette[8][4] = {
 
 std::string chart_format_value(double value) {
     char buffer[32];
-    if (value == static_cast<double>(static_cast<long long>(value)) &&
-        std::abs(value) < 1.0e15) {
+    if (std::isfinite(value) && std::abs(value) < 1.0e15 &&
+        value == static_cast<double>(static_cast<long long>(value))) {
         std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(value));
     } else {
         std::snprintf(buffer, sizeof(buffer), "%.4g", value);
@@ -268,7 +294,7 @@ void draw_chart_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int heig
         const double cx = width / 2.0;
         const double cy = height / 2.0;
         const double radius = std::min(width, height) / 2.0 - 34.0;
-        if (radius <= 10.0 || total <= 0.0) {
+        if (radius <= 10.0 || total <= 0.0 || !std::isfinite(total)) {
             return;
         }
         double angle = -1.57079632679;
@@ -316,6 +342,9 @@ void draw_chart_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int heig
         return;
     }
     const double span = vmax - vmin;
+    if (!std::isfinite(span)) {
+        return;
+    }
     const auto y_for = [&](double v) {
         return margin_top + plot_h * (1.0 - (v - vmin) / span);
     };
@@ -445,32 +474,16 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         double x = 0.0;
         double y = 0.0;
         if (!horizontal) {
-            const int layer_size = [&] {
-                int n = 0;
-                for (const auto& [id, l] : layout.layer_of) {
-                    (void)id;
-                    if (l == layer) {
-                        ++n;
-                    }
-                }
-                return std::max(1, n);
-            }();
+            const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
+                                                   ? layout.layer_sizes.at(layer)
+                                                   : 1);
             x = width * (static_cast<double>(slot + 1) / (layer_size + 1)) - bw / 2.0;
             y = 24.0 + eff_layer * 92.0;
         } else {
-            const int layer_height = static_cast<int>(height - 48.0);
-            (void)layer_height;
             x = 24.0 + eff_layer * std::max(140.0, (width - 48.0) / std::max(1, layout.layer_count));
-            const int layer_size = [&] {
-                int n = 0;
-                for (const auto& [id, l] : layout.layer_of) {
-                    (void)id;
-                    if (l == layer) {
-                        ++n;
-                    }
-                }
-                return std::max(1, n);
-            }();
+            const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
+                                                   ? layout.layer_sizes.at(layer)
+                                                   : 1);
             y = height * (static_cast<double>(slot + 1) / (layer_size + 1)) - bh / 2.0;
         }
         center[node.id] = {x + bw / 2.0, y + bh / 2.0};

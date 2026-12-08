@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -521,6 +522,46 @@ void test_json_document_builder() {
             "json: missing blocks rejected");
 }
 
+void test_builder_caps_and_quotes() {
+    // Chart: values truncated at 256, non-finite series rejected wholesale.
+    JsonValue::Array values;
+    for (int i = 0; i < 300; ++i) {
+        values.emplace_back(1.0);
+    }
+    JsonValue::Object good_series{{"label", JsonValue("s")}, {"values", JsonValue(values)}};
+    JsonValue::Object inf_series{{"label", JsonValue("inf")},
+                                 {"values", JsonValue(JsonValue::Array{JsonValue(
+                                     std::numeric_limits<double>::infinity())})}};
+    const JsonValue chart_root(JsonValue::Object{
+        {"blocks",
+         JsonValue(JsonValue::Array{JsonValue(JsonValue::Object{
+             {"kind", JsonValue("chart")},
+             {"chart_type", JsonValue("bar")},
+             {"categories", JsonValue(JsonValue::Array{JsonValue("a")})},
+             {"series", JsonValue(JsonValue::Array{JsonValue(good_series), JsonValue(inf_series)})},
+         })})}});
+    const auto chart_doc = panel_document_from_json(chart_root);
+    require(chart_doc.has_value() && chart_doc->blocks.size() == 1 &&
+                chart_doc->blocks[0].chart.series.size() == 1 &&
+                chart_doc->blocks[0].chart.series[0].values.size() == 256,
+            "caps: chart values truncated at 256, non-finite series dropped");
+    // Diagram: node cap at 256.
+    std::string nodes;
+    for (int i = 0; i < 300; ++i) {
+        nodes += (i == 0 ? "" : ",") + std::string{"{\"id\":\"n"} + std::to_string(i) + "\"}";
+    }
+    const auto diagram_doc = panel_document_from_json(
+        JsonValue::parse("{\"blocks\":[{\"kind\":\"diagram\",\"nodes\":[" + nodes + "]}]}").value());
+    require(diagram_doc.has_value() && diagram_doc->blocks.size() == 1 &&
+                diagram_doc->blocks[0].diagram.nodes.size() == 256,
+            "caps: diagram nodes truncated at 256");
+    // Mermaid quoted labels keep their punctuation.
+    const auto diagram = parse_mermaid_diagram("graph TD\nA[\"x;y\"] --> B[\"100%%\"]\n");
+    require(diagram.nodes.size() == 2 && diagram.nodes[0].label == "x;y" &&
+                diagram.nodes[1].label == "100%%" && diagram.edges.size() == 1,
+            "mermaid: quoted semicolons/percents preserved");
+}
+
 } // namespace
 
 int main() {
@@ -541,6 +582,7 @@ int main() {
     test_image_budget();
     test_mermaid_subset();
     test_json_document_builder();
+    test_builder_caps_and_quotes();
     std::cout << "PanelDocument tests passed (" << g_checks << " checks)\n";
     return 0;
 }

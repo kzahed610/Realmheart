@@ -48,11 +48,15 @@ def _sock_path() -> str:
 
 
 def _send(payload: dict) -> dict:
-    """Send one JSON line; return the reply object. Raises OSError/ValueError."""
+    """Send one JSON line; return the reply object. Raises OSError/ValueError/TypeError."""
+    text = json.dumps(payload)  # TypeError on non-serializable values: callers handle
+    encoded = (text + "\n").encode()
+    if len(encoded) > 1024 * 1024 - 4096:
+        raise ValueError("payload too large for the companion surface")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(_TIMEOUT)
         sock.connect(_sock_path())
-        sock.sendall((json.dumps(payload) + "\n").encode())
+        sock.sendall(encoded)
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = sock.recv(65536)
@@ -61,11 +65,15 @@ def _send(payload: dict) -> dict:
             buf += chunk
             if len(buf) > _MAX_REPLY:
                 raise ValueError("companion reply too large")
-    return json.loads(buf.decode())
+    reply = json.loads(buf.decode())
+    if not isinstance(reply, dict):
+        raise ValueError("companion reply is not an object")
+    return reply
 
 
 def _companion_show_panel(args: dict, **_) -> str:
-    args = args or {}
+    if not isinstance(args, dict):
+        args = {}
     payload = {"tool": "show_panel"}
     if args.get("title"):
         payload["title"] = str(args["title"])
@@ -79,15 +87,16 @@ def _companion_show_panel(args: dict, **_) -> str:
         return "Error: companion_show_panel needs one of document, markdown, or html"
     try:
         reply = _send(payload)
-    except OSError as exc:
-        return f"Error: companion surface unreachable: {exc}"
-    except (ValueError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError as exc:
         return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
     return str(reply.get("result", "panel shown"))
 
 
 def _companion_inbox_card(args: dict, **_) -> str:
-    args = args or {}
+    if not isinstance(args, dict):
+        args = {}
     summary = args.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         return "Error: companion_inbox_card needs a non-empty summary"
@@ -101,10 +110,10 @@ def _companion_inbox_card(args: dict, **_) -> str:
     }
     try:
         reply = _send(payload)
-    except OSError as exc:
-        return f"Error: companion surface unreachable: {exc}"
-    except (ValueError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError as exc:
         return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
     return str(reply.get("result", "card presented"))
 
 

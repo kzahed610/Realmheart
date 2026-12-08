@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <utility>
 
@@ -658,7 +661,36 @@ void CompanionController::start_panel_listener() {
     }
     gchar* dir = g_path_get_dirname(path.c_str());
     g_mkdir_with_parents(dir, 0700);
+    if (::chmod(dir, 0700) != 0) {
+        // Fail closed: a pre-existing world-traversable parent must not be
+        // used for a socket other local users could connect to.
+        g_warning("companion-panel: could not chmod socket dir %s (0700); not binding", dir);
+        g_free(dir);
+        return;
+    }
     g_free(dir);
+    const auto path_is_live = [&path]() {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return false;
+        }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (path.size() >= sizeof(addr.sun_path)) {
+            ::close(fd);
+            return false;
+        }
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::close(fd);
+        return rc == 0;
+    };
+    if (path_is_live()) {
+        // Another live shell owns this path; do not steal it.
+        g_warning("companion-panel: socket %s already owned by a live shell; not binding",
+                  path.c_str());
+        return;
+    }
     ::unlink(path.c_str()); // stale socket from a previous shell incarnation
     GSocketAddress* address = g_unix_socket_address_new(path.c_str());
     panel_service_ = g_socket_service_new();
@@ -675,6 +707,18 @@ void CompanionController::start_panel_listener() {
         return;
     }
     g_object_unref(address);
+    if (::chmod(path.c_str(), 0600) != 0) {
+        g_warning("companion-panel: could not chmod socket %s (0600); not listening", path.c_str());
+        g_socket_service_stop(panel_service_);
+        g_clear_object(&panel_service_);
+        ::unlink(path.c_str());
+        return;
+    }
+    struct stat st {};
+    if (::stat(path.c_str(), &st) == 0) {
+        panel_socket_dev_ = static_cast<std::uint64_t>(st.st_dev);
+        panel_socket_ino_ = static_cast<std::uint64_t>(st.st_ino);
+    }
     panel_socket_path_ = std::move(path);
     panel_incoming_handler_ =
         g_signal_connect(panel_service_, "incoming", G_CALLBACK(on_panel_incoming), this);
@@ -698,7 +742,14 @@ void CompanionController::stop_panel_listener() {
         g_clear_object(&panel_service_);
     }
     if (!panel_socket_path_.empty()) {
-        ::unlink(panel_socket_path_.c_str());
+        // Unlink only if the path still names the socket we bound (a
+        // successor shell may have rebound it after our stop).
+        struct stat st {};
+        if (::stat(panel_socket_path_.c_str(), &st) == 0 &&
+            static_cast<std::uint64_t>(st.st_dev) == panel_socket_dev_ &&
+            static_cast<std::uint64_t>(st.st_ino) == panel_socket_ino_) {
+            ::unlink(panel_socket_path_.c_str());
+        }
         panel_socket_path_.clear();
     }
 }
@@ -707,20 +758,40 @@ gboolean CompanionController::on_panel_incoming(GSocketService* /*service*/,
                                                 GSocketConnection* connection, GObject* /*source*/,
                                                 gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
+    if (self->panel_reads_.size() >= 8) {
+        g_warning("companion-panel: too many pending reads; refusing connection");
+        return FALSE; // service closes this connection
+    }
     auto* state = new PanelReadState();
     state->self = self;
     state->connection = G_SOCKET_CONNECTION(g_object_ref(connection));
     state->input = G_INPUT_STREAM(g_object_ref(g_io_stream_get_input_stream(G_IO_STREAM(connection))));
     state->output = G_OUTPUT_STREAM(g_object_ref(g_io_stream_get_output_stream(G_IO_STREAM(connection))));
     self->panel_reads_.insert(state);
+    state->timeout_id = g_timeout_add_seconds(10, on_panel_read_timeout, state);
     g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
                               nullptr, on_panel_read_finish, state);
     return TRUE; // handled
 }
 
+gboolean CompanionController::on_panel_read_timeout(gpointer data) {
+    auto* state = static_cast<PanelReadState*>(data);
+    state->timeout_id = 0;
+    if (state->input != nullptr) {
+        // Closing the stream fails the pending read; its finish callback
+        // performs the state cleanup.
+        g_input_stream_close(state->input, nullptr, nullptr);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data) {
     auto* state = static_cast<PanelReadState*>(data);
     CompanionController* self = state->self;
+    if (state->timeout_id != 0) {
+        g_source_remove(state->timeout_id);
+        state->timeout_id = 0;
+    }
     constexpr std::size_t kMaxPayload = 1024 * 1024;
     GError* error = nullptr;
     const gssize n = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
@@ -732,7 +803,8 @@ void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* re
     } else {
         complete = true; // EOF or error: finish with whatever arrived
     }
-    if (!complete) {
+    if (!complete && self != nullptr) {
+        state->timeout_id = g_timeout_add_seconds(10, on_panel_read_timeout, state);
         g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
                                   nullptr, on_panel_read_finish, state);
         return;

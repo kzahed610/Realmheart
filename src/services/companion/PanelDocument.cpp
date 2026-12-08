@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1841,6 +1842,35 @@ struct MermaidNodeRef {
     bool explicit_label = false;
 };
 
+std::size_t find_outside_quotes(const std::string& s, const std::string& needle, std::size_t from) {
+    bool in_single = false;
+    bool in_double = false;
+    for (std::size_t i = from; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_single) {
+            if (c == '\'') in_single = false;
+            continue;
+        }
+        if (in_double) {
+            if (c == '"') in_double = false;
+            continue;
+        }
+        if (c == '\'') {
+            in_single = true;
+            continue;
+        }
+        if (c == '"') {
+            in_double = true;
+            continue;
+        }
+        if (!needle.empty() && i + needle.size() <= s.size() &&
+            s.compare(i, needle.size(), needle) == 0) {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
 void mermaid_skip_ws(const std::string& s, std::size_t& p) {
     while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) {
         ++p;
@@ -1877,7 +1907,7 @@ MermaidNodeRef mermaid_parse_node(const std::string& s, std::size_t& p) {
     for (const Shape& shape : kShapes) {
         const std::size_t open_len = std::strlen(shape.open);
         if (s.compare(p, open_len, shape.open) == 0) {
-            const std::size_t close_at = s.find(shape.close, p + open_len);
+            const std::size_t close_at = find_outside_quotes(s, shape.close, p + open_len);
             if (close_at == std::string::npos) {
                 return node; // unterminated shape: keep bare id
             }
@@ -1944,12 +1974,13 @@ PanelDiagram parse_mermaid_diagram(const std::string& source) {
 
     for (const std::string& raw_line : split_lines(source)) {
         std::string line = raw_line;
-        if (const std::size_t comment = line.find("%%"); comment != std::string::npos) {
+        if (const std::size_t comment = find_outside_quotes(line, "%%", 0);
+            comment != std::string::npos) {
             line.erase(comment);
         }
         std::size_t stmt_begin = 0;
         while (stmt_begin <= line.size()) {
-            const std::size_t semi = line.find(';', stmt_begin);
+            const std::size_t semi = find_outside_quotes(line, ";", stmt_begin);
             const std::string stmt =
                 trim_copy(line.substr(stmt_begin, semi == std::string::npos ? std::string::npos
                                                                             : semi - stmt_begin));
@@ -2132,6 +2163,9 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
             block.ordered = ordered != nullptr && ordered->as_bool(false);
             if (const JsonValue* items = item.find("items"); items != nullptr && items->is_array()) {
                 for (const JsonValue& entry : *items->as_array()) {
+                    if (block.items.size() >= 256) {
+                        break;
+                    }
                     if (entry.is_string()) {
                         block.items.push_back(md_runs(entry.as_string()));
                     }
@@ -2152,11 +2186,14 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
             block.kind = PanelBlockKind::Table;
             if (const JsonValue* rows = item.find("rows"); rows != nullptr && rows->is_array()) {
                 for (const JsonValue& row : *rows->as_array()) {
-                    if (!row.is_array()) {
+                    if (!row.is_array() || block.rows.size() >= 128) {
                         continue;
                     }
                     std::vector<std::vector<PanelRun>> row_cells;
                     for (const JsonValue& cell : *row.as_array()) {
+                        if (row_cells.size() >= 16) {
+                            break;
+                        }
                         if (cell.is_string()) {
                             row_cells.push_back(md_runs(cell.as_string()));
                         } else if (cell.is_number()) {
@@ -2199,13 +2236,16 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
             if (const JsonValue* cats = item.find("categories");
                 cats != nullptr && cats->is_array()) {
                 for (const JsonValue& cat : *cats->as_array()) {
+                    if (chart.categories.size() >= 64) {
+                        break;
+                    }
                     chart.categories.push_back(cat.is_string() ? cat.as_string() : std::string{});
                 }
             }
             if (const JsonValue* series = item.find("series");
                 series != nullptr && series->is_array()) {
                 for (const JsonValue& entry : *series->as_array()) {
-                    if (!entry.is_object()) {
+                    if (!entry.is_object() || chart.series.size() >= 16) {
                         continue;
                     }
                     PanelChartSeries one;
@@ -2216,11 +2256,13 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
                     }
                     bool all_numbers = true;
                     for (const JsonValue& v : *values->as_array()) {
-                        if (!v.is_number()) {
+                        if (!v.is_number() || !std::isfinite(v.as_number())) {
                             all_numbers = false;
                             break;
                         }
-                        one.values.push_back(v.as_number());
+                        if (one.values.size() < 256) {
+                            one.values.push_back(v.as_number());
+                        }
                     }
                     if (all_numbers && !one.values.empty()) {
                         chart.series.push_back(std::move(one));
@@ -2241,7 +2283,7 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
                 (direction == "LR" || direction == "RL" || direction == "BT") ? direction : "TD";
             std::map<std::string, std::size_t> index;
             const auto ensure = [&](const std::string& id, const std::string& label) {
-                if (id.empty() || index.count(id) != 0) {
+                if (id.empty() || index.count(id) != 0 || diagram.nodes.size() >= 256) {
                     return;
                 }
                 index[id] = diagram.nodes.size();
@@ -2267,7 +2309,9 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
                     }
                     ensure(from, "");
                     ensure(to, "");
-                    diagram.edges.push_back(PanelEdge{from, to, field_str(entry, "label")});
+                    if (diagram.edges.size() < 1024) {
+                        diagram.edges.push_back(PanelEdge{from, to, field_str(entry, "label")});
+                    }
                 }
             }
             if (!diagram.nodes.empty()) {

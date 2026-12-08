@@ -101,6 +101,7 @@ private:
     static gboolean on_panel_incoming(GSocketService* /*service*/, GSocketConnection* connection,
                                       GObject* /*source*/, gpointer data);
     static void on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data);
+    static gboolean on_panel_read_timeout(gpointer data);
     void apply_effects(const std::vector<services::companion::Effect>& effects);
     void set_revealed(bool revealed);
     void start_bridge_worker();
@@ -158,10 +159,13 @@ private:
         GOutputStream* output = nullptr;
         std::string buffer;
         char chunk[8192] = {};
+        guint timeout_id = 0;
     };
     GSocketService* panel_service_ = nullptr;
     guint panel_incoming_handler_ = 0;
     std::string panel_socket_path_;
+    std::uint64_t panel_socket_dev_ = 0; // inode recorded at bind; stop unlinks only on match
+    std::uint64_t panel_socket_ino_ = 0;
     std::set<PanelReadState*> panel_reads_;
     std::uint64_t panel_notice_seq_ = 0;
 
