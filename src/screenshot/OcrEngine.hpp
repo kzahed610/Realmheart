@@ -22,6 +22,7 @@ struct OcrWord {
 
 struct OcrResult {
     bool ok = false;
+    bool no_text = false; // tesseract ran cleanly but found no selectable text
     std::vector<OcrWord> words;
     std::string error;
 };
@@ -34,13 +35,15 @@ public:
         std::string_view tsv,
         const PixelRect& region,
         int frame_width,
-        int frame_height
+        int frame_height,
+        float min_confidence = 15.0f
     );
 
     static OcrResult recognize(
         const FrozenFrame& frame,
         const PixelRect& region,
-        const std::atomic_bool* cancel_requested = nullptr
+        const std::atomic_bool* cancel_requested = nullptr,
+        float min_confidence = 15.0f
     );
 };
 

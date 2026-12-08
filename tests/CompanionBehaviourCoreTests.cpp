@@ -965,6 +965,58 @@ void test_failed_completion_paths() {
     }
 }
 
+void test_annotation_batch_and_generation() {
+    // Batch completion: held send flushes ONCE carrying every attachment.
+    {
+        BehaviourCore core = listening_core();
+        auto started = CompanionEvent::annotation_mark_started();
+        started.generation = 7;
+        core.handle(started);
+        core.handle(CompanionEvent::speech_final("explain this"));
+        auto batch = CompanionEvent::annotation_completed_batch({"/tmp/full.png", "/tmp/crop.png"});
+        batch.generation = 7;
+        const auto effects = core.handle(batch);
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 2 &&
+                    send->attachments[0] == "/tmp/full.png" &&
+                    send->attachments[1] == "/tmp/crop.png",
+                "batch: both attachments ride the single flushed send");
+        require_state(core, CompanionState::Thinking, "batch: held send released");
+    }
+    // Stale generation (previous mark's flight) is dropped.
+    {
+        BehaviourCore core = listening_core();
+        auto started = CompanionEvent::annotation_mark_started();
+        started.generation = 7;
+        core.handle(started);
+        core.handle(CompanionEvent::speech_final("explain this"));
+        auto stale = CompanionEvent::annotation_completed_batch({"/tmp/stale.png"});
+        stale.generation = 6;
+        auto effects = core.handle(stale);
+        require(!has(effects, EffectKind::SendPrompt), "stale generation dropped, hold intact");
+        require_state(core, CompanionState::Listening, "stale: still holding");
+        auto fresh = CompanionEvent::annotation_completed_batch({"/tmp/fresh.png"});
+        fresh.generation = 7;
+        effects = core.handle(fresh);
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 1 &&
+                    send->attachments[0] == "/tmp/fresh.png",
+                "current generation flushes");
+    }
+    // Completion after close (annotation state cleared) is dropped.
+    {
+        BehaviourCore core = visible_core();
+        auto started = CompanionEvent::annotation_mark_started();
+        started.generation = 3;
+        core.handle(started);
+        core.handle(CompanionEvent::user_closed_widget());
+        auto late = CompanionEvent::annotation_completed_batch({"/tmp/late.png"});
+        late.generation = 3;
+        const auto effects = core.handle(late);
+        require(!has(effects, EffectKind::SendPrompt), "post-close completion dropped");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -981,6 +1033,7 @@ int main() {
     test_reflex_matcher_units();
     test_new_session_reflex_flow();
     test_annotation_hold_voice_path();
+    test_annotation_batch_and_generation();
     test_annotation_esc_and_typed_paths();
     test_telemetry_seam_and_proactive_cards();
     test_compaction_renewal_threshold();

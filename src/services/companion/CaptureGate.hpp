@@ -11,7 +11,7 @@ namespace realmheart::services::companion {
 // any detector inconsistency denies rather than guesses.
 
 enum class CaptureInitiator {
-    User,  // manual point-at: denial surfaces a user notice (override path exists)
+    User,  // manual point-at: denial surfaces a user notice + explicit override button
     Agent, // agent-requested capture: any secret hit is an outright denial
 };
 

@@ -116,7 +116,8 @@ struct CompanionEvent {
         SpeechFinal,
         TtsPlaybackFinished,
         AnnotationMarkStarted,
-        AnnotationCompleted,   // token: attachment id
+        AnnotationCompleted,       // token: attachment id
+        AnnotationBatchCompleted,  // attachments: all cleared paths, flushed once
         AnnotationCancelled,
         TimeoutFired,
         CompactionCountObserved, // count field
@@ -137,6 +138,7 @@ struct CompanionEvent {
     int count = 0;
     bool failed = false; // ReplyCompleted: turn failed before reaching the model
     std::uint64_t generation = 0; // TimeoutFired: arming generation the fire answers
+    std::vector<std::string> attachments; // AnnotationBatchCompleted: cleared capture paths
 
     bool operator==(const CompanionEvent&) const = default;
 
@@ -159,6 +161,7 @@ struct CompanionEvent {
     static CompanionEvent tts_playback_finished();
     static CompanionEvent annotation_mark_started();
     static CompanionEvent annotation_completed(std::string attachment_id);
+    static CompanionEvent annotation_completed_batch(std::vector<std::string> attachment_ids);
     static CompanionEvent annotation_cancelled();
     static CompanionEvent timeout_fired(TimeoutKind kind, std::uint64_t generation);
     static CompanionEvent compaction_count_observed(int count);
@@ -263,6 +266,7 @@ private:
 
     // Annotation send gate (§5.2).
     bool annotation_active_ = false;
+    std::uint64_t annotation_generation_ = 0; // completions must match the active mark
     bool has_held_text_ = false;
     std::string held_text_;
     std::vector<std::string> pending_attachments_;

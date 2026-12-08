@@ -21,10 +21,16 @@ struct CaptureServiceRequest {
 };
 
 struct CaptureServiceOutcome {
-    bool captured = false; // screencopy + OCR both ran
+    bool captured = false; // screencopy + OCR both ran (write failures clear this)
     CaptureGateDecision decision;
     std::vector<std::string> image_paths; // cleared PNGs, send order (full, crop)
-    std::string error;
+    // User-override path (§6.2): set when the verdict denied but the user
+    // may explicitly approve sending the marked crop anyway. The crop PNG
+    // is written for this decision (never for blocked-context agent
+    // captures); the widget deletes it if the user declines.
+    bool override_available = false;
+    std::string override_crop_path;
+    std::string error; // capture/OCR/write failure detail (distinct from gate denial)
 };
 
 CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request);

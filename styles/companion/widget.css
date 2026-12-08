@@ -71,6 +71,15 @@
   font-size: 12px;
 }
 
+.realmheart-companion-override {
+  background-color: @rh_primary;
+  color: @rh_background;
+  border-radius: 10px;
+  padding: 4px 12px;
+  font-weight: 700;
+  font-size: 12px;
+}
+
 .realmheart-companion-annotation-window {
   background-color: transparent;
   background-image: none;

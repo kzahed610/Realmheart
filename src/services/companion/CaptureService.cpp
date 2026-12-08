@@ -7,8 +7,13 @@
 #include <glib.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 namespace realmheart::services::companion {
@@ -63,6 +68,23 @@ std::string capture_dir() {
     const std::string dir =
         std::string(g_get_user_cache_dir()) + "/realmheart/companion/captures";
     g_mkdir_with_parents(dir.c_str(), 0700);
+    if (::chmod(dir.c_str(), 0700) != 0) {
+        return ""; // fail closed: cannot tighten a pre-existing wider dir
+    }
+    // Sweep stale captures (older than 1h) so PNGs do not accumulate.
+    std::error_code ec;
+    const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (!name.starts_with("capture-") || !name.ends_with(".png")) {
+            continue;
+        }
+        const auto written = entry.last_write_time(ec);
+        if (!ec && written < cutoff) {
+            std::filesystem::remove(entry.path(), ec);
+        }
+        ec.clear();
+    }
     return dir;
 }
 
@@ -76,11 +98,23 @@ bool save_png(GdkPixbuf* pixbuf, const std::string& path) {
         }
         return false;
     }
-    FILE* file = std::fopen(path.c_str(), "wb");
-    bool ok = file != nullptr;
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    bool ok = fd >= 0;
     if (ok) {
-        ok = std::fwrite(buffer, 1, length, file) == length;
-        ok = std::fclose(file) == 0 && ok;
+        std::size_t written = 0;
+        while (written < length) {
+            const ssize_t n =
+                ::write(fd, buffer + written, length - written);
+            if (n <= 0) {
+                ok = false;
+                break;
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        ok = ok && ::close(fd) == 0;
+        if (!ok) {
+            ::unlink(path.c_str()); // never leave a truncated PNG behind
+        }
     }
     g_free(buffer);
     return ok;
@@ -118,12 +152,13 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
 
     std::atomic_bool cancel{false};
     const PixelRect full_rect{0, 0, frame.width, frame.height};
-    const OcrResult full_ocr = OcrEngine::recognize(frame, full_rect, &cancel);
-    const OcrResult crop_ocr = OcrEngine::recognize(frame, crop, &cancel);
-    // OcrEngine reports "no selectable text" as failure; for the gate that
-    // is a clean empty read, not a detector failure.
+    // Gate scans UNFILTERED words (min confidence 0): garbled low-confidence
+    // tokens are exactly where secrets hide (Phase 0.3 decision).
+    const OcrResult full_ocr = OcrEngine::recognize(frame, full_rect, &cancel, 0.0f);
+    const OcrResult crop_ocr = OcrEngine::recognize(frame, crop, &cancel, 0.0f);
+    // Typed no-text result, not a detector failure.
     const auto ocr_usable = [](const OcrResult& result) {
-        return result.ok || result.error.find("did not recognize") != std::string::npos;
+        return result.ok || result.no_text;
     };
     if (!ocr_usable(full_ocr) || !ocr_usable(crop_ocr)) {
         // Genuine OCR failure is a detector failure: fail closed through the tree.
@@ -138,14 +173,26 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
     });
 
     const std::string dir = capture_dir();
-    const auto stamp = std::to_string(g_get_real_time());
+    if (dir.empty()) {
+        return deny("capture storage unavailable");
+    }
+    const std::string stamp = std::to_string(g_get_real_time());
+    // User-initiated denials may be explicitly overridden (§6.2): the crop
+    // is written for the override decision; agent denials never write.
+    const bool may_override =
+        outcome.decision.verdict == CaptureVerdict::Deny && outcome.decision.needs_user_notice &&
+        request.initiator == CaptureInitiator::User;
+    bool write_failed = false;
     const auto append_png = [&](GdkPixbuf* pixbuf, const std::string& suffix) {
         if (pixbuf == nullptr) {
+            write_failed = true;
             return;
         }
         const std::string path = dir + "/capture-" + stamp + suffix + ".png";
         if (save_png(pixbuf, path)) {
             outcome.image_paths.push_back(path);
+        } else {
+            write_failed = true;
         }
     };
     if (outcome.decision.send_full) {
@@ -155,11 +202,25 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
             g_object_unref(full);
         }
     }
-    if (outcome.decision.send_crop) {
+    if (outcome.decision.send_crop || may_override) {
         GdkPixbuf* cropped = pixbuf_from_frame(frame, crop);
+        const std::size_t before = outcome.image_paths.size();
         append_png(cropped, "-crop");
         if (cropped != nullptr) {
             g_object_unref(cropped);
+        }
+        if (may_override && outcome.image_paths.size() > before) {
+            outcome.override_available = true;
+            outcome.override_crop_path = outcome.image_paths.back();
+            if (!outcome.decision.send_crop) {
+                outcome.image_paths.pop_back(); // held for the override decision only
+            }
+        }
+    }
+    if (write_failed) {
+        outcome.error = "capture write failed";
+        if (outcome.image_paths.empty() && outcome.override_crop_path.empty()) {
+            outcome.captured = false;
         }
     }
     return outcome;

@@ -291,6 +291,11 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(mark_button, "realmheart-companion-mark");
     g_signal_connect(mark_button, "clicked", G_CALLBACK(on_mark_clicked), this);
     gtk_box_append(GTK_BOX(footer_row), mark_button);
+    override_button_ = gtk_button_new_with_label("Send anyway");
+    gtk_widget_add_css_class(override_button_, "realmheart-companion-override");
+    g_signal_connect(override_button_, "clicked", G_CALLBACK(on_override_clicked), this);
+    gtk_widget_set_visible(override_button_, FALSE);
+    gtk_box_append(GTK_BOX(footer_row), override_button_);
     gtk_box_append(GTK_BOX(content), footer_row);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), content);
@@ -435,13 +440,16 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 append_transcript(effect.text, true);
                 BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, effect.text, false};
                 submit_command.attachments = effect.attachments;
+                outstanding_tokens_.insert(effect.token);
                 enqueue_bridge_command(std::move(submit_command));
                 break;
             }
             case EffectKind::SendHiddenTurn:
+                outstanding_tokens_.insert(effect.token);
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, true});
                 break;
             case EffectKind::CancelPrompt:
+                outstanding_tokens_.erase(effect.token);
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Cancel, effect.token, "", false});
                 break;
             case EffectKind::DeleteTurn:
@@ -491,6 +499,7 @@ void CompanionController::set_revealed(bool revealed) {
             gtk_widget_set_can_focus(entry_, FALSE);
         }
         gtk_window_set_focus(GTK_WINDOW(window_), nullptr);
+        clear_override();
     }
     update_input_region(gtk_widget_get_width(reveal_), gtk_widget_get_height(reveal_));
 }
@@ -664,7 +673,7 @@ void CompanionController::present_demo_inbox_card() {
 gboolean CompanionController::on_capture_flight_done(gpointer data) {
     auto* flight = static_cast<CaptureFlight*>(data);
     if (flight->alive->load()) {
-        flight->self->finish_manual_capture(std::move(*flight->outcome));
+        flight->self->finish_manual_capture(std::move(*flight->outcome), flight->generation);
     }
     delete flight->outcome;
     delete flight;
@@ -720,33 +729,72 @@ int CompanionController::monitor_scale_factor() const {
     return scale;
 }
 
-bool CompanionController::active_window_blocked() const {
-    gchar* output = nullptr;
-    GError* error = nullptr;
-    if (!g_spawn_command_line_sync("hyprctl activewindow -j", &output, nullptr, nullptr, &error)) {
-        if (error != nullptr) {
-            g_error_free(error);
+std::optional<bool> CompanionController::active_window_blocked(
+    const realmheart::screenshot::PixelRect& logical_crop) const {
+    using services::companion::JsonValue;
+    const auto read_json = [](const char* command) -> std::optional<JsonValue> {
+        gchar* output = nullptr;
+        GError* error = nullptr;
+        if (!g_spawn_command_line_sync(command, &output, nullptr, nullptr, &error)) {
+            if (error != nullptr) {
+                g_error_free(error);
+            }
+            return std::nullopt;
         }
-        return false;
-    }
-    const auto parsed = services::companion::JsonValue::parse(output != nullptr ? output : "");
-    g_free(output);
-    if (!parsed.has_value() || !parsed->is_object()) {
-        return false;
-    }
-    const auto str_field = [&](const char* key) {
-        const services::companion::JsonValue* value = parsed->find(key);
-        return (value != nullptr && value->is_string()) ? value->as_string() : std::string{};
+        auto parsed = JsonValue::parse(output != nullptr ? output : "");
+        g_free(output);
+        return parsed;
     };
-    return services::companion::capture_context_is_blocked(str_field("title"), str_field("class"));
+    const auto blocked_of = [](const JsonValue& window) {
+        const JsonValue* title = window.find("title");
+        const JsonValue* klass = window.find("class");
+        return services::companion::capture_context_is_blocked(
+            title != nullptr && title->is_string() ? title->as_string() : std::string{},
+            klass != nullptr && klass->is_string() ? klass->as_string() : std::string{});
+    };
+    const double cx = logical_crop.x + logical_crop.width / 2.0;
+    const double cy = logical_crop.y + logical_crop.height / 2.0;
+    if (const auto clients = read_json("hyprctl clients -j");
+        clients.has_value() && clients->is_array()) {
+        for (const JsonValue& window : *clients->as_array()) {
+            if (!window.is_object()) {
+                continue;
+            }
+            const JsonValue* at = window.find("at");
+            const JsonValue* size = window.find("size");
+            if (at == nullptr || size == nullptr || !at->is_array() || !size->is_array() ||
+                at->as_array()->size() < 2 || size->as_array()->size() < 2) {
+                continue;
+            }
+            const double wx = (*at->as_array())[0].as_number();
+            const double wy = (*at->as_array())[1].as_number();
+            const double ww = (*size->as_array())[0].as_number();
+            const double wh = (*size->as_array())[1].as_number();
+            if (cx >= wx && cx < wx + ww && cy >= wy && cy < wy + wh) {
+                return blocked_of(window);
+            }
+        }
+        return false; // crop center is over no window (desktop/root): not blocked
+    }
+    if (const auto active = read_json("hyprctl activewindow -j");
+        active.has_value() && active->is_object()) {
+        return blocked_of(*active);
+    }
+    return std::nullopt; // probe failed: caller fails closed
 }
 
 void CompanionController::begin_manual_capture() {
-    fire_core(services::companion::CompanionEvent::annotation_mark_started());
+    clear_override();
+    const std::uint64_t generation = ++annotation_gen_;
+    auto started = services::companion::CompanionEvent::annotation_mark_started();
+    started.generation = generation;
+    fire_core(started);
     ensure_annotation().begin_selection(
-        [this](bool has_rect, int x, int y, int width, int height) {
+        [this, generation](bool has_rect, int x, int y, int width, int height) {
             if (!has_rect) {
-                fire_core(services::companion::CompanionEvent::annotation_cancelled());
+                auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
+                cancelled.generation = generation;
+                fire_core(cancelled);
                 return;
             }
             const int scale = monitor_scale_factor();
@@ -755,8 +803,10 @@ void CompanionController::begin_manual_capture() {
             request.crop = realmheart::screenshot::PixelRect{
                 x * scale, y * scale, std::max(1, width * scale), std::max(1, height * scale)};
             request.initiator = services::companion::CaptureInitiator::User;
-            request.blocked_context = active_window_blocked();
-            auto* flight = new CaptureFlight{alive_, this, nullptr};
+            const auto blocked_probe = active_window_blocked(
+                realmheart::screenshot::PixelRect{x, y, width, height});
+            request.blocked_context = !blocked_probe.has_value() || *blocked_probe;
+            auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
             std::thread([flight, request]() mutable {
                 auto outcome = services::companion::run_capture_gate(request);
                 flight->outcome =
@@ -766,18 +816,74 @@ void CompanionController::begin_manual_capture() {
         });
 }
 
-void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome) {
-    if (!outcome.captured || outcome.decision.verdict == services::companion::CaptureVerdict::Deny ||
-        outcome.image_paths.empty()) {
-        const std::string reason =
-            outcome.decision.reason.empty() ? outcome.error : outcome.decision.reason;
-        set_subtitle("Capture denied: " + reason);
-        fire_core(services::companion::CompanionEvent::annotation_cancelled());
+void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
+                                                std::uint64_t generation) {
+    const auto fire_cancelled = [this, generation]() {
+        auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
+        cancelled.generation = generation;
+        fire_core(cancelled);
+    };
+    if (!outcome.captured) {
+        set_subtitle("Capture failed: " + outcome.error);
+        fire_cancelled();
         return;
     }
-    for (const std::string& path : outcome.image_paths) {
-        fire_core(services::companion::CompanionEvent::annotation_completed(path));
+    if (outcome.decision.verdict != services::companion::CaptureVerdict::Deny &&
+        !outcome.image_paths.empty()) {
+        auto completed =
+            services::companion::CompanionEvent::annotation_completed_batch(outcome.image_paths);
+        completed.generation = generation;
+        fire_core(completed);
+        return;
     }
+    if (outcome.override_available && !outcome.override_crop_path.empty()) {
+        pending_override_paths_ = {outcome.override_crop_path};
+        pending_override_gen_ = generation;
+        if (override_button_ != nullptr) {
+            gtk_widget_set_visible(override_button_, TRUE);
+        }
+        set_subtitle("Capture blocked: " + outcome.decision.reason);
+        return; // hold stays armed until the user decides
+    }
+    set_subtitle("Capture denied: " + outcome.decision.reason);
+    fire_cancelled();
+}
+
+void CompanionController::clear_override() {
+    for (const std::string& path : pending_override_paths_) {
+        ::unlink(path.c_str());
+    }
+    pending_override_paths_.clear();
+    pending_override_gen_ = 0;
+    if (override_button_ != nullptr) {
+        gtk_widget_set_visible(override_button_, FALSE);
+    }
+}
+
+void CompanionController::pump_hidden_queue() {
+    while (!pending_hidden_.empty() && outstanding_tokens_.empty()) {
+        const std::string text = pending_hidden_.front();
+        pending_hidden_.pop_front();
+        const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
+        outstanding_tokens_.insert(token);
+        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, true});
+    }
+}
+
+void CompanionController::on_override_clicked(GtkButton* /*button*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self->override_button_ != nullptr) {
+        gtk_widget_set_visible(self->override_button_, FALSE);
+    }
+    if (self->pending_override_paths_.empty()) {
+        return;
+    }
+    auto completed = services::companion::CompanionEvent::annotation_completed_batch(
+        self->pending_override_paths_);
+    completed.generation = self->pending_override_gen_;
+    self->pending_override_paths_.clear();
+    self->pending_override_gen_ = 0;
+    self->fire_core(completed);
 }
 
 void CompanionController::start_panel_listener() {
@@ -1060,11 +1166,15 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
             return "Error: send_hidden needs text";
         }
         // System/event-injected hidden turn (distinct from user turns):
-        // the reply is not surfaced by the core (unknown token drops
-        // safely); surfacing goes through inbox cards/nudges instead.
-        const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
-        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, true});
-        return "hidden message sent";
+        // queued widget-side until the bridge is idle, so the ack is
+        // honest. Its completion token is unknown to the core, which
+        // drops it safely; surfacing goes through cards/alerts instead.
+        if (pending_hidden_.size() >= 16) {
+            return "Error: hidden queue full";
+        }
+        pending_hidden_.push_back(text);
+        pump_hidden_queue();
+        return pending_hidden_.empty() ? "hidden message sent" : "hidden message queued";
     }
     if (tool == "alert") {
         std::string id = str_field("id");
@@ -1329,6 +1439,8 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
         case BridgeEvent::Kind::ReplyCompleted:
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status == "error"));
+            outstanding_tokens_.erase(event.core_token);
+            pump_hidden_queue();
             break;
         case BridgeEvent::Kind::UsageTick:
             if (event.compressions >= 0) {

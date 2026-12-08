@@ -49,32 +49,48 @@ bool luhn_valid(const std::string& digits) {
 }
 
 bool has_card_shape(const std::string& text) {
-    // Scan for 13..19 consecutive digits allowing single space/dash separators.
-    std::string digits;
-    digits.reserve(20);
+    // Collect maximal digit runs (separators space/dash/dot allowed between
+    // digits), then sliding-window Luhn over every 13..19-length window so
+    // a valid card embedded in a longer digit string still matches.
+    std::string run;
+    const auto window_match = [&run]() {
+        if (run.size() < 13) {
+            return false;
+        }
+        for (std::size_t len = 13; len <= 19 && len <= run.size(); ++len) {
+            for (std::size_t start = 0; start + len <= run.size(); ++start) {
+                if (luhn_valid(run.substr(start, len))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         if (is_digit(c)) {
-            digits += c;
-            if (digits.size() == 19 && luhn_valid(digits)) {
-                return true;
-            }
+            run += c;
             continue;
         }
-        if ((c == ' ' || c == '-') && !digits.empty() && i + 1 < text.size() && is_digit(text[i + 1])) {
+        if ((c == ' ' || c == '-' || c == '.') && !run.empty() && i + 1 < text.size() &&
+            is_digit(text[i + 1])) {
             continue; // separator inside a candidate run
         }
-        if (digits.size() >= 13 && luhn_valid(digits)) {
+        if (window_match()) {
             return true;
         }
-        digits.clear();
+        run.clear();
     }
-    return digits.size() >= 13 && luhn_valid(digits);
+    return window_match();
 }
 
 bool has_long_token(const std::string& text) {
-    // High-entropy run: >=40 chars of [A-Za-z0-9+/=_-] spanning >=3 classes.
+    // High-entropy run: >=40 chars spanning >=3 classes, or a >=32-char
+    // pure-hex run (2 classes but the classic API-key shape).
     std::size_t run_start = 0;
+    const auto is_hex = [](char c) {
+        return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
     const auto classes_of = [](const std::string& run) {
         bool upper = false;
         bool lower = false;
@@ -96,6 +112,13 @@ bool has_long_token(const std::string& text) {
                                 text[i] == '=' || text[i] == '_' || text[i] == '-');
         if (!token_char) {
             if (i - run_start >= 40 && classes_of(text.substr(run_start, i - run_start)) >= 3) {
+                return true;
+            }
+            std::size_t hex = run_start;
+            while (hex < i && is_hex(text[hex])) {
+                ++hex;
+            }
+            if (hex - run_start >= 32 && hex == i) {
                 return true;
             }
             run_start = i + 1;
@@ -215,7 +238,8 @@ CaptureGateDecision decide_capture_gate(const CaptureGateInputs& inputs) {
         decision.reason = "clean (agent capture)";
         return decision;
     }
-    // User-initiated: the §6.2 table.
+    // User-initiated: the §6.2 table. Denials carry needs_user_notice so
+    // the widget can offer the explicit user override (never for Agent).
     if (!inputs.full_has_secret && !inputs.crop_has_secret) {
         decision.verdict = CaptureVerdict::SendBoth;
         decision.send_full = true;
@@ -250,10 +274,27 @@ bool capture_context_is_blocked(const std::string& window_title, const std::stri
     const std::string haystack = lower_ascii(window_title + "\n" + window_class);
     static constexpr const char* kBlocked[] = {"payment", "checkout", "billing", "bank",
                                                 "1password", "bitwarden", "keepass", "password",
-                                                "sign in", "log in", "wallet"};
+                                                "sign in", "sign-in", "log in", "log-in", "login",
+                                                "passkey", "two-factor", "verification code", "wallet"};
     for (const char* needle : kBlocked) {
         if (contains(haystack, needle)) {
             return true;
+        }
+    }
+    // Short tokens need non-alphanumeric boundaries ("pin" must not fire
+    // inside "shipping", "cvv" inside a random id, "2fa" inside "a2fab").
+    static constexpr const char* kBounded[] = {"pin", "2fa", "cvv"};
+    for (const char* needle : kBounded) {
+        const std::size_t len = std::strlen(needle);
+        for (std::size_t at = haystack.find(needle); at != std::string::npos;
+             at = haystack.find(needle, at + 1)) {
+            const bool before_ok = at == 0 || !std::isalnum(static_cast<unsigned char>(haystack[at - 1]));
+            const bool after_ok =
+                at + len >= haystack.size() ||
+                !std::isalnum(static_cast<unsigned char>(haystack[at + len]));
+            if (before_ok && after_ok) {
+                return true;
+            }
         }
     }
     return false;

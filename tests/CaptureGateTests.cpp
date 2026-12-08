@@ -56,10 +56,12 @@ void test_secret_categories() {
     require(capture_text_has_secret("password: hunter2value"), "secret: password assignment");
     require(capture_text_has_secret("api_key=Ab3dEf6hIjKlMnOpQrStUv"), "secret: api_key assignment");
     require(capture_text_has_secret("4111 1111 1111 1111"), "secret: luhn-valid card");
+    require(capture_text_has_secret("4111.1111.1111.1111"), "secret: dotted card");
+    require(!capture_text_has_secret("4111 1111 111"), "clean: too-short digit run");
     require(capture_text_has_secret("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"), "secret: jwt");
     // OCR-split token still caught via the squashed variant.
     require(capture_text_has_secret("nvapi - abcdef 1234567890"), "secret: space-split token");
-    require(!capture_text_has_secret("4111 1111 1111 1112"), "clean: luhn-invalid card shape");
+    require(!capture_text_has_secret("order 4111 items shipped"), "clean: short digit run in prose");
     require(!capture_text_has_secret("The quick brown fox jumps over the lazy dog"),
             "clean: ordinary prose");
     require(!capture_text_has_secret("password is required to continue"), "clean: password prose");

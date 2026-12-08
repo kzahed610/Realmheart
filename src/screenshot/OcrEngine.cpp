@@ -154,7 +154,8 @@ OcrResult parse_tsv(
     std::string_view tsv,
     const PixelRect& region,
     int frame_width,
-    int frame_height
+    int frame_height,
+    float min_confidence
 ) {
     OcrResult result;
 
@@ -211,7 +212,7 @@ OcrResult parse_tsv(
         }
         if (
             text.empty() || text.size() > 4096u || width <= 0 || height <= 0 ||
-            left < 0 || top < 0 || !std::isfinite(confidence) || confidence < 15.0f
+            left < 0 || top < 0 || !std::isfinite(confidence) || confidence < min_confidence
         ) continue;
 
         const std::int64_t right = static_cast<std::int64_t>(left) + width;
@@ -259,6 +260,7 @@ OcrResult parse_tsv(
     );
 
     if (result.words.empty()) {
+        result.no_text = true;
         result.error = "Tesseract did not recognize any selectable text";
         return result;
     }
@@ -512,15 +514,17 @@ OcrResult OcrEngine::parse_tsv_for_test(
     std::string_view tsv,
     const PixelRect& region,
     int frame_width,
-    int frame_height
+    int frame_height,
+    float min_confidence
 ) {
-    return parse_tsv(tsv, region, frame_width, frame_height);
+    return parse_tsv(tsv, region, frame_width, frame_height, min_confidence);
 }
 
 OcrResult OcrEngine::recognize(
     const FrozenFrame& frame,
     const PixelRect& region,
-    const std::atomic_bool* cancel_requested
+    const std::atomic_bool* cancel_requested,
+    float min_confidence
 ) {
     if (cancellation_requested(cancel_requested)) {
         OcrResult result;
@@ -565,7 +569,8 @@ OcrResult OcrEngine::recognize(
             process.stdout_data,
             region,
             frame.width,
-            frame.height
+            frame.height,
+            min_confidence
         );
     }
     return result;

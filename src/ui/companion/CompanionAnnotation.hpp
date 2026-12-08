@@ -45,6 +45,8 @@ public:
 
 private:
     void build_window();
+    void apply_input_region_now();
+    void finish_selection(bool has_rect, int x, int y, int width, int height);
     void cancel_hide_timeout();
     static void draw_shapes(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data);
     static gboolean on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
@@ -56,6 +58,7 @@ private:
     static gboolean on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,
                                    guint /*keycode*/, GdkModifierType /*state*/, gpointer data);
     static gboolean on_hide_timeout(gpointer data);
+    static gboolean on_selection_timeout(gpointer data);
     static void on_destroy(GtkWidget* /*window*/, gpointer data);
 
     GtkApplication* application_ = nullptr;

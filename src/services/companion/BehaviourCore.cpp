@@ -125,6 +125,12 @@ CompanionEvent CompanionEvent::annotation_completed(std::string attachment_id) {
     return event;
 }
 
+CompanionEvent CompanionEvent::annotation_completed_batch(std::vector<std::string> attachment_ids) {
+    CompanionEvent event = simple(Kind::AnnotationBatchCompleted);
+    event.attachments = std::move(attachment_ids);
+    return event;
+}
+
 CompanionEvent CompanionEvent::annotation_cancelled() { return simple(Kind::AnnotationCancelled); }
 
 CompanionEvent CompanionEvent::timeout_fired(TimeoutKind kind, std::uint64_t generation) {
@@ -228,6 +234,7 @@ void BehaviourCore::queue_or_present_card(std::vector<Effect>& effects, const st
 
 void BehaviourCore::clear_annotation_state() {
     annotation_active_ = false;
+    annotation_generation_ = 0;
     has_held_text_ = false;
     held_text_.clear();
     pending_attachments_.clear();
@@ -821,6 +828,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     // Annotation send gate (§5.2): accepted wherever a surface can be marking.
     if (event.kind == CompanionEvent::Kind::AnnotationMarkStarted ||
         event.kind == CompanionEvent::Kind::AnnotationCompleted ||
+        event.kind == CompanionEvent::Kind::AnnotationBatchCompleted ||
         event.kind == CompanionEvent::Kind::AnnotationCancelled) {
         const bool marking_state = state_ == CompanionState::IdleHidden ||
                                    state_ == CompanionState::IdleVisible ||
@@ -832,13 +840,32 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         }
         if (event.kind == CompanionEvent::Kind::AnnotationMarkStarted) {
             annotation_active_ = true;
+            annotation_generation_ =
+                event.generation != 0 ? event.generation : annotation_generation_ + 1;
+            return effects;
+        }
+        // Generation-tagged completions only land for the mark that is
+        // actually active (stale capture flights after close/cancel/new
+        // mark are dropped); generation 0 is the legacy untagged path.
+        if (event.generation != 0 &&
+            (event.generation != annotation_generation_ || !annotation_active_)) {
             return effects;
         }
         annotation_active_ = false;
-        if (event.kind == CompanionEvent::Kind::AnnotationCompleted && !event.token.empty()) {
+        constexpr std::size_t kMaxPendingAttachments = 8;
+        if (event.kind == CompanionEvent::Kind::AnnotationCompleted && !event.token.empty() &&
+            pending_attachments_.size() < kMaxPendingAttachments) {
             pending_attachments_.push_back(event.token);
         }
-        // Empty token = completion without attachment: still flushes a held send.
+        if (event.kind == CompanionEvent::Kind::AnnotationBatchCompleted) {
+            for (const std::string& id : event.attachments) {
+                if (pending_attachments_.size() >= kMaxPendingAttachments) {
+                    break;
+                }
+                pending_attachments_.push_back(id);
+            }
+        }
+        // Empty completion = completion without attachment: still flushes a held send.
         if (has_held_text_ &&
             (state_ == CompanionState::Listening || state_ == CompanionState::IdleVisible)) {
             const std::string text = held_text_;

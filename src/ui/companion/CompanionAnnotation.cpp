@@ -79,6 +79,9 @@ void CompanionAnnotation::build_window() {
     gtk_widget_add_controller(window_, keys);
 
     g_signal_connect(window_, "destroy", G_CALLBACK(on_destroy), this);
+    region_mode_ = -1;
+    region_w_ = 0;
+    region_h_ = 0;
     gtk_widget_add_tick_callback(window_, on_tick, this, nullptr);
 }
 
@@ -97,9 +100,10 @@ void CompanionAnnotation::show_shapes(std::vector<AnnotationShape> shapes, int d
     if (window_ == nullptr) {
         build_window();
     }
-    selecting_ = false;
+    if (selecting_) {
+        finish_selection(false, 0, 0, 0, 0); // superseded: pending callback fires exactly once
+    }
     sel_active_ = false;
-    selection_cb_ = nullptr;
     // Marks accumulate (bounded): successive point_at calls add up until
     // the hide timeout clears everything.
     for (AnnotationShape& shape : shapes) {
@@ -111,6 +115,8 @@ void CompanionAnnotation::show_shapes(std::vector<AnnotationShape> shapes, int d
                       shapes_.begin() + static_cast<long>(shapes_.size() - kMaxShapes));
     }
     cancel_hide_timeout();
+    gtk_widget_realize(window_);
+    apply_input_region_now();
     gtk_window_present(GTK_WINDOW(window_));
     gtk_widget_queue_draw(area_);
     if (duration_ms > 0) {
@@ -122,44 +128,66 @@ void CompanionAnnotation::begin_selection(SelectionCallback callback) {
     if (window_ == nullptr) {
         build_window();
     }
+    if (selecting_) {
+        finish_selection(false, 0, 0, 0, 0); // supersede: previous callback fires false
+    }
     cancel_hide_timeout();
     selecting_ = true;
     sel_active_ = false;
     shapes_.clear();
     selection_cb_ = std::move(callback);
+    // A selection left open forever would wedge the core hold: 30s cap.
+    hide_source_ = g_timeout_add_seconds(30, on_selection_timeout, this);
+    gtk_widget_realize(window_);
+    apply_input_region_now();
     gtk_window_present(GTK_WINDOW(window_));
     gtk_widget_queue_draw(area_);
 }
 
-void CompanionAnnotation::hide() {
-    cancel_hide_timeout();
+void CompanionAnnotation::finish_selection(bool has_rect, int x, int y, int width, int height) {
+    SelectionCallback callback = std::move(selection_cb_);
+    selection_cb_ = nullptr;
     selecting_ = false;
     sel_active_ = false;
-    selection_cb_ = nullptr;
+    cancel_hide_timeout();
+    shapes_.clear();
+    if (window_ != nullptr) {
+        gtk_widget_set_visible(window_, FALSE);
+    }
+    if (callback) {
+        callback(has_rect, x, y, width, height);
+    }
+}
+
+void CompanionAnnotation::hide() {
+    if (selecting_) {
+        finish_selection(false, 0, 0, 0, 0);
+        return;
+    }
+    cancel_hide_timeout();
     shapes_.clear();
     if (window_ != nullptr) {
         gtk_widget_set_visible(window_, FALSE);
     }
 }
 
-gboolean CompanionAnnotation::on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data) {
-    auto* self = static_cast<CompanionAnnotation*>(data);
-    if (!gtk_widget_get_mapped(widget)) {
-        return G_SOURCE_CONTINUE;
+void CompanionAnnotation::apply_input_region_now() {
+    if (window_ == nullptr || !gtk_widget_get_mapped(window_)) {
+        return;
     }
-    const int mode = self->selecting_ ? 1 : 0;
-    const int width = gtk_widget_get_width(widget);
-    const int height = gtk_widget_get_height(widget);
-    if (mode == self->region_mode_ && width == self->region_w_ && height == self->region_h_) {
-        return G_SOURCE_CONTINUE;
+    const int mode = selecting_ ? 1 : 0;
+    const int width = gtk_widget_get_width(window_);
+    const int height = gtk_widget_get_height(window_);
+    if (mode == region_mode_ && width == region_w_ && height == region_h_) {
+        return;
     }
-    self->region_mode_ = mode;
-    self->region_w_ = width;
-    self->region_h_ = height;
-    GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(widget));
+    GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window_));
     if (surface == nullptr || width <= 0 || height <= 0) {
-        return G_SOURCE_CONTINUE;
+        return; // tick retries once mapped/size known
     }
+    region_mode_ = mode;
+    region_w_ = width;
+    region_h_ = height;
     cairo_region_t* region = cairo_region_create();
     if (mode == 1) {
         cairo_rectangle_int_t rect{0, 0, width, height};
@@ -168,6 +196,14 @@ gboolean CompanionAnnotation::on_tick(GtkWidget* widget, GdkFrameClock* /*clock*
     // Passive mode: empty region = fully click-through.
     gdk_surface_set_input_region(surface, region);
     cairo_region_destroy(region);
+}
+
+gboolean CompanionAnnotation::on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data) {
+    auto* self = static_cast<CompanionAnnotation*>(data);
+    if (!gtk_widget_get_mapped(widget)) {
+        return G_SOURCE_CONTINUE;
+    }
+    self->apply_input_region_now();
     return G_SOURCE_CONTINUE;
 }
 
@@ -250,15 +286,8 @@ void CompanionAnnotation::on_drag_end(GtkGestureDrag* /*gesture*/, double /*offs
     const int y = static_cast<int>(std::min(self->sel_y_, self->sel_cy_));
     const int w = static_cast<int>(std::abs(self->sel_cx_ - self->sel_x_));
     const int h = static_cast<int>(std::abs(self->sel_cy_ - self->sel_y_));
-    SelectionCallback callback = std::move(self->selection_cb_);
-    self->selection_cb_ = nullptr;
-    self->selecting_ = false;
-    self->sel_active_ = false;
-    self->hide();
-    if (callback) {
-        const bool valid = w >= 8 && h >= 8;
-        callback(valid, x, y, w, h);
-    }
+    const bool valid = w >= 8 && h >= 8;
+    self->finish_selection(valid, x, y, w, h);
 }
 
 gboolean CompanionAnnotation::on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,
@@ -268,13 +297,17 @@ gboolean CompanionAnnotation::on_key_pressed(GtkEventControllerKey* /*controller
     if (keyval != GDK_KEY_Escape || !self->selecting_) {
         return FALSE;
     }
-    SelectionCallback callback = std::move(self->selection_cb_);
-    self->selection_cb_ = nullptr;
-    self->hide();
-    if (callback) {
-        callback(false, 0, 0, 0, 0);
-    }
+    self->finish_selection(false, 0, 0, 0, 0);
     return TRUE;
+}
+
+gboolean CompanionAnnotation::on_selection_timeout(gpointer data) {
+    auto* self = static_cast<CompanionAnnotation*>(data);
+    self->hide_source_ = 0;
+    if (self->selecting_) {
+        self->finish_selection(false, 0, 0, 0, 0);
+    }
+    return G_SOURCE_REMOVE;
 }
 
 gboolean CompanionAnnotation::on_hide_timeout(gpointer data) {
@@ -289,10 +322,18 @@ gboolean CompanionAnnotation::on_hide_timeout(gpointer data) {
 void CompanionAnnotation::on_destroy(GtkWidget* /*window*/, gpointer data) {
     auto* self = static_cast<CompanionAnnotation*>(data);
     self->cancel_hide_timeout();
+    SelectionCallback callback = std::move(self->selection_cb_);
+    self->selection_cb_ = nullptr;
     self->window_ = nullptr;
     self->area_ = nullptr;
     self->selecting_ = false;
-    self->selection_cb_ = nullptr;
+    self->sel_active_ = false;
+    self->region_mode_ = -1;
+    self->region_w_ = 0;
+    self->region_h_ = 0;
+    if (callback) {
+        callback(false, 0, 0, 0, 0); // exactly-once, after members are nulled
+    }
 }
 
 } // namespace realmheart::ui::companion
