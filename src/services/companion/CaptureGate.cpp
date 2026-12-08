@@ -74,7 +74,7 @@ bool has_card_shape(const std::string& text) {
                 if (len == 15) {
                     return d.rfind("34", 0) == 0 || d.rfind("37", 0) == 0;
                 }
-                if (len == 16) {
+                if (len == 16 || len == 17 || len == 18) {
                     if (d[0] == '4' || d[0] == '6') {
                         return true;
                     }
@@ -91,6 +91,10 @@ bool has_card_shape(const std::string& text) {
                     }
                     if (p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39) {
                         return true; // Diners Club / Discover Global Network
+                    }
+                    if (p4 == 5018 || p4 == 5020 || p4 == 5038 || p4 == 5893 || p4 == 6304 ||
+                        p4 == 6759 || p4 == 6761 || p4 == 6762 || p4 == 6763) {
+                        return true; // Maestro
                     }
                     const int p3 = std::stoi(d.substr(0, 3));
                     return p3 >= 300 && p3 <= 305;
@@ -115,7 +119,7 @@ bool has_card_shape(const std::string& text) {
                 }
                 return false;
             };
-            for (std::size_t len : {13u, 14u, 15u, 16u, 19u}) {
+            for (std::size_t len : {13u, 14u, 15u, 16u, 17u, 18u, 19u}) {
                 if (start + len <= run.size() && iin_ok(len) &&
                     luhn_valid(run.substr(start, len))) {
                     return true;

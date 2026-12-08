@@ -239,6 +239,9 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
         outcome.override_crop_path.clear();
         outcome.override_available = false;
         outcome.decision.override_eligible = false; // align with deny(): no dead override
+        outcome.decision.verdict = CaptureVerdict::Deny;
+        outcome.decision.send_full = false;
+        outcome.decision.send_crop = false;
         outcome.captured = false;
     }
     return outcome;

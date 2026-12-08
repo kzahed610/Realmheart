@@ -875,6 +875,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 pending_attachments_.push_back(id);
             }
         }
+        bool ack_flush = false;
         if (dropped > 0) {
             Effect overflow;
             overflow.kind = EffectKind::SendHeldStatus;
@@ -890,14 +891,19 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             }
             // Pending was already full before this batch: this completion
             // is the user's acknowledgment — flush with the kept subset
-            // and say so (no stale instruction).
-            overflow.text = "Sent with " + std::to_string(pending_attachments_.size()) +
-                            " attachment(s); extras dropped (limit 8)";
-            effects.push_back(std::move(overflow));
+            // and say so, but only on the actual flush path below.
+            ack_flush = true;
         }
         // Empty completion = completion without attachment: still flushes a held send.
         if (has_held_text_ &&
             (state_ == CompanionState::Listening || state_ == CompanionState::IdleVisible)) {
+            if (ack_flush) {
+                Effect sent_status;
+                sent_status.kind = EffectKind::SendHeldStatus;
+                sent_status.text = "Sent with " + std::to_string(pending_attachments_.size()) +
+                                   " attachment(s); extras dropped (limit 8)";
+                effects.push_back(std::move(sent_status));
+            }
             const std::string text = held_text_;
             if (state_ == CompanionState::Listening) {
                 disarm_listen_timeout(effects);

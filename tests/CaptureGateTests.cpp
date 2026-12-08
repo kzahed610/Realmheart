@@ -66,7 +66,10 @@ void test_secret_categories() {
     require(capture_text_has_secret("4111.1111.1111.1111"), "secret: dotted card");
     require(capture_text_has_secret("4222222222222"), "secret: 13-digit Visa");
     require(capture_text_has_secret("3530111333300000"), "secret: JCB 16-digit");
-    require(capture_text_has_secret("30000000000004"), "secret: Diners 16-digit");
+    require(capture_text_has_secret("3000000000000004"), "secret: true Diners 16-digit");
+    require(capture_text_has_secret("35280000000000007"), "secret: JCB 17-digit");
+    require(capture_text_has_secret("352800000000000007"), "secret: JCB 18-digit");
+    require(capture_text_has_secret("5018000000000009"), "secret: Maestro 16-digit");
     require(capture_text_has_secret("3000000000000000007"), "secret: Diners 19-digit");
     require(capture_text_has_secret("3530111333300000001"), "secret: JCB 19-digit");
     require(capture_text_has_secret("3095000000000000"), "secret: Discover Global Network 16-digit");

@@ -911,7 +911,15 @@ void CompanionController::pump_hidden_queue() {
                 ++it;
                 continue;
             }
+            const std::string dropped_text = info.text;
             it = outstanding_tokens_.erase(it);
+            // Remove the matching queued retry: told-dropped must not execute.
+            for (auto qit = pending_hidden_.begin(); qit != pending_hidden_.end(); ++qit) {
+                if (qit->first == dropped_text && qit->second) {
+                    pending_hidden_.erase(qit);
+                    break;
+                }
+            }
             set_subtitle("Hidden message expired; dropped");
             continue;
         }
@@ -1534,7 +1542,7 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
         case BridgeEvent::Kind::ReplyCompleted:
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status == "error"));
-            settle_outstanding_token(event.core_token, event.status == "error");
+            settle_outstanding_token(event.core_token, event.status != "complete");
             break;
         case BridgeEvent::Kind::UsageTick:
             if (event.compressions >= 0) {
@@ -1734,6 +1742,7 @@ void CompanionController::bridge_worker_loop() {
                                                bridge.session_generation()});
                         }
                         bound = false;
+                        set_reachable(false); // before settle: pump must not resubmit into a dead bridge
                         settle_admissions("(session replaced)");
                     }
                     new_session_pending = true;
@@ -1757,8 +1766,8 @@ void CompanionController::bridge_worker_loop() {
                         {bridge.session_id(), bridge.session_revision(), bridge.session_generation()});
                 }
                 bound = false;
+                set_reachable(false); // before settle: pump must not resubmit into a dead bridge
                 settle_admissions("(gateway disconnected)");
-                set_reachable(false);
             }
         } else if (!bridge_stop_) {
             std::unique_lock<std::mutex> lock(bridge_mutex_);
