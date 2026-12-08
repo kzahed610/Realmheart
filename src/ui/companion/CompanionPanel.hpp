@@ -1,0 +1,53 @@
+#pragma once
+
+#include "services/companion/PanelDocument.hpp"
+
+#include <gtk/gtk.h>
+
+#include <string>
+
+namespace realmheart::ui::companion {
+
+// Detached explanation panel (Architecture §5.3): a Realmheart-owned
+// layer-shell surface outside the home widget. Renders the sanitised
+// PanelDocument model (text runs, tables, local/data-URI images) into a
+// GtkTextView — no browser engine, links always open externally (§5.4).
+// Owned by CompanionController; content arrives via show_document()
+// (Phase 5 plugin tools will drive the same entry point).
+class CompanionPanel {
+public:
+    CompanionPanel(GtkApplication* application, int monitor_index);
+    ~CompanionPanel();
+
+    CompanionPanel(const CompanionPanel&) = delete;
+    CompanionPanel& operator=(const CompanionPanel&) = delete;
+
+    void show_document(const services::companion::PanelDocument& document, const std::string& title);
+    void hide();
+    [[nodiscard]] bool visible() const;
+
+    [[nodiscard]] GtkWidget* window() const { return window_; }
+
+private:
+    void build_window();
+    void render(const services::companion::PanelDocument& document);
+    void insert_runs(GtkTextBuffer* buffer, GtkTextIter* iter,
+                     const std::vector<services::companion::PanelRun>& runs);
+    GtkWidget* make_image_widget(const services::companion::PanelImage& image);
+    GtkWidget* make_table_widget(const services::companion::PanelBlock& block);
+    GtkTextTag* link_tag(const std::string& url);
+
+    static gboolean on_activate_link(GtkTextView* view, GtkTextIter* iter, gpointer data);
+    static void on_close_clicked(GtkButton* /*button*/, gpointer data);
+    static gboolean on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,
+                                   guint /*keycode*/, GdkModifierType /*state*/, gpointer data);
+
+    GtkApplication* application_ = nullptr;
+    int monitor_index_ = -1;
+    GtkWidget* window_ = nullptr;
+    GtkWidget* title_label_ = nullptr;
+    GtkTextView* text_view_ = nullptr;
+    GtkTextTagTable* tag_table_ = nullptr;
+};
+
+} // namespace realmheart::ui::companion

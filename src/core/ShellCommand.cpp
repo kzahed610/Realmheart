@@ -29,6 +29,7 @@ std::optional<ShellCommand> parse_shell_command(std::string_view name) {
     if (name == "companion-toggle") return ShellCommand::ToggleCompanionWidget;
     if (name == "companion-show") return ShellCommand::ShowCompanionWidget;
     if (name == "companion-hide") return ShellCommand::HideCompanionWidget;
+    if (name == "companion-panel") return ShellCommand::ToggleCompanionPanel;
     if (name == "restart") return ShellCommand::Restart;
     if (name == "quit") return ShellCommand::Quit;
     return std::nullopt;
@@ -62,6 +63,7 @@ std::string_view shell_action_name(ShellCommand command) {
     case ShellCommand::ToggleCompanionWidget: return "companion-toggle";
     case ShellCommand::ShowCompanionWidget: return "companion-show";
     case ShellCommand::HideCompanionWidget: return "companion-hide";
+    case ShellCommand::ToggleCompanionPanel: return "companion-panel";
     case ShellCommand::Restart: return "restart";
     case ShellCommand::Quit: return "quit";
     }

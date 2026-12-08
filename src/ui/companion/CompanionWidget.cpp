@@ -104,6 +104,7 @@ CompanionController::CompanionController(GtkApplication* application, int monito
 }
 
 CompanionController::~CompanionController() {
+    panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
     {
         std::lock_guard<std::mutex> lock(marshaled_mutex_);
@@ -243,6 +244,11 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(transcript_label_, "realmheart-companion-transcript");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_label_);
     gtk_box_append(GTK_BOX(content), scrolled_);
+
+    inbox_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_add_css_class(inbox_box_, "realmheart-companion-inbox");
+    gtk_widget_set_visible(inbox_box_, FALSE);
+    gtk_box_append(GTK_BOX(content), inbox_box_);
 
     subtitle_label_ = gtk_label_new("");
     gtk_widget_add_css_class(subtitle_label_, "realmheart-companion-subtitle");
@@ -392,7 +398,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 append_transcript(effect.text, false);
                 break;
             case EffectKind::PresentInboxCard:
-                append_transcript("[notice] " + effect.text, false);
+                present_inbox_card(effect.token, effect.text);
+                break;
+            case EffectKind::DismissCard:
+                dismiss_inbox_card(effect.token);
                 break;
             case EffectKind::ReplyFailed:
                 append_transcript("[not delivered] " + effect.text, false);
@@ -431,7 +440,6 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::StopTts:
             case EffectKind::StartListening:
             case EffectKind::StopListening:
-            case EffectKind::DismissCard:
             case EffectKind::QueueContextTrace:
                 if (effect_hook_) {
                     effect_hook_(effect);
@@ -531,6 +539,106 @@ void CompanionController::append_transcript(const std::string& text, bool from_u
         GtkAdjustment* adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled_));
         gtk_adjustment_set_value(adjustment, gtk_adjustment_get_upper(adjustment));
     }
+}
+
+void CompanionController::present_inbox_card(const std::string& notice_id, const std::string& summary) {
+    if (inbox_box_ == nullptr || notice_id.empty()) {
+        return;
+    }
+    dismiss_inbox_card(notice_id); // re-presenting an id replaces its card
+    auto* card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(card, "realmheart-companion-inbox-card");
+    auto* label = gtk_label_new(summary.c_str());
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_widget_set_hexpand(label, TRUE);
+    auto* dismiss = gtk_button_new_with_label("✕");
+    gtk_widget_add_css_class(dismiss, "realmheart-companion-inbox-dismiss");
+    g_object_set_data_full(G_OBJECT(dismiss), "realmheart-companion-notice-id",
+                           g_strdup(notice_id.c_str()), g_free);
+    g_signal_connect(dismiss, "clicked", G_CALLBACK(on_inbox_dismiss_clicked), this);
+    gtk_box_append(GTK_BOX(card), label);
+    gtk_box_append(GTK_BOX(card), dismiss);
+    gtk_box_append(GTK_BOX(inbox_box_), card);
+    inbox_cards_[notice_id] = card;
+    gtk_widget_set_visible(inbox_box_, TRUE);
+}
+
+void CompanionController::dismiss_inbox_card(const std::string& notice_id) {
+    const auto found = inbox_cards_.find(notice_id);
+    if (found == inbox_cards_.end()) {
+        return;
+    }
+    if (inbox_box_ != nullptr) {
+        gtk_box_remove(GTK_BOX(inbox_box_), found->second);
+    }
+    inbox_cards_.erase(found);
+    if (inbox_cards_.empty() && inbox_box_ != nullptr) {
+        gtk_widget_set_visible(inbox_box_, FALSE);
+    }
+}
+
+void CompanionController::on_inbox_dismiss_clicked(GtkButton* button, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const auto* notice_id =
+        static_cast<const char*>(g_object_get_data(G_OBJECT(button), "realmheart-companion-notice-id"));
+    if (notice_id != nullptr) {
+        self->fire_core(services::companion::CompanionEvent::inbox_card_dismissed(notice_id));
+    }
+}
+
+void CompanionController::show_panel_document(services::companion::PanelDocument document, std::string title) {
+    if (!panel_) {
+        panel_ = std::make_unique<CompanionPanel>(application_, monitor_index_);
+    }
+    panel_->show_document(document, title);
+}
+
+void CompanionController::hide_panel() {
+    if (panel_) {
+        panel_->hide();
+    }
+}
+
+void CompanionController::toggle_demo_panel() {
+    if (panel_ && panel_->visible()) {
+        panel_->hide();
+    } else {
+        show_demo_panel();
+    }
+}
+
+void CompanionController::show_demo_panel() {
+    static constexpr const char* kDemoMarkdown = R"MD(# Companion panel demo
+
+This panel renders **sanitised subset** content: *emphasis*, `code`, and
+[external links](https://example.com) that open in your browser.
+
+- detached from the home widget
+- markdown and HTML-subset payloads share one document model
+- non-destructive by construction
+
+```cpp
+auto doc = parse_panel_markdown(source);
+```
+
+| Part | Status |
+| --- | --- |
+| Parser | done |
+| Panel surface | done |
+
+![1x1 transparent pixel](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=)
+
+---
+
+Remote images, scripts, and event handlers never reach this surface.
+)MD";
+    show_panel_document(services::companion::parse_panel_markdown(kDemoMarkdown), "Companion panel demo");
+}
+
+void CompanionController::present_demo_inbox_card() {
+    present_inbox_card("demo-notice-1",
+                       "Demo notice: a background check finished and needs nothing from you. Dismiss it freely.");
 }
 
 void CompanionController::submit_entry_text() {

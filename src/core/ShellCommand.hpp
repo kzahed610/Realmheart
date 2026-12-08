@@ -32,6 +32,7 @@ enum class ShellCommand {
     ToggleCompanionWidget,
     ShowCompanionWidget,
     HideCompanionWidget,
+    ToggleCompanionPanel,
     Restart,
     Quit,
 };

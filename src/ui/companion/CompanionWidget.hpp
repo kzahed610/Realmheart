@@ -1,7 +1,9 @@
 #pragma once
 
 #include "services/companion/BehaviourCore.hpp"
+#include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
+#include "ui/companion/CompanionPanel.hpp"
 
 #include <gtk/gtk.h>
 
@@ -11,7 +13,9 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -45,6 +49,13 @@ public:
     // (outward-curved junctions), 0.0 = free rectangle with border radius.
     void set_docked_fraction(double docked);
     [[nodiscard]] double docked_fraction_for_draw() const { return docked_fraction_; }
+
+    // Detached panel (Architecture §5.3): shown on demand, owned here.
+    void show_panel_document(services::companion::PanelDocument document, std::string title);
+    void hide_panel();
+    void toggle_demo_panel();
+    void show_demo_panel();
+    void present_demo_inbox_card();
 
 private:
     struct BridgeCommand {
@@ -96,6 +107,8 @@ private:
     static gboolean on_marshaled_core_event(gpointer data);
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
+    void present_inbox_card(const std::string& notice_id, const std::string& summary);
+    void dismiss_inbox_card(const std::string& notice_id);
     void set_subtitle(const std::string& text);
     void submit_entry_text();
     // Runs one core event, applies its effects, and returns them so callers
@@ -107,6 +120,7 @@ private:
     static void on_send_clicked(GtkButton* /*button*/, gpointer data);
     static void on_hotspot_clicked(GtkButton* /*button*/, gpointer data);
     static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_inbox_dismiss_clicked(GtkButton* button, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
     static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
 
@@ -125,6 +139,9 @@ private:
     GtkWidget* subtitle_label_ = nullptr;
     GtkWidget* status_label_ = nullptr;
     GtkWidget* entry_ = nullptr;
+    GtkWidget* inbox_box_ = nullptr;
+    std::map<std::string, GtkWidget*> inbox_cards_;
+    std::unique_ptr<CompanionPanel> panel_;
 
     std::string transcript_text_;
     bool revealed_ = false;

@@ -75,3 +75,62 @@
   box-shadow: none;
   padding: 0;
 }
+
+.realmheart-companion-panel-window {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+}
+
+.realmheart-companion-panel-frame {
+  background-color: alpha(@rh_background, 0.97);
+  border: 1px solid @rh_outline;
+  border-radius: 14px;
+}
+
+.realmheart-companion-panel-title {
+  color: @rh_text;
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.realmheart-companion-panel-text {
+  color: @rh_text;
+  font-size: 14px;
+  background-color: transparent;
+}
+
+.realmheart-companion-panel-caption {
+  color: @rh_text_muted;
+  font-size: 12px;
+  font-style: italic;
+}
+
+.realmheart-companion-panel-table-head {
+  color: @rh_text;
+  font-weight: 700;
+}
+
+.realmheart-companion-panel-close {
+  background-color: @rh_surface_variant;
+  color: @rh_text;
+  border: 1px solid @rh_outline;
+  border-radius: 10px;
+  padding: 4px 12px;
+}
+
+.realmheart-companion-inbox-card {
+  background-color: @rh_surface_variant;
+  color: @rh_text;
+  border: 1px solid @rh_outline;
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+
+.realmheart-companion-inbox-dismiss {
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid @rh_outline;
+  border-radius: 8px;
+  padding: 2px 8px;
+}

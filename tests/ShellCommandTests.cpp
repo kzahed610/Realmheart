@@ -47,6 +47,8 @@ void parses_supported_shell_commands() {
             "companion-show should parse");
     require(parse_shell_command("companion-hide") == ShellCommand::HideCompanionWidget,
             "companion-hide should parse");
+    require(parse_shell_command("companion-panel") == ShellCommand::ToggleCompanionPanel,
+            "companion-panel should parse");
     require(parse_shell_command("restart") == ShellCommand::Restart,
             "restart should parse");
     require(parse_shell_command("quit") == ShellCommand::Quit,
@@ -87,6 +89,8 @@ void maps_commands_to_stable_action_names() {
             "companion show action name should be stable");
     require(shell_action_name(ShellCommand::HideCompanionWidget) == "companion-hide",
             "companion hide action name should be stable");
+    require(shell_action_name(ShellCommand::ToggleCompanionPanel) == "companion-panel",
+            "companion panel action name should be stable");
     require(shell_action_name(ShellCommand::Restart) == "restart",
             "restart action name should be stable");
     require(shell_action_name(ShellCommand::Quit) == "quit",

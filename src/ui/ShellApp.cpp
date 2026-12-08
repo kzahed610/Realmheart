@@ -809,6 +809,11 @@ public:
         }
     }
 
+    void toggle_companion_panel() {
+        ensure_companion();
+        companion_->toggle_demo_panel();
+    }
+
     void ensure_companion() {
         const int monitor_index = invocation_monitor_index();
         if (companion_ && companion_monitor_index_ != monitor_index) {
@@ -4651,6 +4656,10 @@ void hide_companion_action(GSimpleAction*, GVariant*, gpointer user_data) {
     static_cast<ShellRuntime*>(user_data)->hide_companion_widget();
 }
 
+void toggle_companion_panel_action(GSimpleAction*, GVariant*, gpointer user_data) {
+    static_cast<ShellRuntime*>(user_data)->toggle_companion_panel();
+}
+
 void show_osd_volume_action(GSimpleAction*, GVariant*, gpointer user_data) {
     static_cast<ShellRuntime*>(user_data)->show_osd_volume();
 }
@@ -4783,6 +4792,7 @@ constexpr GActionEntry kShellActions[] = {
     {"companion-toggle", toggle_companion_action, nullptr, nullptr, nullptr, {}},
     {"companion-show", show_companion_action, nullptr, nullptr, nullptr, {}},
     {"companion-hide", hide_companion_action, nullptr, nullptr, nullptr, {}},
+    {"companion-panel", toggle_companion_panel_action, nullptr, nullptr, nullptr, {}},
     {"bar-toggle", toggle_bar_action, nullptr, nullptr, nullptr, {}},
     {"character-toggle", toggle_character_action, nullptr, nullptr, nullptr, {}},
     {"character-hair-mode", set_character_hair_mode_action, "s", nullptr, nullptr, {}},
