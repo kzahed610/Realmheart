@@ -127,6 +127,10 @@ CompanionController::~CompanionController() {
         }
         marshaled_calls_.clear();
     }
+    if (hidden_hold_source_id_ != 0) {
+        g_source_remove(hidden_hold_source_id_);
+        hidden_hold_source_id_ = 0;
+    }
     for (auto& [kind, entry] : timeouts_) {
         (void)kind;
         g_source_remove(entry.first);
@@ -925,7 +929,8 @@ void CompanionController::pump_hidden_queue() {
         }
         ++it;
     }
-    while (!pending_hidden_.empty() && outstanding_tokens_.empty() && gateway_reachable_) {
+    while (!pending_hidden_.empty() && outstanding_tokens_.empty() && gateway_reachable_ &&
+           now >= hidden_hold_until_us_) {
         auto [text, requeued] = pending_hidden_.front();
         pending_hidden_.pop_front();
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
@@ -964,8 +969,22 @@ void CompanionController::settle_outstanding_token(const std::string& token, boo
             } else if (!gateway_reachable_ || not_admitted) {
                 // Never-admitted failure (transport dead / busy slot / no
                 // session) must not consume the one-retry budget: hold the
-                // retry until admission is possible again (pump gate).
+                // retry and suppress the pump briefly so a busy slot cannot
+                // turn this into a resubmit churn loop.
                 pending_hidden_.emplace_front(info.text, true);
+                hidden_hold_until_us_ = g_get_monotonic_time() + 5LL * 1000000LL;
+                if (hidden_hold_source_id_ != 0) {
+                    g_source_remove(hidden_hold_source_id_);
+                }
+                hidden_hold_source_id_ = g_timeout_add(
+                    5100,
+                    [](gpointer data) {
+                        auto* self = static_cast<CompanionController*>(data);
+                        self->hidden_hold_source_id_ = 0;
+                        self->pump_hidden_queue();
+                        return G_SOURCE_REMOVE;
+                    },
+                    this);
             } else {
                 set_subtitle("Hidden message failed; dropped");
             }

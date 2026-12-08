@@ -182,6 +182,8 @@ private:
     };
     std::map<std::string, OutstandingInfo> outstanding_tokens_;
     bool gateway_reachable_ = false;
+    gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
+    guint hidden_hold_source_id_ = 0;
     std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)
 
     // Panel socket listener (plugin transport): newline-JSON over UDS.

@@ -129,22 +129,23 @@ bool has_card_shape(const std::string& text) {
                     return p3 >= 300 && p3 <= 305;
                 }
                 if (len == 19) {
-                    if (d[0] == '4' || d[0] == '6' || d[0] == '5') {
-                        return true; // Visa / Discover / Maestro (5-start)
+                    if (d[0] == '4') {
+                        return true; // Visa 19-digit
                     }
+                    const int p2 = prefix2();
                     const int p4 = std::stoi(d.substr(0, 4));
                     if (p4 >= 3528 && p4 <= 3589) {
                         return true; // JCB 19-digit
                     }
-                    if (p4 == 3095) {
-                        return true; // Discover Global Network
+                    if (p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39 || p2 == 62 ||
+                        p4 == 6011 || p2 == 65 || (p4 >= 6440 && p4 <= 6499)) {
+                        return true; // Diners / Discover / UnionPay
+                    }
+                    if (maestro_iin()) {
+                        return true; // Maestro 19-digit (5018/5020/5038/5893/63xx/6759/676x)
                     }
                     const int p3 = std::stoi(d.substr(0, 3));
-                    if (p3 >= 300 && p3 <= 305) {
-                        return true; // Diners Club 19-digit
-                    }
-                    return d.rfind("36", 0) == 0 || d.rfind("38", 0) == 0 ||
-                           d.rfind("39", 0) == 0;
+                    return p3 >= 300 && p3 <= 305;
                 }
                 return false;
             };

@@ -80,6 +80,8 @@ void test_secret_categories() {
     require(capture_text_has_secret("65000000000000003"), "secret: Discover 65xx 17-digit");
     require(capture_text_has_secret("644000000000000005"), "secret: Discover 644x 18-digit");
     require(capture_text_has_secret("501800000009"), "secret: Maestro 12-digit");
+    require(!capture_text_has_secret("5500000000000000004"), "clean: Mastercard-19 shape not a scheme");
+    require(!capture_text_has_secret("6600000000000000001"), "clean: non-scheme 6-start 19-digit");
     require(capture_text_has_secret("3000000000000000007"), "secret: Diners 19-digit");
     require(capture_text_has_secret("3530111333300000001"), "secret: JCB 19-digit");
     require(capture_text_has_secret("3095000000000000"), "secret: Discover Global Network 16-digit");
