@@ -7,3 +7,4 @@ provides_tools:
   - companion_inbox_card
   - companion_send_hidden
   - companion_alert
+  - companion_point_at

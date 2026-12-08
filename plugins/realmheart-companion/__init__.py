@@ -94,6 +94,28 @@ def _companion_show_panel(args: dict, **_) -> str:
     return str(reply.get("result", "panel shown"))
 
 
+def _companion_point_at(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        args = {}
+    x = args.get("x")
+    y = args.get("y")
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return "Error: companion_point_at needs numeric x and y"
+    shape = args.get("shape") if args.get("shape") in ("circle", "rect", "arrow") else "circle"
+    payload = {"tool": "point_at", "x": x, "y": y, "shape": shape}
+    if isinstance(args.get("label"), str) and args["label"]:
+        payload["label"] = args["label"]
+    if isinstance(args.get("duration_ms"), (int, float)):
+        payload["duration_ms"] = int(args["duration_ms"])
+    try:
+        reply = _send(payload)
+    except UnicodeDecodeError as exc:
+        return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
+    return str(reply.get("result", "point shown"))
+
+
 def _companion_send_hidden(args: dict, **_) -> str:
     if not isinstance(args, dict):
         args = {}
@@ -182,6 +204,36 @@ def register(ctx) -> None:
                     "markdown": {"type": "string", "description": "Markdown content (shortcut)."},
                     "html": {"type": "string", "description": "Sanitised-subset HTML (shortcut)."},
                 },
+            },
+        },
+    )
+    ctx.register_tool(
+        name="companion_point_at",
+        toolset="realmheart_companion",
+        handler=_companion_point_at,
+        description=(
+            "Draw a temporary marker (circle, rectangle, or arrow) at screen coordinates "
+            "on the user's display to direct their attention. The marker is click-through, "
+            "fades after duration_ms, and never modifies apps or documents. Coordinates are "
+            "logical output pixels (origin top-left of the output)."
+        ),
+        schema={
+            "name": "companion_point_at",
+            "description": "Show a temporary pointing marker at screen coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "Horizontal coordinate (logical px)."},
+                    "y": {"type": "number", "description": "Vertical coordinate (logical px)."},
+                    "shape": {
+                        "type": "string",
+                        "enum": ["circle", "rect", "arrow"],
+                        "description": "Marker shape (default circle).",
+                    },
+                    "label": {"type": "string", "description": "Optional text label by the marker."},
+                    "duration_ms": {"type": "integer", "description": "How long to show (default 4000)."},
+                },
+                "required": ["x", "y"],
             },
         },
     )

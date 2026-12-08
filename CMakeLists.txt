@@ -325,12 +325,17 @@ add_library(realmheart_ui STATIC
     src/services/LauncherService.cpp
     src/services/NotesService.cpp
     src/services/companion/BehaviourCore.cpp
+    src/services/companion/CaptureGate.cpp
+    src/services/companion/CaptureService.cpp
     src/services/companion/ReflexMatcher.cpp
     src/services/companion/GatewayProtocol.cpp
     src/services/companion/PanelDocument.cpp
     src/services/companion/SessionBridge.cpp
+    src/ui/companion/CompanionAnnotation.cpp
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
+    src/screenshot/WaylandScreencopy.cpp
+    src/screenshot/OcrEngine.cpp
     src/ui/NotesGeometry.cpp
     src/ui/NotesOverlay.cpp
     src/ui/components/LabelWidget.cpp
@@ -441,6 +446,14 @@ add_executable(realmheart_screenshot
     "${REALMHEART_SCREENSHOT_PROTOCOL_CODE}"
 )
 add_dependencies(realmheart_screenshot realmheart_screenshot_protocol)
+# The companion capture pipeline compiles the same screencopy/OCR sources
+# into the shell (requires REALMHEART_ENABLE_SCREENSHOT=ON, the default).
+if(TARGET realmheart_ui)
+    target_include_directories(realmheart_ui PRIVATE "${REALMHEART_SCREENSHOT_PROTOCOL_DIR}")
+    target_sources(realmheart_ui PRIVATE "${REALMHEART_SCREENSHOT_PROTOCOL_CODE}")
+    target_link_libraries(realmheart_ui PRIVATE PkgConfig::REALMHEART_SCREENSHOT_WAYLAND)
+    add_dependencies(realmheart_ui realmheart_screenshot_protocol)
+endif()
 add_dependencies(realmheart_screenshot realmheart_screenshot_regions)
 set_target_properties(realmheart_screenshot PROPERTIES
     OUTPUT_NAME "realmheart-screenshot"

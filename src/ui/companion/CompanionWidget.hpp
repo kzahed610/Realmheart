@@ -1,8 +1,10 @@
 #pragma once
 
 #include "services/companion/BehaviourCore.hpp"
+#include "services/companion/CaptureService.hpp"
 #include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
+#include "ui/companion/CompanionAnnotation.hpp"
 #include "ui/companion/CompanionPanel.hpp"
 
 #include <gtk/gtk.h>
@@ -69,6 +71,7 @@ private:
         std::string core_token;
         std::string text;
         bool hidden = false;
+        std::vector<std::string> attachments{}; // capture file paths (panel images)
     };
 
     struct MarshaledCall {
@@ -117,6 +120,12 @@ private:
     void append_transcript(const std::string& text, bool from_user);
     void present_inbox_card(const std::string& notice_id, const std::string& summary);
     void dismiss_inbox_card(const std::string& notice_id);
+    CompanionAnnotation& ensure_annotation();
+    void begin_manual_capture();
+    void finish_manual_capture(services::companion::CaptureServiceOutcome outcome);
+    [[nodiscard]] std::string monitor_connector() const;
+    [[nodiscard]] int monitor_scale_factor() const;
+    [[nodiscard]] bool active_window_blocked() const;
     void set_subtitle(const std::string& text);
     void submit_entry_text();
     // Runs one core event, applies its effects, and returns them so callers
@@ -128,6 +137,7 @@ private:
     static void on_send_clicked(GtkButton* /*button*/, gpointer data);
     static void on_hotspot_clicked(GtkButton* /*button*/, gpointer data);
     static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_mark_clicked(GtkButton* /*button*/, gpointer data);
     static void on_inbox_dismiss_clicked(GtkButton* button, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
     static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
@@ -150,8 +160,16 @@ private:
     GtkWidget* inbox_box_ = nullptr;
     std::map<std::string, GtkWidget*> inbox_cards_;
     std::unique_ptr<CompanionPanel> panel_;
+    std::unique_ptr<CompanionAnnotation> annotation_;
+    std::shared_ptr<std::atomic_bool> alive_ = std::make_shared<std::atomic_bool>(true);
 
     // Panel socket listener (plugin transport): newline-JSON over UDS.
+    struct CaptureFlight {
+        std::shared_ptr<std::atomic_bool> alive;
+        CompanionController* self = nullptr;
+        services::companion::CaptureServiceOutcome* outcome = nullptr;
+    };
+    static gboolean on_capture_flight_done(gpointer data);
     struct PanelReadState {
         CompanionController* self = nullptr; // nulled on stop; callback then only cleans up
         GSocketConnection* connection = nullptr;

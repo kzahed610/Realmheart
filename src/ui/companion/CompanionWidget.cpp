@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <thread>
 #include <utility>
 
 namespace realmheart::ui::companion {
@@ -113,7 +114,9 @@ CompanionController::CompanionController(GtkApplication* application, int monito
 }
 
 CompanionController::~CompanionController() {
+    alive_->store(false);
     stop_panel_listener();
+    annotation_.reset();
     panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
     {
@@ -284,6 +287,10 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(new_session, "realmheart-companion-new-session");
     g_signal_connect(new_session, "clicked", G_CALLBACK(on_new_session_clicked), this);
     gtk_box_append(GTK_BOX(footer_row), new_session);
+    auto* mark_button = gtk_button_new_with_label("Mark area");
+    gtk_widget_add_css_class(mark_button, "realmheart-companion-mark");
+    g_signal_connect(mark_button, "clicked", G_CALLBACK(on_mark_clicked), this);
+    gtk_box_append(GTK_BOX(footer_row), mark_button);
     gtk_box_append(GTK_BOX(content), footer_row);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), content);
@@ -421,13 +428,16 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     gtk_editable_set_text(GTK_EDITABLE(entry_), effect.user_text.c_str());
                 }
                 break;
-            case EffectKind::SendPrompt:
+            case EffectKind::SendPrompt: {
                 // Echo only core-accepted prompts (including annotation-held
                 // flushes): the core emits SendPrompt only when it sends.
                 // Dropped submits (e.g. while Thinking) never reach here.
                 append_transcript(effect.text, true);
-                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, false});
+                BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, effect.text, false};
+                submit_command.attachments = effect.attachments;
+                enqueue_bridge_command(std::move(submit_command));
                 break;
+            }
             case EffectKind::SendHiddenTurn:
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, true});
                 break;
@@ -649,6 +659,125 @@ Remote images, scripts, and event handlers never reach this surface.
 void CompanionController::present_demo_inbox_card() {
     present_inbox_card("demo-notice-1",
                        "Demo notice: a background check finished and needs nothing from you. Dismiss it freely.");
+}
+
+gboolean CompanionController::on_capture_flight_done(gpointer data) {
+    auto* flight = static_cast<CaptureFlight*>(data);
+    if (flight->alive->load()) {
+        flight->self->finish_manual_capture(std::move(*flight->outcome));
+    }
+    delete flight->outcome;
+    delete flight;
+    return G_SOURCE_REMOVE;
+}
+
+CompanionAnnotation& CompanionController::ensure_annotation() {
+    if (!annotation_) {
+        annotation_ = std::make_unique<CompanionAnnotation>(application_, monitor_index_);
+    }
+    return *annotation_;
+}
+
+std::string CompanionController::monitor_connector() const {
+    GdkDisplay* display = gdk_display_get_default();
+    if (display == nullptr) {
+        return {};
+    }
+    GListModel* monitors = gdk_display_get_monitors(display);
+    const int count = static_cast<int>(g_list_model_get_n_items(monitors));
+    if (count <= 0) {
+        return {};
+    }
+    const int index = std::clamp(monitor_index_, 0, count - 1);
+    GdkMonitor* monitor = GDK_MONITOR(g_list_model_get_item(monitors, static_cast<guint>(index)));
+    if (monitor == nullptr) {
+        return {};
+    }
+    gchar* connector = nullptr;
+    g_object_get(monitor, "connector", &connector, nullptr);
+    std::string out = connector != nullptr ? connector : "";
+    g_free(connector);
+    g_object_unref(monitor);
+    return out;
+}
+
+int CompanionController::monitor_scale_factor() const {
+    GdkDisplay* display = gdk_display_get_default();
+    if (display == nullptr) {
+        return 1;
+    }
+    GListModel* monitors = gdk_display_get_monitors(display);
+    const int count = static_cast<int>(g_list_model_get_n_items(monitors));
+    if (count <= 0) {
+        return 1;
+    }
+    const int index = std::clamp(monitor_index_, 0, count - 1);
+    GdkMonitor* monitor = GDK_MONITOR(g_list_model_get_item(monitors, static_cast<guint>(index)));
+    const int scale = monitor != nullptr ? std::max(1, gdk_monitor_get_scale_factor(monitor)) : 1;
+    if (monitor != nullptr) {
+        g_object_unref(monitor);
+    }
+    return scale;
+}
+
+bool CompanionController::active_window_blocked() const {
+    gchar* output = nullptr;
+    GError* error = nullptr;
+    if (!g_spawn_command_line_sync("hyprctl activewindow -j", &output, nullptr, nullptr, &error)) {
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        return false;
+    }
+    const auto parsed = services::companion::JsonValue::parse(output != nullptr ? output : "");
+    g_free(output);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return false;
+    }
+    const auto str_field = [&](const char* key) {
+        const services::companion::JsonValue* value = parsed->find(key);
+        return (value != nullptr && value->is_string()) ? value->as_string() : std::string{};
+    };
+    return services::companion::capture_context_is_blocked(str_field("title"), str_field("class"));
+}
+
+void CompanionController::begin_manual_capture() {
+    fire_core(services::companion::CompanionEvent::annotation_mark_started());
+    ensure_annotation().begin_selection(
+        [this](bool has_rect, int x, int y, int width, int height) {
+            if (!has_rect) {
+                fire_core(services::companion::CompanionEvent::annotation_cancelled());
+                return;
+            }
+            const int scale = monitor_scale_factor();
+            services::companion::CaptureServiceRequest request;
+            request.connector = monitor_connector();
+            request.crop = realmheart::screenshot::PixelRect{
+                x * scale, y * scale, std::max(1, width * scale), std::max(1, height * scale)};
+            request.initiator = services::companion::CaptureInitiator::User;
+            request.blocked_context = active_window_blocked();
+            auto* flight = new CaptureFlight{alive_, this, nullptr};
+            std::thread([flight, request]() mutable {
+                auto outcome = services::companion::run_capture_gate(request);
+                flight->outcome =
+                    new services::companion::CaptureServiceOutcome(std::move(outcome));
+                g_idle_add(on_capture_flight_done, flight);
+            }).detach();
+        });
+}
+
+void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome) {
+    if (!outcome.captured || outcome.decision.verdict == services::companion::CaptureVerdict::Deny ||
+        outcome.image_paths.empty()) {
+        const std::string reason =
+            outcome.decision.reason.empty() ? outcome.error : outcome.decision.reason;
+        set_subtitle("Capture denied: " + reason);
+        fire_core(services::companion::CompanionEvent::annotation_cancelled());
+        return;
+    }
+    for (const std::string& path : outcome.image_paths) {
+        fire_core(services::companion::CompanionEvent::annotation_completed(path));
+    }
 }
 
 void CompanionController::start_panel_listener() {
@@ -952,6 +1081,44 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         show();
         return "alert shown";
     }
+    if (tool == "point_at") {
+        const JsonValue* x_value = parsed->find("x");
+        const JsonValue* y_value = parsed->find("y");
+        if (x_value == nullptr || !x_value->is_number() || y_value == nullptr ||
+            !y_value->is_number()) {
+            return "Error: point_at needs numeric x and y";
+        }
+        const double x = x_value->as_number();
+        const double y = y_value->as_number();
+        const std::string shape_name = str_field("shape");
+        AnnotationShape shape;
+        shape.label = str_field("label");
+        if (shape_name == "rect") {
+            shape.kind = AnnotationShapeKind::Rect;
+            shape.x1 = x - 70.0;
+            shape.y1 = y - 45.0;
+            shape.x2 = x + 70.0;
+            shape.y2 = y + 45.0;
+        } else if (shape_name == "arrow") {
+            shape.kind = AnnotationShapeKind::Arrow;
+            shape.x1 = x - 110.0;
+            shape.y1 = y - 70.0;
+            shape.x2 = x;
+            shape.y2 = y;
+        } else {
+            shape.kind = AnnotationShapeKind::Circle;
+            shape.x1 = x;
+            shape.y1 = y;
+            shape.x2 = 38.0; // radius
+        }
+        const JsonValue* duration_value = parsed->find("duration_ms");
+        const int duration_ms = duration_value != nullptr
+                                    ? static_cast<int>(std::clamp(
+                                          duration_value->as_int(4000), 500LL, 30000LL))
+                                    : 4000;
+        ensure_annotation().show_shapes({std::move(shape)}, duration_ms);
+        return "point shown";
+    }
     if (tool == "inbox_card") {
         std::string id = str_field("id");
         if (id.empty()) {
@@ -1026,6 +1193,10 @@ void CompanionController::on_hotspot_clicked(GtkButton* /*button*/, gpointer dat
 void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer data) {
     static_cast<CompanionController*>(data)->fire_core(
         services::companion::CompanionEvent::user_requested_new_session());
+}
+
+void CompanionController::on_mark_clicked(GtkButton* /*button*/, gpointer data) {
+    static_cast<CompanionController*>(data)->begin_manual_capture();
 }
 
 void CompanionController::on_backdrop_resize(GtkWidget* /*widget*/, int width, int height, gpointer data) {
@@ -1252,8 +1423,16 @@ void CompanionController::bridge_worker_loop() {
                         // bedding must carry the user's prompt along with it.
                         api_text = bedding + "\n\n" + command.text;
                     }
-                    const auto outcome =
-                        bridge.submit_prompt(command.core_token, command.text, api_text, command.hidden, {});
+                    std::vector<std::pair<std::string, std::string>> attachment_pairs;
+                    for (const std::string& path : command.attachments) {
+                        const std::string mime =
+                            path.ends_with(".jpg") || path.ends_with(".jpeg")
+                                ? "image/jpeg"
+                                : "image/png";
+                        attachment_pairs.emplace_back(path, mime);
+                    }
+                    const auto outcome = bridge.submit_prompt(
+                        command.core_token, command.text, api_text, command.hidden, attachment_pairs);
                     if (!outcome.ok) {
                         marshal_core_event(services::companion::CompanionEvent::reply_completed(
                             command.text, command.core_token, true));

@@ -62,6 +62,21 @@
   font-size: 12px;
 }
 
+.realmheart-companion-mark {
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid @rh_outline;
+  border-radius: 10px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.realmheart-companion-annotation-window {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+}
+
 .realmheart-companion-hotspot-window {
   background-color: transparent;
   background-image: none;
