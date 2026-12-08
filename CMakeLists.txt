@@ -1713,6 +1713,11 @@ if(BUILD_TESTING)
     target_link_libraries(realmheart_panel_document_tests PRIVATE PkgConfig::GIO)
     realmheart_register_test(realmheart_panel_document_tests)
 
+    add_executable(realmheart_capture_gate_tests
+        tests/CaptureGateTests.cpp
+        src/services/companion/CaptureGate.cpp)
+    realmheart_register_test(realmheart_capture_gate_tests)
+
     add_executable(realmheart_notification_tests tests/NotificationsTests.cpp src/services/Notifications.cpp)
     realmheart_register_test(realmheart_notification_tests)
 

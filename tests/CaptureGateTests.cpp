@@ -1,0 +1,92 @@
+#include "services/companion/CaptureGate.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace {
+
+using namespace realmheart::services::companion;
+
+int g_checks = 0;
+
+void require(bool condition, const std::string& message) {
+    ++g_checks;
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        std::exit(1);
+    }
+}
+
+CaptureGateInputs inputs(bool full, bool crop, bool blocked, CaptureInitiator who) {
+    return CaptureGateInputs{full, crop, blocked, who};
+}
+
+void test_decision_table_user() {
+    auto d = decide_capture_gate(inputs(false, false, false, CaptureInitiator::User));
+    require(d.verdict == CaptureVerdict::SendBoth && d.send_full && d.send_crop, "user clean/clean");
+    d = decide_capture_gate(inputs(true, false, false, CaptureInitiator::User));
+    require(d.verdict == CaptureVerdict::SendCropOnly && !d.send_full && d.send_crop,
+            "user secret/clean sends crop only");
+    d = decide_capture_gate(inputs(false, true, false, CaptureInitiator::User));
+    require(d.verdict == CaptureVerdict::Deny && d.needs_user_notice, "user clean/secret denies");
+    d = decide_capture_gate(inputs(true, true, false, CaptureInitiator::User));
+    require(d.verdict == CaptureVerdict::Deny && d.needs_user_notice, "user secret/secret denies");
+    d = decide_capture_gate(inputs(false, false, true, CaptureInitiator::User));
+    require(d.verdict == CaptureVerdict::Deny && !d.send_full && !d.send_crop,
+            "user blocked context denies even when clean");
+}
+
+void test_decision_table_agent() {
+    auto d = decide_capture_gate(inputs(false, false, false, CaptureInitiator::Agent));
+    require(d.verdict == CaptureVerdict::SendBoth, "agent clean sends both");
+    d = decide_capture_gate(inputs(true, false, false, CaptureInitiator::Agent));
+    require(d.verdict == CaptureVerdict::Deny, "agent full-secret denies (no crop-only path)");
+    d = decide_capture_gate(inputs(false, true, false, CaptureInitiator::Agent));
+    require(d.verdict == CaptureVerdict::Deny, "agent crop-secret denies");
+    d = decide_capture_gate(inputs(false, false, true, CaptureInitiator::Agent));
+    require(d.verdict == CaptureVerdict::Deny, "agent blocked context denies");
+}
+
+void test_secret_categories() {
+    require(capture_text_has_secret("-----BEGIN RSA PRIVATE KEY-----"), "secret: private key header");
+    require(capture_text_has_secret("key is nvapi-abcdef1234567890"), "secret: nvapi prefix");
+    require(capture_text_has_secret("ghp_0123456789abcdefghij"), "secret: ghp_ prefix");
+    require(capture_text_has_secret("AKIAIOSFODNN7EXAMPLE"), "secret: AKIA shape");
+    require(capture_text_has_secret("password: hunter2value"), "secret: password assignment");
+    require(capture_text_has_secret("api_key=Ab3dEf6hIjKlMnOpQrStUv"), "secret: api_key assignment");
+    require(capture_text_has_secret("4111 1111 1111 1111"), "secret: luhn-valid card");
+    require(capture_text_has_secret("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"), "secret: jwt");
+    // OCR-split token still caught via the squashed variant.
+    require(capture_text_has_secret("nvapi - abcdef 1234567890"), "secret: space-split token");
+    require(!capture_text_has_secret("4111 1111 1111 1112"), "clean: luhn-invalid card shape");
+    require(!capture_text_has_secret("The quick brown fox jumps over the lazy dog"),
+            "clean: ordinary prose");
+    require(!capture_text_has_secret("password is required to continue"), "clean: password prose");
+    require(!capture_text_has_secret(""), "clean: empty");
+    const auto cats = capture_secret_categories("token: abcdefghijklmnopqrstuvwxyz0123456789ABCD");
+    require(!cats.empty(), "secret: categories reported");
+}
+
+void test_blocked_contexts() {
+    require(capture_context_is_blocked("Checkout - Pay now", "firefox"), "blocked: checkout title");
+    require(capture_context_is_blocked("1Password", "1Password"), "blocked: 1password");
+    require(capture_context_is_blocked("", "bitwarden"), "blocked: class match");
+    require(!capture_context_is_blocked("My Document - Writer", "libreoffice"),
+            "clean: editor window");
+    require(!capture_context_is_blocked("Thoughts - notes app", "notes"),
+            "clean: notes window");
+    require(capture_context_is_blocked("Bank of thoughts - notes", "notes"),
+            "blocked list is substring-based: bank substring also blocks (accepted FP)");
+}
+
+} // namespace
+
+int main() {
+    test_decision_table_user();
+    test_decision_table_agent();
+    test_secret_categories();
+    test_blocked_contexts();
+    std::cout << "CaptureGate tests passed (" << g_checks << " checks)\n";
+    return 0;
+}

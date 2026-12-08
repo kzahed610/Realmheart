@@ -1,0 +1,262 @@
+#include "services/companion/CaptureGate.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <set>
+
+namespace realmheart::services::companion {
+namespace {
+
+std::string lower_ascii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool contains(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+bool is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+bool is_alnum(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0;
+}
+
+// Luhn checksum over a digit string (13..19 digits).
+bool luhn_valid(const std::string& digits) {
+    if (digits.size() < 13 || digits.size() > 19) {
+        return false;
+    }
+    int sum = 0;
+    bool double_it = false;
+    for (std::size_t i = digits.size(); i-- > 0;) {
+        int d = digits[i] - '0';
+        if (double_it) {
+            d *= 2;
+            if (d > 9) {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double_it = !double_it;
+    }
+    return sum % 10 == 0;
+}
+
+bool has_card_shape(const std::string& text) {
+    // Scan for 13..19 consecutive digits allowing single space/dash separators.
+    std::string digits;
+    digits.reserve(20);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (is_digit(c)) {
+            digits += c;
+            if (digits.size() == 19 && luhn_valid(digits)) {
+                return true;
+            }
+            continue;
+        }
+        if ((c == ' ' || c == '-') && !digits.empty() && i + 1 < text.size() && is_digit(text[i + 1])) {
+            continue; // separator inside a candidate run
+        }
+        if (digits.size() >= 13 && luhn_valid(digits)) {
+            return true;
+        }
+        digits.clear();
+    }
+    return digits.size() >= 13 && luhn_valid(digits);
+}
+
+bool has_long_token(const std::string& text) {
+    // High-entropy run: >=40 chars of [A-Za-z0-9+/=_-] spanning >=3 classes.
+    std::size_t run_start = 0;
+    const auto classes_of = [](const std::string& run) {
+        bool upper = false;
+        bool lower = false;
+        bool digit = false;
+        for (char c : run) {
+            if (c >= 'A' && c <= 'Z') {
+                upper = true;
+            } else if (c >= 'a' && c <= 'z') {
+                lower = true;
+            } else if (is_digit(c)) {
+                digit = true;
+            }
+        }
+        return (upper ? 1 : 0) + (lower ? 1 : 0) + (digit ? 1 : 0);
+    };
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        const bool token_char =
+            i < text.size() && (is_alnum(text[i]) || text[i] == '+' || text[i] == '/' ||
+                                text[i] == '=' || text[i] == '_' || text[i] == '-');
+        if (!token_char) {
+            if (i - run_start >= 40 && classes_of(text.substr(run_start, i - run_start)) >= 3) {
+                return true;
+            }
+            run_start = i + 1;
+        }
+    }
+    return false;
+}
+
+std::string squash_whitespace(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (std::isspace(static_cast<unsigned char>(c)) == 0) {
+            out += c;
+        }
+    }
+    return out;
+}
+
+void scan_into(const std::string& text, std::set<std::string>& categories) {
+    const std::string lower = lower_ascii(text);
+    if (contains(lower, "-----begin") && contains(lower, "private key-----")) {
+        categories.insert("private-key");
+    }
+    static constexpr const char* kPrefixes[] = {"nvapi-", "sk-proj-", "sk-ant-", "sk-", "ghp_",
+                                                "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+                                                "aiza", "akia"};
+    for (const char* prefix : kPrefixes) {
+        if (contains(lower, prefix)) {
+            categories.insert("known-token-prefix");
+            break;
+        }
+    }
+    // AKIA-style access key id shape (16 upper/digit after AKIA).
+    for (std::size_t at = lower.find("akia"); at != std::string::npos;
+         at = lower.find("akia", at + 1)) {
+        bool shape = at + 20 <= text.size();
+        for (std::size_t k = at + 4; shape && k < at + 20; ++k) {
+            const char c = text[k];
+            if (!((c >= 'A' && c <= 'Z') || is_digit(c))) {
+                shape = false;
+            }
+        }
+        if (shape) {
+            categories.insert("aws-access-key");
+            break;
+        }
+    }
+    // JWT shape: eyJ....eyJ........
+    if (contains(text, "eyJ")) {
+        std::size_t first = text.find("eyJ");
+        std::size_t second = first == std::string::npos ? std::string::npos
+                                                        : text.find("eyJ", first + 3);
+        std::size_t dot = first == std::string::npos ? std::string::npos
+                                                     : text.find('.', first + 3);
+        if (second != std::string::npos && dot != std::string::npos && dot < second) {
+            categories.insert("jwt");
+        }
+    }
+    // password/secret assignment with a value.
+    static constexpr const char* kAssignKeys[] = {"password", "passwd", "api_key", "apikey",
+                                                  "api-key", "secret", "access_token", "auth_token"};
+    for (const char* key : kAssignKeys) {
+        std::size_t at = lower.find(key);
+        while (at != std::string::npos) {
+            std::size_t p = at + std::strlen(key);
+            while (p < lower.size() && (lower[p] == ' ' || lower[p] == '\t')) {
+                ++p;
+            }
+            if (p < lower.size() && (lower[p] == ':' || lower[p] == '=')) {
+                ++p;
+                while (p < lower.size() && (lower[p] == ' ' || lower[p] == '\t')) {
+                    ++p;
+                }
+                std::size_t value_end = p;
+                while (value_end < lower.size() &&
+                       std::isspace(static_cast<unsigned char>(lower[value_end])) == 0) {
+                    ++value_end;
+                }
+                if (value_end - p >= 4) {
+                    categories.insert("credential-assignment");
+                    break;
+                }
+            }
+            at = lower.find(key, at + 1);
+        }
+    }
+    if (has_card_shape(text)) {
+        categories.insert("card-number");
+    }
+    if (has_long_token(text)) {
+        categories.insert("long-token");
+    }
+}
+
+} // namespace
+
+CaptureGateDecision decide_capture_gate(const CaptureGateInputs& inputs) {
+    CaptureGateDecision decision;
+    if (inputs.blocked_context) {
+        decision.verdict = CaptureVerdict::Deny;
+        decision.needs_user_notice = inputs.initiator == CaptureInitiator::User;
+        decision.reason = "blocked context (payment/sign-in surface): capture never sent";
+        return decision;
+    }
+    const bool any_secret = inputs.full_has_secret || inputs.crop_has_secret;
+    if (inputs.initiator == CaptureInitiator::Agent) {
+        if (any_secret) {
+            decision.verdict = CaptureVerdict::Deny;
+            decision.needs_user_notice = true;
+            decision.reason = "secret detected in agent-requested capture: denied";
+            return decision;
+        }
+        decision.verdict = CaptureVerdict::SendBoth;
+        decision.send_full = true;
+        decision.send_crop = true;
+        decision.reason = "clean (agent capture)";
+        return decision;
+    }
+    // User-initiated: the §6.2 table.
+    if (!inputs.full_has_secret && !inputs.crop_has_secret) {
+        decision.verdict = CaptureVerdict::SendBoth;
+        decision.send_full = true;
+        decision.send_crop = true;
+        decision.reason = "clean";
+    } else if (inputs.full_has_secret && !inputs.crop_has_secret) {
+        decision.verdict = CaptureVerdict::SendCropOnly;
+        decision.send_crop = true;
+        decision.reason = "secret in full frame; crop only";
+    } else {
+        // clean/secret (inconsistent detector) or secret/secret: deny.
+        decision.verdict = CaptureVerdict::Deny;
+        decision.needs_user_notice = true;
+        decision.reason = inputs.full_has_secret ? "secret detected in capture: denied"
+                                                 : "secret in crop only (detector inconsistency): denied";
+    }
+    return decision;
+}
+
+std::vector<std::string> capture_secret_categories(const std::string& text) {
+    std::set<std::string> categories;
+    scan_into(text, categories);
+    scan_into(squash_whitespace(text), categories);
+    return {categories.begin(), categories.end()};
+}
+
+bool capture_text_has_secret(const std::string& text) {
+    return !capture_secret_categories(text).empty();
+}
+
+bool capture_context_is_blocked(const std::string& window_title, const std::string& window_class) {
+    const std::string haystack = lower_ascii(window_title + "\n" + window_class);
+    static constexpr const char* kBlocked[] = {"payment", "checkout", "billing", "bank",
+                                                "1password", "bitwarden", "keepass", "password",
+                                                "sign in", "log in", "wallet"};
+    for (const char* needle : kBlocked) {
+        if (contains(haystack, needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace realmheart::services::companion
