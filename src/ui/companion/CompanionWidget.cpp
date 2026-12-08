@@ -960,6 +960,10 @@ void CompanionController::settle_outstanding_token(const std::string& token, boo
                 // Failed before/without admission: retry once when idle.
                 pending_hidden_.emplace_front(info.text, true);
                 set_subtitle("Hidden message failed; retrying once");
+            } else if (!gateway_reachable_) {
+                // Unreachable failure must not consume the one-retry budget:
+                // hold the retry until reachability returns (pump gate).
+                pending_hidden_.emplace_front(info.text, true);
             } else {
                 set_subtitle("Hidden message failed; dropped");
             }
@@ -1723,6 +1727,11 @@ void CompanionController::bridge_worker_loop() {
                 }
                 case BridgeCommand::Kind::NewSession: {
                     if (bound) {
+                        // Unreachable FIRST: the cancel sweep below marshals
+                        // terminal interruptions that must settle against a
+                        // false mirror (idle FIFO order), never stale-true.
+                        bound = false;
+                        set_reachable(false);
                         if (!admissions.empty()) {
                             const auto snapshot = admissions;
                             for (const auto& entry : snapshot) {

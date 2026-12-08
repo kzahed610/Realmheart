@@ -910,6 +910,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             }
             send_now(effects, text);
             state_ = CompanionState::Thinking;
+        } else if (ack_flush) {
+            Effect dropped_status;
+            dropped_status.kind = EffectKind::SendHeldStatus;
+            dropped_status.text = "Extras dropped (limit 8); " +
+                                  std::to_string(pending_attachments_.size()) +
+                                  " held — send when ready";
+            effects.push_back(std::move(dropped_status));
         }
         return effects;
     }

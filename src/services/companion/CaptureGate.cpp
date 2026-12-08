@@ -63,18 +63,43 @@ bool has_card_shape(const std::string& text) {
             const auto iin_ok = [&](std::size_t len) {
                 const std::string d = run.substr(start, len);
                 const auto prefix2 = [&]() { return std::stoi(d.substr(0, 2)); };
+                const auto maestro_iin = [&]() {
+                    const int p4 = std::stoi(d.substr(0, 4));
+                    if (p4 == 5018 || p4 == 5020 || p4 == 5038 || p4 == 5893 || p4 == 6304 ||
+                        p4 == 6759 || p4 == 6761 || p4 == 6762 || p4 == 6763) {
+                        return true;
+                    }
+                    return d.rfind("676770", 0) == 0 || d.rfind("676774", 0) == 0;
+                };
                 if (len == 13) {
-                    return d[0] == '4';
+                    return d[0] == '4' || maestro_iin();
                 }
                 if (len == 14) {
                     const int p3 = std::stoi(d.substr(0, 3));
                     return d.rfind("36", 0) == 0 || d.rfind("38", 0) == 0 || d.rfind("39", 0) == 0 ||
-                           (p3 >= 300 && p3 <= 305);
+                           (p3 >= 300 && p3 <= 305) || maestro_iin();
                 }
                 if (len == 15) {
-                    return d.rfind("34", 0) == 0 || d.rfind("37", 0) == 0;
+                    return d.rfind("34", 0) == 0 || d.rfind("37", 0) == 0 || maestro_iin();
                 }
-                if (len == 16 || len == 17 || len == 18) {
+                if (len == 17 || len == 18) {
+                    // Schemes with 17/18-digit PANs only (JCB, Diners,
+                    // Discover, Maestro, UnionPay) — no Visa/MC blankets.
+                    const int p2 = prefix2();
+                    const int p4 = std::stoi(d.substr(0, 4));
+                    if (p4 >= 3528 && p4 <= 3589) {
+                        return true; // JCB
+                    }
+                    if (p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39 || p2 == 62) {
+                        return true; // Diners / Discover GN / UnionPay
+                    }
+                    if (maestro_iin()) {
+                        return true;
+                    }
+                    const int p3 = std::stoi(d.substr(0, 3));
+                    return p3 >= 300 && p3 <= 305;
+                }
+                if (len == 16) {
                     if (d[0] == '4' || d[0] == '6') {
                         return true;
                     }

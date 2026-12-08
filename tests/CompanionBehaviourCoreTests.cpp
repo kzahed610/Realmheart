@@ -1113,8 +1113,35 @@ void test_annotation_batch_and_generation() {
         require(find_kind(effects, EffectKind::SendPrompt) == nullptr,
                 "cap: no-held-text ack emits no SendPrompt");
         const Effect* st = find_kind(effects, EffectKind::SendHeldStatus);
-        require(st == nullptr || st->text.find("Sent with") == std::string::npos,
-                "cap: no-held-text ack emits no false Sent status");
+        require(st != nullptr && st->text.find("Extras dropped (limit 8)") != std::string::npos &&
+                    st->text.find("Sent with") == std::string::npos,
+                "cap: no-held-text ack notices extras without claiming Sent");
+    }
+    // Cap drop ack while Thinking: extras noticed, never "Sent".
+    {
+        BehaviourCore core = thinking_core();
+        auto started = mark_started();
+        started.generation = 5;
+        core.handle(started);
+        std::vector<std::string> many;
+        for (int i = 0; i < 10; ++i) {
+            many.push_back("/tmp/d" + std::to_string(i) + ".png");
+        }
+        auto batch = CompanionEvent::annotation_completed_batch(many);
+        batch.generation = 5;
+        core.handle(batch); // holds (pre_size 0 < cap)
+        auto restart = mark_started();
+        restart.generation = 6;
+        core.handle(restart);
+        auto ack = CompanionEvent::annotation_completed_batch({"/tmp/extra2.png"});
+        ack.generation = 6;
+        const auto effects = core.handle(ack);
+        require(find_kind(effects, EffectKind::SendPrompt) == nullptr,
+                "cap: Thinking ack emits no SendPrompt");
+        const Effect* st = find_kind(effects, EffectKind::SendHeldStatus);
+        require(st != nullptr && st->text.find("Extras dropped (limit 8)") != std::string::npos &&
+                    st->text.find("Sent with") == std::string::npos,
+                "cap: Thinking ack notices extras without claiming Sent");
     }
     // Untouched generation across clear: a post-clear mark with a NEW
     // widget generation cannot be completed by the pre-clear flight.
