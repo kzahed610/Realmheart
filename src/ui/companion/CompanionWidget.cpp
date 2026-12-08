@@ -1625,7 +1625,12 @@ void CompanionController::bridge_worker_loop() {
                                               });
     const std::string bedding =
         "System note: messages in this session arrive via the Realmheart companion widget "
-        "surface. Be proactive in this mode: surface updates without waiting to be asked.";
+        "surface. Be proactive in this mode: surface updates without waiting to be asked. "
+        "Use companion_send_hidden for background context (cron prep/follow-up nudges, "
+        "monitoring notes); reply NO_REPLY when a hidden turn needs no attention. When "
+        "creating scheduled work, also send a creation notice via companion_inbox_card "
+        "(what + when). Nudge pattern: a hidden 'prep:' message shortly before a scheduled "
+        "event and a hidden 'followup:' message after it; keep hidden messages short.";
     worker_bridge_.store(&bridge);
     struct OrphanSession {
         std::string id;
