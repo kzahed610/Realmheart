@@ -680,14 +680,20 @@ void CompanionController::start_panel_listener() {
     // probe/unlink/bind sequence.
     const std::string lock_path = path + ".lock";
     const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
-    if (lock_fd < 0 || ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
-        g_warning("companion-panel: socket %s lock busy/unavailable; not binding", path.c_str());
+    if (lock_fd < 0 || ::fchmod(lock_fd, 0600) != 0 || ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        g_warning("companion-panel: socket %s lock unavailable; not binding", path.c_str());
         if (lock_fd >= 0) {
             ::close(lock_fd);
         }
         return;
     }
     panel_lock_fd_ = lock_fd;
+    const auto release_lock = [this]() {
+        if (panel_lock_fd_ >= 0) {
+            ::close(panel_lock_fd_);
+            panel_lock_fd_ = -1;
+        }
+    };
     const auto path_is_live = [&path]() {
         const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) {
@@ -708,6 +714,7 @@ void CompanionController::start_panel_listener() {
         // Another live shell owns this path; do not steal it.
         g_warning("companion-panel: socket %s already owned by a live shell; not binding",
                   path.c_str());
+        release_lock();
         return;
     }
     ::unlink(path.c_str()); // stale socket from a previous shell incarnation
@@ -723,6 +730,7 @@ void CompanionController::start_panel_listener() {
         }
         g_clear_object(&panel_service_);
         g_object_unref(address);
+        release_lock();
         return;
     }
     g_object_unref(address);
@@ -731,6 +739,7 @@ void CompanionController::start_panel_listener() {
         g_socket_service_stop(panel_service_);
         g_clear_object(&panel_service_);
         ::unlink(path.c_str());
+        release_lock();
         return;
     }
     struct stat st {};

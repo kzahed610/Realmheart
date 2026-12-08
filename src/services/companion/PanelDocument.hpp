@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -145,5 +147,16 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root);
 // format/dimensions cannot be determined — callers must fail closed.
 std::optional<std::pair<unsigned int, unsigned int>> probe_panel_image_dimensions(
     const std::vector<std::uint8_t>& bytes);
+
+// Kahn topological layering for diagrams: longest-path layers with cycles
+// broken into one final sink layer (bounded layer count). Pure logic.
+struct PanelDiagramLayout {
+    std::map<std::string, int> layer_of;
+    std::map<int, int> layer_sizes;
+    int layer_count = 1;
+    int max_layer_size = 1;
+};
+
+PanelDiagramLayout panel_diagram_layers(const PanelDiagram& diagram);
 
 } // namespace realmheart::services::companion

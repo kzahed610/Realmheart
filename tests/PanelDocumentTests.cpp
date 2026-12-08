@@ -307,8 +307,8 @@ void test_input_cap_and_link_validator() {
         big += "<p>x</p>";
     }
     const auto doc = parse_panel_html(big);
-    require(doc.blocks.size() > 100000 && doc.blocks.size() < 140000,
-            "input cap: only the first 1 MiB is parsed");
+    require(doc.blocks.size() == 512,
+            "input cap: block budget (512) binds before the 1 MiB input cap");
     require(panel_link_url_allowed("https://example.com"), "validator: https allowed");
     require(panel_link_url_allowed("mailto:a@b.test"), "validator: mailto allowed");
     require(!panel_link_url_allowed("javascript:alert(1)"), "validator: javascript rejected");
@@ -587,6 +587,42 @@ void test_aggregate_budgets_and_quotes() {
             "mermaid: escaped quote does not split statement");
 }
 
+void test_aggregate_budgets_and_layers() {
+    // Repeated mini markdown tables: total block count capped at 512.
+    std::string md;
+    for (int i = 0; i < 5000; ++i) {
+        md += "|a|\n|-|\n";
+    }
+    const auto md_doc = parse_panel_markdown(md);
+    require(md_doc.blocks.size() <= 512, "aggregate: markdown block cap");
+    // Single huge markdown row: retained row respects the 16-cell cap.
+    std::string wide = "|";
+    for (int i = 0; i < 5000; ++i) {
+        wide += "1|";
+    }
+    wide += "\n|---|\n";
+    const auto wide_doc = parse_panel_markdown(wide);
+    require(!wide_doc.blocks.empty() && wide_doc.blocks[0].kind == PanelBlockKind::Table &&
+                !wide_doc.blocks[0].rows.empty() && wide_doc.blocks[0].rows[0].size() <= 16,
+            "aggregate: markdown row cell cap at parse time");
+    // 64-layer chain layers exactly; cycle stays bounded.
+    PanelDiagram chain;
+    for (int i = 0; i < 64; ++i) {
+        chain.nodes.push_back(PanelNode{"n" + std::to_string(i), "n" + std::to_string(i)});
+    }
+    for (int i = 0; i < 63; ++i) {
+        chain.edges.push_back(
+            PanelEdge{"n" + std::to_string(i), "n" + std::to_string(i + 1), ""});
+    }
+    const auto chain_layout = panel_diagram_layers(chain);
+    require(chain_layout.layer_count == 64, "layers: 64-chain");
+    PanelDiagram cyclic;
+    cyclic.nodes = {PanelNode{"a", "a"}, PanelNode{"b", "b"}, PanelNode{"c", "c"}};
+    cyclic.edges = {PanelEdge{"a", "b", ""}, PanelEdge{"b", "a", ""}, PanelEdge{"b", "c", ""}};
+    const auto cyclic_layout = panel_diagram_layers(cyclic);
+    require(cyclic_layout.layer_count <= 3, "layers: cycle sinks bounded");
+}
+
 } // namespace
 
 int main() {
@@ -609,6 +645,7 @@ int main() {
     test_json_document_builder();
     test_builder_caps_and_quotes();
     test_aggregate_budgets_and_quotes();
+    test_aggregate_budgets_and_layers();
     std::cout << "PanelDocument tests passed (" << g_checks << " checks)\n";
     return 0;
 }

@@ -1443,6 +1443,18 @@ std::optional<PanelImage> md_whole_paragraph_image(const std::string& trimmed) {
 // data-URI bytes; excess blocks degrade to their alt text. Path images
 // are additionally deduped/capped at the render sink.
 void enforce_image_budget(PanelDocument& document) {
+    // Drop tables emptied by row/cell truncation below (an empty GtkGrid
+    // per block still costs a widget + anchor at render time).
+    document.blocks.erase(
+        std::remove_if(document.blocks.begin(), document.blocks.end(),
+                       [](const PanelBlock& block) {
+                           return block.kind == PanelBlockKind::Table && block.rows.empty();
+                       }),
+        document.blocks.end());
+    constexpr std::size_t kMaxBlocks = 512;
+    if (document.blocks.size() > kMaxBlocks) {
+        document.blocks.resize(kMaxBlocks);
+    }
     constexpr std::size_t kMaxImages = 32;
     constexpr std::size_t kMaxImageBytesTotal = 8 * 1024 * 1024;
     std::size_t count = 0;
@@ -1663,6 +1675,62 @@ bool panel_link_url_allowed(const std::string& url) {
     return valid_link_url(url);
 }
 
+PanelDiagramLayout panel_diagram_layers(const PanelDiagram& diagram) {
+    PanelDiagramLayout layout;
+    std::map<std::string, std::vector<std::string>> outgoing;
+    std::map<std::string, int> indegree;
+    for (const PanelNode& node : diagram.nodes) {
+        layout.layer_of[node.id] = 0;
+        indegree[node.id] = 0;
+    }
+    for (const PanelEdge& edge : diagram.edges) {
+        if (edge.from == edge.to || layout.layer_of.count(edge.from) == 0 ||
+            layout.layer_of.count(edge.to) == 0) {
+            continue; // self-edges don't affect layering
+        }
+        outgoing[edge.from].push_back(edge.to);
+        indegree[edge.to] += 1;
+    }
+    std::deque<std::string> ready;
+    for (const PanelNode& node : diagram.nodes) {
+        if (indegree[node.id] == 0) {
+            ready.push_back(node.id);
+        }
+    }
+    std::size_t processed = 0;
+    int max_layer = 0;
+    while (!ready.empty()) {
+        const std::string id = ready.front();
+        ready.pop_front();
+        ++processed;
+        max_layer = std::max(max_layer, layout.layer_of[id]);
+        for (const std::string& to : outgoing[id]) {
+            layout.layer_of[to] = std::max(layout.layer_of[to], layout.layer_of[id] + 1);
+            if (--indegree[to] == 0) {
+                ready.push_back(to);
+            }
+        }
+    }
+    if (processed < diagram.nodes.size()) {
+        for (auto& [id, layer] : layout.layer_of) {
+            (void)id;
+            if (indegree[id] > 0) {
+                layer = max_layer + 1;
+            }
+        }
+    }
+    for (const auto& [id, layer] : layout.layer_of) {
+        (void)id;
+        layout.layer_sizes[layer] += 1;
+        layout.layer_count = std::max(layout.layer_count, layer + 1);
+    }
+    for (const auto& [layer, size] : layout.layer_sizes) {
+        (void)layer;
+        layout.max_layer_size = std::max(layout.max_layer_size, size);
+    }
+    return layout;
+}
+
 PanelDocument parse_panel_markdown(const std::string& markdown) {
     PanelDocument document;
     const std::vector<std::string> lines =
@@ -1790,6 +1858,9 @@ PanelDocument parse_panel_markdown(const std::string& markdown) {
             const auto header = split_table_row(trimmed);
             std::vector<std::vector<PanelRun>> row;
             for (const std::string& cell : header) {
+                if (row.size() >= 16) {
+                    break;
+                }
                 row.push_back(md_runs(cell));
             }
             block.rows.push_back(std::move(row));
@@ -1801,6 +1872,9 @@ PanelDocument parse_panel_markdown(const std::string& markdown) {
                 }
                 std::vector<std::vector<PanelRun>> body_row;
                 for (const std::string& cell : split_table_row(next)) {
+                    if (body_row.size() >= 16) {
+                        break;
+                    }
                     body_row.push_back(md_runs(cell));
                 }
                 block.rows.push_back(std::move(body_row));

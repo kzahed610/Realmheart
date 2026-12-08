@@ -28,6 +28,8 @@ using services::companion::PanelChartSeries;
 using services::companion::PanelDiagram;
 using services::companion::PanelEdge;
 using services::companion::PanelNode;
+using services::companion::PanelDiagramLayout;
+using services::companion::panel_diagram_layers;
 using services::companion::PanelRun;
 using services::companion::panel_link_url_allowed;
 
@@ -196,72 +198,6 @@ constexpr long long kMaxImagePixels = 16LL * 1024 * 1024;
 constexpr std::size_t kMaxImageFileBytes = 16 * 1024 * 1024;
 
 // --- chart + diagram drawing (predefined layout; theming is a later pass) ---
-
-struct DiagramLayout {
-    std::map<std::string, int> layer_of;
-    std::map<int, int> layer_sizes;
-    int layer_count = 1;
-    int max_layer_size = 1;
-};
-
-DiagramLayout layout_diagram_layers(const PanelDiagram& diagram) {
-    DiagramLayout layout;
-    std::map<std::string, std::vector<std::string>> outgoing;
-    std::map<std::string, int> indegree;
-    for (const PanelNode& node : diagram.nodes) {
-        layout.layer_of[node.id] = 0;
-        indegree[node.id] = 0;
-    }
-    for (const PanelEdge& edge : diagram.edges) {
-        if (edge.from == edge.to || layout.layer_of.count(edge.from) == 0 ||
-            layout.layer_of.count(edge.to) == 0) {
-            continue; // self-edges don't affect layering
-        }
-        outgoing[edge.from].push_back(edge.to);
-        indegree[edge.to] += 1;
-    }
-    // Kahn topological layering: longest-path layers with cycles broken —
-    // unprocessed (cyclic) remainders land in one final sink layer, so
-    // layer_count stays bounded by the longest acyclic chain + 1.
-    std::deque<std::string> ready;
-    for (const PanelNode& node : diagram.nodes) {
-        if (indegree[node.id] == 0) {
-            ready.push_back(node.id);
-        }
-    }
-    std::size_t processed = 0;
-    int max_layer = 0;
-    while (!ready.empty()) {
-        const std::string id = ready.front();
-        ready.pop_front();
-        ++processed;
-        max_layer = std::max(max_layer, layout.layer_of[id]);
-        for (const std::string& to : outgoing[id]) {
-            layout.layer_of[to] = std::max(layout.layer_of[to], layout.layer_of[id] + 1);
-            if (--indegree[to] == 0) {
-                ready.push_back(to);
-            }
-        }
-    }
-    if (processed < diagram.nodes.size()) {
-        for (auto& [id, layer] : layout.layer_of) {
-            (void)id;
-            if (indegree[id] > 0) {
-                layer = max_layer + 1;
-            }
-        }
-    }
-    for (const auto& [id, layer] : layout.layer_of) {
-        (void)id;
-        layout.layer_sizes[layer] += 1;
-        layout.layer_count = std::max(layout.layer_count, layer + 1);
-    }
-    for (const auto& [layer, size] : layout.layer_sizes) {
-        (void)layer;
-        layout.max_layer_size = std::max(layout.max_layer_size, size);
-    }
-    return layout;
-}
 
 const double kChartPalette[8][4] = {
     {0.45, 0.65, 0.95, 1.0}, {0.95, 0.65, 0.40, 1.0}, {0.55, 0.85, 0.55, 1.0}, {0.85, 0.55, 0.75, 1.0},
@@ -452,7 +388,7 @@ void rounded_rect_path(cairo_t* cr, double x, double y, double w, double h, doub
 void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data) {
     const auto* block = static_cast<const PanelBlock*>(data);
     const PanelDiagram& diagram = block->diagram;
-    const DiagramLayout layout = layout_diagram_layers(diagram);
+    const PanelDiagramLayout layout = panel_diagram_layers(diagram);
     const bool horizontal = diagram.direction == "LR" || diagram.direction == "RL";
     const bool flip_main = diagram.direction == "RL" || diagram.direction == "BT";
     cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -463,10 +399,10 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     // Assign slots per layer deterministically in node order.
     std::map<int, int> next_slot;
     const double row_step = layout.layer_count > 1
-                                ? std::clamp((height - 48.0) / layout.layer_count, 40.0, 92.0)
+                                ? std::clamp((height - 48.0) / layout.layer_count, 18.0, 92.0)
                                 : 92.0;
     const double col_step =
-        std::clamp((width - 48.0) / std::max(1, layout.layer_count), 70.0, 240.0);
+        std::clamp((width - 48.0) / std::max(1, layout.layer_count), 18.0, 240.0);
     for (const PanelNode& node : diagram.nodes) {
         const int layer = layout.layer_of.at(node.id);
         const int slot = next_slot[layer]++;
@@ -763,6 +699,8 @@ void CompanionPanel::build_window() {
     gtk_box_append(GTK_BOX(outer), header);
 
     auto* scrolled = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_AUTOMATIC,
+                                   GTK_POLICY_AUTOMATIC);
     gtk_widget_set_vexpand(scrolled, TRUE);
     text_view_ = GTK_TEXT_VIEW(gtk_text_view_new());
     gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-text");
@@ -950,14 +888,18 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
         gtk_box_append(GTK_BOX(box), title);
     }
-    const DiagramLayout layout = layout_diagram_layers(block.diagram);
+    const PanelDiagramLayout layout = panel_diagram_layers(block.diagram);
     const bool horizontal =
         block.diagram.direction == "LR" || block.diagram.direction == "RL";
-    const int extent = horizontal ? layout.max_layer_size : layout.layer_count;
-    const int height = std::clamp(extent * 92 + 48, 180, 900);
+    // Grow the drawing area with extent (the text view scrolls), so spacing
+    // never needs a floor that pushes deep chains off-canvas.
+    const int height_req = horizontal ? std::clamp(layout.max_layer_size * 92 + 48, 180, 1200)
+                                      : std::clamp(layout.layer_count * 92 + 48, 180, 2400);
+    const int width_req =
+        horizontal ? std::clamp(layout.layer_count * 190 + 48, 640, 2400) : 640;
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
-    gtk_widget_set_size_request(area, 640, height);
+    gtk_widget_set_size_request(area, width_req, height_req);
     auto* owned = new PanelBlock(block);
     g_object_set_data_full(G_OBJECT(area), "realmheart-panel-block", owned,
                            +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
@@ -1043,6 +985,9 @@ void CompanionPanel::render(const PanelDocument& document) {
             break;
         }
         case PanelBlockKind::Table:
+            if (block.rows.empty()) {
+                break; // emptied by budget truncation: no widget cost
+            }
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             insert_child(make_table_widget(block));
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
