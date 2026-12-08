@@ -66,8 +66,13 @@ void test_secret_categories() {
     require(capture_text_has_secret(
                 "key=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
             "secret: glued hex token");
-    require(!capture_text_has_secret("5260181590830166131"),
+    require(!capture_text_has_secret("7877893287921742180"),
             "clean: 19-digit run with no anchored luhn window");
+    require(!capture_text_has_secret("da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            "clean: SHA-1 shaped hex excluded");
+    require(capture_text_has_secret(
+                "token 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"),
+            "secret: uppercase hex token");
     require(!capture_text_has_secret("4111 1111 1111 1112"),
             "clean: luhn-invalid card shape (anchored windows only)");
     // OCR-split token still caught via the squashed variant.

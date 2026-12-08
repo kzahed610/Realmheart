@@ -117,31 +117,21 @@ CompanionEvent CompanionEvent::speech_final(std::string text) {
 }
 
 CompanionEvent CompanionEvent::tts_playback_finished() { return simple(Kind::TtsPlaybackFinished); }
-CompanionEvent CompanionEvent::annotation_mark_started() {
-    CompanionEvent event = simple(Kind::AnnotationMarkStarted);
-    event.generation = 1; // default tag; the widget overwrites with its monotonic counter
-    return event;
-}
+CompanionEvent CompanionEvent::annotation_mark_started() { return simple(Kind::AnnotationMarkStarted); }
 
 CompanionEvent CompanionEvent::annotation_completed(std::string attachment_id) {
     CompanionEvent event = simple(Kind::AnnotationCompleted);
     event.token = std::move(attachment_id);
-    event.generation = 1;
     return event;
 }
 
 CompanionEvent CompanionEvent::annotation_completed_batch(std::vector<std::string> attachment_ids) {
     CompanionEvent event = simple(Kind::AnnotationBatchCompleted);
     event.attachments = std::move(attachment_ids);
-    event.generation = 1;
     return event;
 }
 
-CompanionEvent CompanionEvent::annotation_cancelled() {
-    CompanionEvent event = simple(Kind::AnnotationCancelled);
-    event.generation = 1;
-    return event;
-}
+CompanionEvent CompanionEvent::annotation_cancelled() { return simple(Kind::AnnotationCancelled); }
 
 CompanionEvent CompanionEvent::timeout_fired(TimeoutKind kind, std::uint64_t generation) {
     CompanionEvent event = simple(Kind::TimeoutFired);

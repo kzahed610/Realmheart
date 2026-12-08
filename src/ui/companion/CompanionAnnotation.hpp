@@ -59,6 +59,7 @@ private:
                                    guint /*keycode*/, GdkModifierType /*state*/, gpointer data);
     static gboolean on_hide_timeout(gpointer data);
     static gboolean on_selection_timeout(gpointer data);
+    static void on_map(GtkWidget* /*window*/, gpointer data);
     static void on_destroy(GtkWidget* /*window*/, gpointer data);
 
     GtkApplication* application_ = nullptr;

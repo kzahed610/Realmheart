@@ -136,6 +136,7 @@ PixelRect clamp_rect(const PixelRect& rect, int frame_width, int frame_height) {
 CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
     CaptureServiceOutcome outcome;
     const auto deny = [&](const std::string& reason) {
+        outcome.captured = false;
         outcome.decision = decide_capture_gate(CaptureGateInputs{true, true, false, request.initiator});
         outcome.decision.reason = reason;
         outcome.error = reason;
@@ -188,12 +189,18 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
             write_failed = true;
             return;
         }
-        const std::string path = dir + "/capture-" + stamp + suffix + ".png";
-        if (save_png(pixbuf, path)) {
-            outcome.image_paths.push_back(path);
-        } else {
-            write_failed = true;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const std::string path = dir + "/capture-" + stamp + suffix +
+                                     (attempt == 0 ? "" : "-" + std::to_string(attempt)) + ".png";
+            if (save_png(pixbuf, path)) {
+                outcome.image_paths.push_back(path);
+                return;
+            }
+            if (::access(path.c_str(), F_OK) != 0) {
+                break; // real failure, not a stamp collision: do not retry
+            }
         }
+        write_failed = true;
     };
     if (outcome.decision.send_full) {
         GdkPixbuf* full = pixbuf_from_frame(frame, full_rect);
@@ -218,10 +225,19 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
         }
     }
     if (write_failed) {
+        // Symmetric: any write failure voids the whole outcome (no silent
+        // subset sends). Partial files are unlinked before returning.
         outcome.error = "capture write failed";
-        if (outcome.image_paths.empty() && outcome.override_crop_path.empty()) {
-            outcome.captured = false;
+        for (const std::string& path : outcome.image_paths) {
+            ::unlink(path.c_str());
         }
+        if (!outcome.override_crop_path.empty()) {
+            ::unlink(outcome.override_crop_path.c_str());
+        }
+        outcome.image_paths.clear();
+        outcome.override_crop_path.clear();
+        outcome.override_available = false;
+        outcome.captured = false;
     }
     return outcome;
 }

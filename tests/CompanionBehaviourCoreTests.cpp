@@ -431,9 +431,28 @@ void test_new_session_reflex_flow() {
     require(failed != nullptr && failed->text == "new-session-failed", "failure clip after failed renewal");
 }
 
+
+CompanionEvent mark_started() {
+    auto event = CompanionEvent::annotation_mark_started();
+    event.generation = 1;
+    return event;
+}
+
+CompanionEvent completed(const std::string& id) {
+    auto event = CompanionEvent::annotation_completed(id);
+    event.generation = 1;
+    return event;
+}
+
+CompanionEvent cancelled() {
+    auto event = CompanionEvent::annotation_cancelled();
+    event.generation = 1;
+    return event;
+}
+
 void test_annotation_hold_voice_path() {
     BehaviourCore core = listening_core();
-    core.handle(CompanionEvent::annotation_mark_started());
+    core.handle(mark_started());
     auto effects = core.handle(CompanionEvent::speech_final("explain this"));
     require_state(core, CompanionState::Listening, "held send does not submit yet");
     require(!has(effects, EffectKind::SendPrompt), "send held while marking");
@@ -441,7 +460,7 @@ void test_annotation_hold_voice_path() {
     require(status != nullptr && status->text == "Waiting for you to mark before thinking",
             "held status wording (§5.2)");
 
-    effects = core.handle(CompanionEvent::annotation_completed("att-1"));
+    effects = core.handle(completed("att-1"));
     require_state(core, CompanionState::Thinking, "completed mark releases the held send");
     const Effect* send = find_kind(effects, EffectKind::SendPrompt);
     require(send != nullptr && send->text == "explain this", "held text sent after mark");
@@ -452,20 +471,20 @@ void test_annotation_hold_voice_path() {
 void test_annotation_esc_and_typed_paths() {
     // ESC resolves the hold: send proceeds without the cancelled mark.
     BehaviourCore core = listening_core();
-    core.handle(CompanionEvent::annotation_mark_started());
+    core.handle(mark_started());
     core.handle(CompanionEvent::speech_final("explain this"));
-    auto effects = core.handle(CompanionEvent::annotation_cancelled());
+    auto effects = core.handle(cancelled());
     require_state(core, CompanionState::Thinking, "ESC releases the held send");
     const Effect* send = find_kind(effects, EffectKind::SendPrompt);
     require(send != nullptr && send->attachments.empty(), "ESC sends without the cancelled mark");
 
     // Typed path: submit while marking holds in IdleVisible.
     BehaviourCore typed = visible_core();
-    typed.handle(CompanionEvent::annotation_mark_started());
+    typed.handle(mark_started());
     effects = typed.handle(CompanionEvent::prompt_submit_requested("typed question"));
     require_state(typed, CompanionState::IdleVisible, "typed submit held while marking");
     require(has(effects, EffectKind::SendHeldStatus), "typed hold shows waiting status");
-    effects = typed.handle(CompanionEvent::annotation_completed("att-9"));
+    effects = typed.handle(completed("att-9"));
     require_state(typed, CompanionState::Thinking, "typed hold releases on mark completion");
     send = find_kind(effects, EffectKind::SendPrompt);
     require(send != nullptr && send->attachments.size() == 1 && send->attachments[0] == "att-9",
@@ -473,8 +492,8 @@ void test_annotation_esc_and_typed_paths() {
 
     // Mark completed before any text: attachment waits for the next send.
     BehaviourCore early = listening_core();
-    early.handle(CompanionEvent::annotation_mark_started());
-    early.handle(CompanionEvent::annotation_completed("att-early"));
+    early.handle(mark_started());
+    early.handle(completed("att-early"));
     effects = early.handle(CompanionEvent::speech_final("what is this"));
     send = find_kind(effects, EffectKind::SendPrompt);
     require(send != nullptr && send->attachments.size() == 1 && send->attachments[0] == "att-early",
@@ -644,8 +663,8 @@ void test_annotation_teardown_on_exits() {
     // Mark then mute: the attachment must not ride the next unrelated prompt.
     {
         BehaviourCore core = listening_core();
-        core.handle(CompanionEvent::annotation_mark_started());
-        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(mark_started());
+        core.handle(completed("att-1"));
         core.handle(CompanionEvent::speech_final("mute"));
         const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hi"));
         const Effect* send = find_kind(effects, EffectKind::SendPrompt);
@@ -654,8 +673,8 @@ void test_annotation_teardown_on_exits() {
     // Mark then new-session reflex: no carry-over into the fresh session.
     {
         BehaviourCore core = listening_core();
-        core.handle(CompanionEvent::annotation_mark_started());
-        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(mark_started());
+        core.handle(completed("att-1"));
         core.handle(CompanionEvent::speech_final("make a new session"));
         core.handle(CompanionEvent::session_renewed(true));
         const auto effects = core.handle(CompanionEvent::speech_final("hi"));
@@ -665,7 +684,7 @@ void test_annotation_teardown_on_exits() {
     // Typed hold during Listening cancels the silence clocks (voice-held parity).
     {
         BehaviourCore core = listening_core();
-        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(mark_started());
         const auto effects = core.handle(CompanionEvent::prompt_submit_requested("typed"));
         require_state(core, CompanionState::Listening, "typed hold keeps listening");
         require(has(effects, EffectKind::SendHeldStatus), "typed hold shows waiting status");
@@ -674,8 +693,8 @@ void test_annotation_teardown_on_exits() {
     // Close during Listening discards the pending mark.
     {
         BehaviourCore core = listening_core();
-        core.handle(CompanionEvent::annotation_mark_started());
-        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(mark_started());
+        core.handle(completed("att-1"));
         core.handle(CompanionEvent::user_closed_widget());
         core.handle(CompanionEvent::user_opened_widget());
         const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hi"));
@@ -794,7 +813,7 @@ void test_interim_after_hold_no_rearm() {
     BehaviourCore core = landed();
     const auto wake = core.handle(CompanionEvent::wake_word_detected());
     const std::uint64_t wake_gen = generation_of(wake, TimeoutKind::SilenceAfterWake);
-    core.handle(CompanionEvent::annotation_mark_started());
+    core.handle(mark_started());
     core.handle(CompanionEvent::speech_final("explain this")); // held; timer disarmed
     const auto interim = core.handle(CompanionEvent::speech_interim("still thinking"));
     require(has(interim, EffectKind::ShowSubtitle), "interim subtitle still shown during hold");
@@ -802,7 +821,7 @@ void test_interim_after_hold_no_rearm() {
             "interim does not re-arm a disarmed hold timer");
     core.handle(CompanionEvent::timeout_fired(TimeoutKind::SilenceAfterWake, wake_gen));
     require_state(core, CompanionState::Listening, "post-hold timeout fire cannot abort the hold");
-    const auto flushed = core.handle(CompanionEvent::annotation_completed("att-1"));
+    const auto flushed = core.handle(completed("att-1"));
     require_state(core, CompanionState::Thinking, "held send still flushes after interim");
     const Effect* send = find_kind(flushed, EffectKind::SendPrompt);
     require(send != nullptr && send->text == "explain this", "held text survived the interim");
@@ -811,18 +830,18 @@ void test_interim_after_hold_no_rearm() {
 void test_empty_token_annotation_flushes() {
     {
         BehaviourCore core = listening_core();
-        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(mark_started());
         core.handle(CompanionEvent::speech_final("explain this"));
-        const auto effects = core.handle(CompanionEvent::annotation_completed(""));
+        const auto effects = core.handle(completed(""));
         require_state(core, CompanionState::Thinking, "empty-token completion flushes held voice send");
         const Effect* send = find_kind(effects, EffectKind::SendPrompt);
         require(send != nullptr && send->attachments.empty(), "empty-token completion attaches nothing");
     }
     {
         BehaviourCore core = visible_core();
-        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(mark_started());
         core.handle(CompanionEvent::prompt_submit_requested("typed question"));
-        const auto effects = core.handle(CompanionEvent::annotation_completed(""));
+        const auto effects = core.handle(completed(""));
         require_state(core, CompanionState::Thinking, "empty-token completion flushes held typed send");
         require(has(effects, EffectKind::SendPrompt), "held typed text sent after empty-token completion");
     }
@@ -831,8 +850,8 @@ void test_empty_token_annotation_flushes() {
 void test_annotation_discard_nonvoice_close() {
     {
         BehaviourCore core = visible_core();
-        core.handle(CompanionEvent::annotation_mark_started());
-        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(mark_started());
+        core.handle(completed("att-1"));
         core.handle(CompanionEvent::user_closed_widget());
         core.handle(CompanionEvent::user_opened_widget());
         const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hi"));
@@ -842,8 +861,8 @@ void test_annotation_discard_nonvoice_close() {
     {
         BehaviourCore core = visible_core();
         core.handle(CompanionEvent::prompt_submit_requested("hi"));
-        core.handle(CompanionEvent::annotation_mark_started());
-        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(mark_started());
+        core.handle(completed("att-1"));
         core.handle(CompanionEvent::user_closed_widget());
         core.handle(CompanionEvent::user_opened_widget());
         const auto effects = core.handle(CompanionEvent::prompt_submit_requested("next"));
@@ -859,8 +878,8 @@ void test_nudging_annotation_teardown() {
         BehaviourCore core = visible_core();
         auto submitted = core.handle(CompanionEvent::prompt_submit_requested("hi"));
         const std::string token = token_of(submitted, EffectKind::SendPrompt);
-        core.handle(CompanionEvent::annotation_mark_started());
-        core.handle(CompanionEvent::annotation_completed("att-1"));
+        core.handle(mark_started());
+        core.handle(completed("att-1"));
         core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Fullscreen));
         auto effects = core.handle(CompanionEvent::reply_completed("answer", token));
         const std::string hidden_token = token_of(effects, EffectKind::SendHiddenTurn);
@@ -881,7 +900,7 @@ void test_nudging_annotation_teardown() {
         const std::string token = token_of(submitted, EffectKind::SendPrompt);
         core.handle(CompanionEvent::user_closed_widget());
         core.handle(CompanionEvent::user_opened_widget());
-        core.handle(CompanionEvent::annotation_mark_started());
+        core.handle(mark_started());
         core.handle(CompanionEvent::prompt_submit_requested("typed held"));
         core.handle(CompanionEvent::quiet_context_changed(true, QuietReason::Locked));
         auto effects = core.handle(CompanionEvent::reply_completed("answer", token));
@@ -969,7 +988,7 @@ void test_annotation_batch_and_generation() {
     // Batch completion: held send flushes ONCE carrying every attachment.
     {
         BehaviourCore core = listening_core();
-        auto started = CompanionEvent::annotation_mark_started();
+        auto started = mark_started();
         started.generation = 7;
         core.handle(started);
         core.handle(CompanionEvent::speech_final("explain this"));
@@ -986,7 +1005,7 @@ void test_annotation_batch_and_generation() {
     // Stale generation (previous mark's flight) is dropped.
     {
         BehaviourCore core = listening_core();
-        auto started = CompanionEvent::annotation_mark_started();
+        auto started = mark_started();
         started.generation = 7;
         core.handle(started);
         core.handle(CompanionEvent::speech_final("explain this"));
@@ -1003,10 +1022,44 @@ void test_annotation_batch_and_generation() {
                     send->attachments[0] == "/tmp/fresh.png",
                 "current generation flushes");
     }
+    // Generation 0 completions are rejected outright (untagged callers
+    // resurrect discarded marks).
+    {
+        BehaviourCore core = listening_core();
+        auto started = mark_started();
+        started.generation = 5;
+        core.handle(started);
+        core.handle(CompanionEvent::speech_final("explain this"));
+        auto untagged = CompanionEvent::annotation_completed_batch({"/tmp/nope.png"});
+        auto effects = core.handle(untagged);
+        require(!has(effects, EffectKind::SendPrompt), "gen-0 completion dropped");
+        require_state(core, CompanionState::Listening, "gen-0: hold intact");
+    }
+    // Cap drops are surfaced, and the flush carries only the kept subset.
+    {
+        BehaviourCore core = listening_core();
+        auto started = mark_started();
+        started.generation = 5;
+        core.handle(started);
+        core.handle(CompanionEvent::speech_final("explain this"));
+        std::vector<std::string> many;
+        for (int i = 0; i < 10; ++i) {
+            many.push_back("/tmp/a" + std::to_string(i) + ".png");
+        }
+        auto batch = CompanionEvent::annotation_completed_batch(many);
+        batch.generation = 5;
+        const auto effects = core.handle(batch);
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 8,
+                "cap: flush carries first 8 attachments");
+        const Effect* notice = find_kind(effects, EffectKind::SendHeldStatus);
+        require(notice != nullptr && notice->text.find("dropped") != std::string::npos,
+                "cap: drop surfaced to the user");
+    }
     // Completion after close (annotation state cleared) is dropped.
     {
         BehaviourCore core = visible_core();
-        auto started = CompanionEvent::annotation_mark_started();
+        auto started = mark_started();
         started.generation = 3;
         core.handle(started);
         core.handle(CompanionEvent::user_closed_widget());

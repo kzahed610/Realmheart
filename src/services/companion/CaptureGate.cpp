@@ -56,11 +56,11 @@ bool has_card_shape(const std::string& text) {
     std::vector<std::size_t> group_starts;
     bool seen_separator = false;
     const auto window_match = [&run, &group_starts]() {
-        if (run.size() < 14) {
+        if (run.size() < 13) {
             return false;
         }
         const auto try_windows_at = [&](std::size_t start) {
-            for (std::size_t len : {14u, 15u, 16u, 19u}) {
+            for (std::size_t len : {13u, 14u, 15u, 16u, 17u, 18u, 19u}) {
                 if (start + len <= run.size() && luhn_valid(run.substr(start, len))) {
                     return true;
                 }
@@ -111,16 +111,34 @@ bool has_long_token(const std::string& text) {
         return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     };
     // Any maximal hex subrun >=32 anywhere (key=<hex>, <hex>zz suffixes):
-    // scan independently of token-run boundaries.
+    // scan independently of token-run boundaries. Exact 32/40-char
+    // all-lowercase hex (MD5/SHA-1 shapes from ordinary code OCR) is
+    // excluded: those are ubiquitous benign identifiers.
     std::size_t hex_run = 0;
-    for (char c : text) {
-        if (is_hex(c)) {
-            if (++hex_run >= 32) {
+    std::size_t hex_start = 0;
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        const bool hex_char = i < text.size() && is_hex(text[i]);
+        if (hex_char) {
+            if (hex_run == 0) {
+                hex_start = i;
+            }
+            ++hex_run;
+            continue;
+        }
+        if (hex_run >= 32) {
+            bool all_lower_hex = true;
+            for (std::size_t k = hex_start; k < i; ++k) {
+                if (!((text[k] >= '0' && text[k] <= '9') || (text[k] >= 'a' && text[k] <= 'f'))) {
+                    all_lower_hex = false;
+                    break;
+                }
+            }
+            const bool sha_shape = all_lower_hex && (hex_run == 32 || hex_run == 40);
+            if (!sha_shape) {
                 return true;
             }
-        } else {
-            hex_run = 0;
         }
+        hex_run = 0;
     }
     const auto classes_of = [](const std::string& run) {
         bool upper = false;
@@ -143,13 +161,6 @@ bool has_long_token(const std::string& text) {
                                 text[i] == '=' || text[i] == '_' || text[i] == '-');
         if (!token_char) {
             if (i - run_start >= 40 && classes_of(text.substr(run_start, i - run_start)) >= 3) {
-                return true;
-            }
-            std::size_t hex = run_start;
-            while (hex < i && is_hex(text[hex])) {
-                ++hex;
-            }
-            if (hex - run_start >= 32 && hex == i) {
                 return true;
             }
             run_start = i + 1;

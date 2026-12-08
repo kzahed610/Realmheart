@@ -759,13 +759,17 @@ std::optional<bool> CompanionController::active_window_blocked(
         clients.has_value() && clients->is_array()) {
         for (const JsonValue& window : *clients->as_array()) {
             if (!window.is_object()) {
-                continue;
+                return true; // malformed client entry: fail closed
             }
             const JsonValue* at = window.find("at");
             const JsonValue* size = window.find("size");
             const bool geometry_ok = at != nullptr && size != nullptr && at->is_array() &&
                                      size->is_array() && at->as_array()->size() >= 2 &&
-                                     size->as_array()->size() >= 2;
+                                     size->as_array()->size() >= 2 &&
+                                     (*at->as_array())[0].is_number() &&
+                                     (*at->as_array())[1].is_number() &&
+                                     (*size->as_array())[0].is_number() &&
+                                     (*size->as_array())[1].is_number();
             if (!geometry_ok) {
                 return true; // malformed geometry on a listed window: fail closed
             }
@@ -881,11 +885,13 @@ void CompanionController::clear_override() {
 }
 
 void CompanionController::pump_hidden_queue() {
-    // Self-heal wedged tokens (worker disconnect emits no completions):
-    // entries past their deadline are settled without a completion.
+    // Self-heal wedged EXTERNAL tokens (worker disconnect emits no
+    // completions): expired ext-hidden entries settle without a
+    // completion. User/core tokens never expire here — they settle only
+    // via terminal completions (bridge or synthetic).
     const gint64 now = g_get_monotonic_time();
     for (auto it = outstanding_tokens_.begin(); it != outstanding_tokens_.end();) {
-        if (it->second <= now) {
+        if (it->first.starts_with("ext-hidden-") && it->second <= now) {
             it = outstanding_tokens_.erase(it);
         } else {
             ++it;
@@ -1496,10 +1502,34 @@ void CompanionController::bridge_worker_loop() {
     config.attach_timeout_ms = 20000;
     config.rpc_timeout_ms = 10000;
     std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
+    std::map<std::string, std::vector<std::string>> flight_paths; // token -> capture files
+    const auto unlink_flight_paths = [&](const std::string& token) {
+        const auto it = flight_paths.find(token);
+        if (it == flight_paths.end()) {
+            return;
+        }
+        for (const std::string& path : it->second) {
+            ::unlink(path.c_str());
+        }
+        flight_paths.erase(it);
+    };
+    const auto settle_admissions = [&](const char* reason) {
+        for (const auto& entry : admissions) {
+            marshal_core_event(services::companion::CompanionEvent::reply_completed(
+                reason, entry.first, true));
+            unlink_flight_paths(entry.first);
+        }
+        admissions.clear();
+        flight_paths.clear();
+    };
     services::companion::SessionBridge bridge(std::move(config),
-                                              [this, &admissions](const BridgeEvent& event) {
+                                              [this, &admissions, &unlink_flight_paths](
+                                                  const BridgeEvent& event) {
                                                   if (event.kind == BridgeEvent::Kind::ReplyCompleted) {
                                                       admissions.erase(event.core_token);
+                                                      // Terminal completion: the gateway has
+                                                      // consumed any attachment paths by now.
+                                                      unlink_flight_paths(event.core_token);
                                                   }
                                                   marshal_bridge_event(event);
                                               });
@@ -1585,8 +1615,10 @@ void CompanionController::bridge_worker_loop() {
                     const auto outcome = bridge.submit_prompt(
                         command.core_token, command.text, api_text, command.hidden, attachment_pairs);
                     if (outcome.ok) {
-                        // Gateway ingress consumed the files at submit time:
-                        // captured PNGs must not linger on disk afterwards.
+                        if (!command.attachments.empty()) {
+                            flight_paths[command.core_token] = command.attachments;
+                        }
+                    } else {
                         for (const std::string& path : command.attachments) {
                             ::unlink(path.c_str());
                         }
@@ -1633,7 +1665,7 @@ void CompanionController::bridge_worker_loop() {
                                                bridge.session_generation()});
                         }
                         bound = false;
-                        admissions.clear();
+                        settle_admissions("(session replaced)");
                     }
                     new_session_pending = true;
                     break;
@@ -1651,7 +1683,7 @@ void CompanionController::bridge_worker_loop() {
                         {bridge.session_id(), bridge.session_revision(), bridge.session_generation()});
                 }
                 bound = false;
-                admissions.clear();
+                settle_admissions("(gateway disconnected)");
                 set_reachable(false);
             }
         } else if (!bridge_stop_) {
@@ -1683,6 +1715,13 @@ void CompanionController::bridge_worker_loop() {
         g_warning("companion-worker: %zu orphaned session(s) retained at exit (delete pending)",
                   orphans.size());
     }
+    for (auto& [token, paths] : flight_paths) {
+        (void)token;
+        for (const std::string& path : paths) {
+            ::unlink(path.c_str());
+        }
+    }
+    flight_paths.clear();
     worker_bridge_.store(nullptr);
     bridge.disconnect();
 }

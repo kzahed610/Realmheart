@@ -79,6 +79,7 @@ void CompanionAnnotation::build_window() {
     gtk_widget_add_controller(window_, keys);
 
     g_signal_connect(window_, "destroy", G_CALLBACK(on_destroy), this);
+    g_signal_connect(window_, "map", G_CALLBACK(on_map), this);
     region_mode_ = -1;
     region_w_ = 0;
     region_h_ = 0;
@@ -172,7 +173,7 @@ void CompanionAnnotation::hide() {
 }
 
 void CompanionAnnotation::apply_input_region_now() {
-    if (window_ == nullptr || !gtk_widget_get_mapped(window_)) {
+    if (window_ == nullptr) {
         return;
     }
     const int mode = selecting_ ? 1 : 0;
@@ -196,6 +197,10 @@ void CompanionAnnotation::apply_input_region_now() {
     // Passive mode: empty region = fully click-through.
     gdk_surface_set_input_region(surface, region);
     cairo_region_destroy(region);
+}
+
+void CompanionAnnotation::on_map(GtkWidget* /*window*/, gpointer data) {
+    static_cast<CompanionAnnotation*>(data)->apply_input_region_now();
 }
 
 gboolean CompanionAnnotation::on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data) {
