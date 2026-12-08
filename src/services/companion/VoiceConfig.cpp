@@ -2,7 +2,9 @@
 
 #include "services/companion/GatewayProtocol.hpp"
 
+#include <fcntl.h>
 #include <fstream>
+#include <unistd.h>
 #include <utility>
 
 namespace realmheart::services::companion {
@@ -233,11 +235,25 @@ bool VoiceConfig::save_to(const std::filesystem::path& path, std::string& error)
             return false;
         }
     }
+    {
+        const int fd = ::open(tmp.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            ::fsync(fd);
+            ::close(fd);
+        }
+    }
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         error = "cannot install voice config: " + path.string();
         std::filesystem::remove(tmp, ec);
         return false;
+    }
+    {
+        const int dir_fd = ::open(path.parent_path().string().c_str(), O_RDONLY);
+        if (dir_fd >= 0) {
+            ::fsync(dir_fd);
+            ::close(dir_fd);
+        }
     }
     return true;
 }

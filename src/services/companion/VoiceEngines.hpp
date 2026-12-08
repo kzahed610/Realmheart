@@ -42,6 +42,11 @@ using HttpPoster = std::function<std::optional<std::string>(
 [[nodiscard]] CommandRunner default_command_runner(int deadline_ms = 120000);
 [[nodiscard]] HttpPoster default_http_poster();
 
+// Shared endpoint validation (scheme/host/port/no-userinfo/no-control-or-
+// space in the decoded path): used by configure-time checks, status
+// readiness, and the HTTP client itself so the standards cannot diverge.
+[[nodiscard]] bool voice_endpoint_valid(const std::string& url);
+
 // Split a command template on whitespace and substitute {key} placeholders.
 // Returns nullopt on an unknown placeholder or a placeholder whose value is
 // empty (a missing value must never silently shift argv), and a leading "~/"

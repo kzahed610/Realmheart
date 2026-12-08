@@ -63,8 +63,13 @@ int main() {
             models / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
         touch(dir / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
               std::string(2 * 1024 * 1024, 'e'));
-        touch(dir / "tokens.txt", "tokens");
-        touch(dir / "keywords.txt", "keywords");
+        touch(dir / "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+              std::string(128 * 1024, 'd'));
+        touch(dir / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+              std::string(128 * 1024, 'j'));
+        touch(dir / "bpe.model", std::string(4096, 'b'));
+        touch(dir / "tokens.txt", "tokens-list-here");
+        touch(dir / "keywords.txt", "keywords-list");
         require(wake_model_ready(models), "wake ready probe true");
         const auto result = pull_wake_model(models, writing_fetcher("unused"), {});
         require(result.ok, "wake pull short-circuits when present");
@@ -130,9 +135,9 @@ int main() {
     {
         VoiceEngineConfig config;
         const fs::path base = root / "linnet";
-        touch(base / "hermes_adapter.py");
-        touch(base / "models/linnet-en-35m.fp16.safetensors");
-        touch(base / "models/tokenizer.model");
+        touch(base / "hermes_adapter.py", "adapter-script-content");
+        touch(base / "models/linnet-en-35m.fp16.safetensors", std::string(2 * 1024 * 1024, 'm'));
+        touch(base / "models/tokenizer.model", "tokenizer-content");
         config.local_model_path = (base / "hermes_adapter.py").string();
         const auto ok_result = probe_linnet_tts(config);
         require(ok_result.ok, "linnet complete probe ok: " + ok_result.error);

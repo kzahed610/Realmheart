@@ -1,6 +1,7 @@
 #include "services/companion/VoiceSetup.hpp"
 
 #include <gio/gio.h>
+#include <unistd.h>
 
 #include <fstream>
 #include <sstream>
@@ -71,14 +72,15 @@ constexpr const char* kSttBinaryName = "parakeet-cli";
 }
 
 [[nodiscard]] bool dir_has_suffix_file(const std::filesystem::path& dir,
-                                       const std::string& suffix) {
+                                       const std::string& suffix,
+                                       std::uintmax_t min_bytes = 1) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) {
         return false;
     }
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const std::string name = entry.path().filename().string();
-        if (probe_file(entry.path(), 1) && name.size() >= suffix.size() &&
+        if (probe_file(entry.path(), min_bytes) && name.size() >= suffix.size() &&
             name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
             return true;
         }
@@ -121,10 +123,12 @@ constexpr const char* kSttBinaryName = "parakeet-cli";
         return false;
     }
     std::error_code ec;
-    std::filesystem::create_directories(dest.parent_path(), ec);
-    if (ec) {
-        error = "cannot create download dir: " + dest.parent_path().string();
-        return false;
+    if (!dest.parent_path().empty()) {
+        std::filesystem::create_directories(dest.parent_path(), ec);
+        if (ec) {
+            error = "cannot create download dir: " + dest.parent_path().string();
+            return false;
+        }
     }
     const std::filesystem::path part = dest.string() + ".part";
     if (!fetcher(url, part.string(), deadline_seconds, max_bytes, error)) {
@@ -224,23 +228,33 @@ VoiceExtractor default_voice_extractor(const std::atomic<bool>* cancelled) {
 }
 
 bool wake_model_ready_at(const std::filesystem::path& model_dir) {
-    if (!probe_file(model_dir / "tokens.txt", 1) ||
-        !probe_file(model_dir / "keywords.txt", 1)) {
+    if (!probe_file(model_dir / "tokens.txt", 16) ||
+        !probe_file(model_dir / "keywords.txt", 16) ||
+        !probe_file(model_dir / "bpe.model", 1024)) {
         return false;
     }
     std::error_code ec;
     if (!std::filesystem::is_directory(model_dir, ec)) {
         return false;
     }
+    bool encoder = false;
+    bool decoder = false;
+    bool joiner = false;
     for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
         const std::string name = entry.path().filename().string();
-        if (name.rfind("encoder", 0) == 0 &&
-            name.size() > 5 && name.compare(name.size() - 5, 5, ".onnx") == 0 &&
-            probe_file(entry.path(), 1024 * 1024)) {
-            return true;
+        const bool onnx = name.size() > 5 && name.compare(name.size() - 5, 5, ".onnx") == 0;
+        if (!onnx) {
+            continue;
+        }
+        if (name.rfind("encoder", 0) == 0 && probe_file(entry.path(), 1024 * 1024)) {
+            encoder = true;
+        } else if (name.rfind("decoder", 0) == 0 && probe_file(entry.path(), 64 * 1024)) {
+            decoder = true;
+        } else if (name.rfind("joiner", 0) == 0 && probe_file(entry.path(), 64 * 1024)) {
+            joiner = true;
         }
     }
-    return false;
+    return encoder && decoder && joiner;
 }
 
 bool wake_model_ready(const std::filesystem::path& models_dir) {
@@ -313,9 +327,15 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
         if (cancelled_now(cancelled)) {
             return setup_cancelled("stt");
         }
-        const bool arm = host_arch().rfind("aarch64", 0) == 0;
-        const char* url = arm ? kSttRuntimeUrlArm : kSttRuntimeUrlX64;
-        const char* digest = arm ? kSttRuntimeSha256Arm : kSttRuntimeSha256X64;
+        const std::string arch = host_arch();
+        const bool is_x64 = arch == "x86_64" || arch == "amd64";
+        const bool is_arm = arch == "aarch64" || arch == "arm64";
+        if (!is_x64 && !is_arm) {
+            return setup_error("stt", "unsupported architecture for parakeet runtime: " +
+                                          (arch.empty() ? std::string("<unknown>") : arch));
+        }
+        const char* url = is_arm ? kSttRuntimeUrlArm : kSttRuntimeUrlX64;
+        const char* digest = is_arm ? kSttRuntimeSha256Arm : kSttRuntimeSha256X64;
         const std::filesystem::path archive = models_dir / "stt-runtime.tar.gz";
         if (!fetch_verified(url, archive, digest, 256ull * 1024 * 1024, 900, fetcher,
                             cancelled, error)) {
@@ -369,9 +389,9 @@ VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
     for (const auto& adapter : candidates) {
         const std::filesystem::path base = adapter.parent_path();
         const std::filesystem::path models = base / "models";
-        const bool adapter_ok = probe_file(adapter, 1);
-        const bool model_ok = dir_has_suffix_file(models, ".safetensors");
-        const bool tokenizer_ok = probe_file(models / "tokenizer.model", 1);
+        const bool adapter_ok = probe_file(adapter, 16);
+        const bool model_ok = dir_has_suffix_file(models, ".safetensors", 1024 * 1024);
+        const bool tokenizer_ok = probe_file(models / "tokenizer.model", 16);
         if (adapter_ok && model_ok && tokenizer_ok) {
             return setup_ok("tts", "linnet install complete", adapter);
         }
@@ -441,7 +461,7 @@ bool stt_binary_ready(const std::string& command_template) {
         return false;
     }
     if (program.find('/') != std::string::npos) {
-        return probe_file(program, 1);
+        return probe_file(program, 1) && access(program.c_str(), X_OK) == 0;
     }
     return core::find_in_path(program).has_value();
 }

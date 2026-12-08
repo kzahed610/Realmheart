@@ -5,6 +5,7 @@
 #include <gio/gio.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -313,6 +314,17 @@ struct ParsedUrl {
     std::string path = "/";
 };
 
+// Decoded path/query must never carry controls or spaces into a request
+// line (GUri percent-decodes %0d%0a/%20 into literal bytes).
+[[nodiscard]] bool path_safe(const std::string& value) {
+    for (const unsigned char ch : value) {
+        if (ch <= 0x20 || ch == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] std::optional<ParsedUrl> parse_url(const std::string& url) {
     if (contains_control_chars(url)) {
         return std::nullopt;
@@ -352,7 +364,15 @@ struct ParsedUrl {
     }
     const char* path = g_uri_get_path(uri);
     out.path = path != nullptr && path[0] != '\0' ? path : "/";
+    if (!path_safe(out.path)) {
+        g_uri_unref(uri);
+        return std::nullopt;
+    }
     if (const char* query = g_uri_get_query(uri); query != nullptr) {
+        if (!path_safe(query)) {
+            g_uri_unref(uri);
+            return std::nullopt;
+        }
         out.path += "?";
         out.path += query;
     }
@@ -368,22 +388,64 @@ struct ParsedUrl {
         if (eol == std::string::npos) {
             return std::nullopt;
         }
-        const std::string size_text = body.substr(pos, eol - pos);
-        char* end = nullptr;
-        const long chunk = std::strtol(size_text.c_str(), &end, 16);
-        if (end == size_text.c_str() || chunk < 0) {
+        const std::string size_line = body.substr(pos, eol - pos);
+        const std::string size_hex = size_line.substr(0, size_line.find(';'));
+        if (size_hex.empty()) {
             return std::nullopt;
         }
+        for (const char ch : size_hex) {
+            if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+                return std::nullopt;
+            }
+        }
+        const long chunk = std::strtol(size_hex.c_str(), nullptr, 16);
         const std::size_t start = eol + 2;
         if (chunk == 0) {
-            return out;
+            // Optional trailers, terminated by an empty line.
+            std::size_t tpos = start;
+            while (true) {
+                const std::size_t teol = body.find("\r\n", tpos);
+                if (teol == std::string::npos) {
+                    return std::nullopt;
+                }
+                if (teol == tpos) {
+                    return out;
+                }
+                tpos = teol + 2;
+            }
         }
-        if (start + static_cast<std::size_t>(chunk) + 2 > body.size()) {
+        if (start + static_cast<std::size_t>(chunk) + 2 > body.size() ||
+            body.compare(start + static_cast<std::size_t>(chunk), 2, "\r\n") != 0) {
             return std::nullopt;
         }
         out.append(body, start, static_cast<std::size_t>(chunk));
         pos = start + static_cast<std::size_t>(chunk) + 2;
     }
+}
+
+[[nodiscard]] std::optional<std::size_t> content_length_of(const std::string& head) {
+    std::istringstream lines(head);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::string lowered = line;
+        for (char& ch : lowered) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        const std::string prefix = "content-length:";
+        if (lowered.rfind(prefix, 0) == 0) {
+            const std::string value = core::trim(line.substr(prefix.size()));
+            if (value.empty()) {
+                return std::nullopt;
+            }
+            for (const char ch : value) {
+                if (!std::isdigit(static_cast<unsigned char>(ch))) {
+                    return std::nullopt;
+                }
+            }
+            return static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
+        }
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] bool header_is_chunked(const std::string& head) {
@@ -483,8 +545,14 @@ struct ParsedUrl {
         stream = G_IO_STREAM(tls);
     }
     std::ostringstream request;
+    const bool default_port =
+        (!parsed->tls && parsed->port == 80) || (parsed->tls && parsed->port == 443);
+    const std::string host_header =
+        (parsed->host.find(':') != std::string::npos ? "[" + parsed->host + "]"
+                                                     : parsed->host) +
+        (default_port ? std::string{} : ":" + std::to_string(parsed->port));
     request << "POST " << parsed->path << " HTTP/1.1\r\n"
-            << "Host: " << parsed->host << "\r\n"
+            << "Host: " << host_header << "\r\n"
             << "Content-Length: " << body.size() << "\r\n"
             << "Connection: close\r\n";
     for (const auto& [name, value] : headers) {
@@ -560,6 +628,10 @@ struct ParsedUrl {
             return finish(std::nullopt);
         }
         payload = *decoded;
+    } else if (const std::optional<std::size_t> expected = content_length_of(head);
+               expected.has_value() && payload.size() != *expected) {
+        error = "truncated response: content-length mismatch";
+        return finish(std::nullopt);
     }
     if (status < 200 || status >= 300) {
         error = "http " + std::to_string(status) + ": " + payload.substr(0, 200);
@@ -569,6 +641,10 @@ struct ParsedUrl {
 }
 
 } // namespace
+
+bool voice_endpoint_valid(const std::string& url) {
+    return parse_url(url).has_value();
+}
 
 CommandRunner default_command_runner(int deadline_ms) {
     return [deadline_ms](const std::vector<std::string>& argv) {
