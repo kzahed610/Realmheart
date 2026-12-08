@@ -4,6 +4,7 @@
 #include "services/companion/CaptureService.hpp"
 #include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
+#include "services/companion/VoiceConfig.hpp"
 #include "ui/companion/CompanionAnnotation.hpp"
 #include "ui/companion/CompanionPanel.hpp"
 
@@ -182,6 +183,12 @@ private:
     };
     std::map<std::string, OutstandingInfo> outstanding_tokens_;
     bool gateway_reachable_ = false;
+    services::companion::VoiceConfig voice_config_;
+    bool voice_config_loaded_ = false;
+    std::thread voice_setup_thread_;
+    std::atomic<bool> voice_setup_running_{false};
+    std::string last_voice_setup_;
+    services::companion::VoiceConfig& voice_config();
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;
     std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)

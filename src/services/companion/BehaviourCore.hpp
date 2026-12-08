@@ -123,6 +123,7 @@ struct CompanionEvent {
         CompactionCountObserved, // count field
         SessionRenewed,          // flag: success
         InboxCardDismissed,      // token: notice id
+        VoiceSetupFinished,      // token: engine kind; flag: ok; text: detail
         UserRequestedNewSession, // UI button: cancel current turn state, start fresh
     };
 
@@ -156,6 +157,7 @@ struct CompanionEvent {
                                            NoticeSource source, Urgency urgency);
     static CompanionEvent telemetry_notice(std::string notice_id, std::string summary,
                                            bool should_surface);
+    static CompanionEvent voice_setup_finished(std::string engine, bool ok, std::string detail);
     static CompanionEvent quiet_context_changed(bool active, QuietReason reason);
     static CompanionEvent wake_word_detected();
     static CompanionEvent speech_interim(std::string text);

@@ -1,6 +1,7 @@
 #include "ui/companion/CompanionWidget.hpp"
 
 #include "ui/LayerSurface.hpp"
+#include "services/companion/VoiceSetup.hpp"
 #include "ui/sidebar/VerticalRevealClip.hpp"
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
@@ -119,6 +120,9 @@ CompanionController::~CompanionController() {
     annotation_.reset();
     panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
+    if (voice_setup_thread_.joinable()) {
+        voice_setup_thread_.join();
+    }
     {
         std::lock_guard<std::mutex> lock(marshaled_mutex_);
         for (auto& call : marshaled_calls_) {
@@ -1251,6 +1255,19 @@ void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* re
     delete state;
 }
 
+services::companion::VoiceConfig& CompanionController::voice_config() {
+    if (!voice_config_loaded_) {
+        voice_config_loaded_ = true;
+        std::string error;
+        if (!voice_config_.load_from(services::companion::companion_voice_config_path(),
+                                     error)) {
+            g_warning("companion voice config: %s (using suggested defaults)", error.c_str());
+            voice_config_ = services::companion::VoiceConfig::suggested_defaults();
+        }
+    }
+    return voice_config_;
+}
+
 std::string CompanionController::dispatch_panel_payload(const std::string& line) {
     using services::companion::JsonValue;
     const auto parsed = JsonValue::parse(line);
@@ -1298,6 +1315,107 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         pending_hidden_.emplace_back(text, false);
         pump_hidden_queue();
         return "hidden message queued";
+    }
+    if (tool == "voice_status") {
+        using namespace services::companion;
+        VoiceConfig& config = voice_config();
+        const auto linnet = probe_linnet_tts(config.tts);
+        JsonValue::Object root;
+        const auto engine_json = [](const VoiceEngineConfig& engine, bool ready,
+                                    const std::string& ready_detail) {
+            JsonValue::Object obj;
+            obj.emplace_back("backend", JsonValue(std::string(voice_backend_name(engine.backend))));
+            obj.emplace_back("ready", JsonValue(ready));
+            obj.emplace_back("detail", JsonValue(ready_detail));
+            if (engine.backend == VoiceBackend::Cloud) {
+                obj.emplace_back("endpoint", JsonValue(engine.cloud_endpoint));
+                obj.emplace_back("cloud_model", JsonValue(engine.cloud_model));
+            } else {
+                obj.emplace_back("command", JsonValue(engine.local_command));
+                obj.emplace_back("model", JsonValue(engine.local_model_path));
+            }
+            return JsonValue(std::move(obj));
+        };
+        const bool wake_ready = wake_model_ready(
+            companion_voice_models_dir(VoiceEngineKind::Wake));
+        const bool stt_ready = stt_binary_ready(config.stt.local_command);
+        root.emplace_back("wake", engine_json(config.wake, wake_ready,
+                                              config.wake.phrase));
+        root.emplace_back("stt", engine_json(
+                                     config.stt, stt_ready,
+                                     stt_ready ? "stt binary/config present" : "not probed ready"));
+        root.emplace_back("tts", engine_json(config.tts, linnet.ok,
+                                             linnet.ok ? linnet.detail : linnet.error));
+        root.emplace_back("last_setup", JsonValue(last_voice_setup_));
+        root.emplace_back("setup_running", JsonValue(voice_setup_running_.load()));
+        return JsonValue(std::move(root)).dump();
+    }
+    if (tool == "voice_configure") {
+        using namespace services::companion;
+        VoiceEngineKind kind = VoiceEngineKind::Stt;
+        if (!parse_voice_engine(str_field("engine"), kind)) {
+            return "Error: voice_configure needs engine (wake|stt|tts)";
+        }
+        VoiceConfig& config = voice_config();
+        VoiceEngineConfig& engine = config.for_kind(kind);
+        const auto present = [&](const char* key) { return parsed->find(key) != nullptr; };
+        if (present("backend")) {
+            VoiceBackend backend = engine.backend;
+            if (!parse_voice_backend(str_field("backend"), backend)) {
+                return "Error: backend must be local or cloud";
+            }
+            engine.backend = backend;
+        }
+        if (present("command")) {
+            engine.local_command = str_field("command");
+        }
+        if (present("model")) {
+            engine.local_model_path = str_field("model");
+        }
+        if (present("voice")) {
+            engine.voice = str_field("voice");
+        }
+        if (present("phrase")) {
+            engine.phrase = str_field("phrase");
+        }
+        if (present("endpoint")) {
+            engine.cloud_endpoint = str_field("endpoint");
+        }
+        if (present("cloud_model")) {
+            engine.cloud_model = str_field("cloud_model");
+        }
+        if (present("api_key_env")) {
+            engine.cloud_api_key_env = str_field("api_key_env");
+        }
+        std::string error;
+        if (!config.save_to(companion_voice_config_path(), error)) {
+            return "Error: cannot save voice config: " + error;
+        }
+        return "voice " + std::string(voice_engine_name(kind)) + " backend=" +
+               voice_backend_name(engine.backend) + " (saved)";
+    }
+    if (tool == "voice_setup") {
+        using namespace services::companion;
+        VoiceEngineKind kind = VoiceEngineKind::Stt;
+        if (!parse_voice_engine(str_field("engine"), kind)) {
+            return "Error: voice_setup needs engine (wake|stt|tts)";
+        }
+        if (voice_setup_running_.load()) {
+            return "voice setup already running";
+        }
+        if (voice_setup_thread_.joinable()) {
+            voice_setup_thread_.join();
+        }
+        const VoiceConfig snapshot = voice_config();
+        voice_setup_running_.store(true);
+        voice_setup_thread_ = std::thread([this, kind, snapshot]() {
+            const VoiceSetupResult result = setup_engine(kind, snapshot);
+            voice_setup_running_.store(false);
+            marshal_core_event(services::companion::CompanionEvent::voice_setup_finished(
+                result.engine, result.ok, result.ok ? result.detail : result.error));
+        });
+        return "voice setup started for " + std::string(voice_engine_name(kind)) +
+               "; poll companion_voice_status for the result";
     }
     if (tool == "alert") {
         std::string id = str_field("id");
@@ -1553,6 +1671,9 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
     // bridge-event path never sees them).
     if (event.kind == services::companion::CompanionEvent::Kind::ReplyCompleted) {
         self->settle_outstanding_token(event.token, true, event.not_admitted);
+    }
+    if (event.kind == services::companion::CompanionEvent::Kind::VoiceSetupFinished) {
+        self->last_voice_setup_ = event.token + (event.flag ? " ok: " : " failed: ") + event.text;
     }
     self->fire_core(event);
     return G_SOURCE_REMOVE;

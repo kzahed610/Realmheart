@@ -97,6 +97,15 @@ CompanionEvent CompanionEvent::telemetry_notice(std::string notice_id, std::stri
     return event;
 }
 
+CompanionEvent CompanionEvent::voice_setup_finished(std::string engine, bool ok,
+                                                    std::string detail) {
+    CompanionEvent event = simple(Kind::VoiceSetupFinished);
+    event.token = std::move(engine);
+    event.flag = ok;
+    event.text = std::move(detail);
+    return event;
+}
+
 CompanionEvent CompanionEvent::quiet_context_changed(bool active, QuietReason reason) {
     CompanionEvent event = simple(Kind::QuietContextChanged);
     event.flag = active;
@@ -772,6 +781,15 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         if (event.flag) {
             queue_or_present_card(effects, event.token, event.text, Urgency::Normal);
         }
+        return effects;
+    }
+
+    if (event.kind == CompanionEvent::Kind::VoiceSetupFinished) {
+        // Setup outcomes are surfaced as a plain subtitle, never a state change.
+        Effect note;
+        note.kind = EffectKind::ShowSubtitle;
+        note.text = event.text;
+        effects.push_back(std::move(note));
         return effects;
     }
 

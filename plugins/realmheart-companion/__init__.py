@@ -182,6 +182,42 @@ _DOCUMENT_SCHEMA = {
 }
 
 
+def _companion_voice_status(args: dict, **_) -> str:
+    reply = _send({"tool": "voice_status"})
+    if isinstance(reply, dict) and "error" in reply:
+        return f"Error: {reply['error']}"
+    return json.dumps(reply.get("result", {}))
+
+
+def _companion_voice_configure(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        return "Error: companion_voice_configure needs an object"
+    engine = args.get("engine")
+    if engine not in ("wake", "stt", "tts"):
+        return "Error: companion_voice_configure needs engine (wake|stt|tts)"
+    payload = {"tool": "voice_configure", "engine": engine}
+    for key in ("backend", "command", "model", "voice", "phrase", "endpoint",
+                "cloud_model", "api_key_env"):
+        if key in args:
+            payload[key] = args[key]
+    reply = _send(payload)
+    if isinstance(reply, dict) and "error" in reply:
+        return f"Error: {reply['error']}"
+    return str(reply.get("result", "voice configured"))
+
+
+def _companion_voice_setup(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        return "Error: companion_voice_setup needs an object"
+    engine = args.get("engine")
+    if engine not in ("wake", "stt", "tts"):
+        return "Error: companion_voice_setup needs engine (wake|stt|tts)"
+    reply = _send({"tool": "voice_setup", "engine": engine})
+    if isinstance(reply, dict) and "error" in reply:
+        return f"Error: {reply['error']}"
+    return str(reply.get("result", "voice setup started"))
+
+
 def register(ctx) -> None:
     ctx.register_tool(
         name="companion_show_panel",
@@ -305,6 +341,74 @@ def register(ctx) -> None:
                     },
                 },
                 "required": ["summary"],
+            },
+        },
+    )
+    ctx.register_tool(
+        name="companion_voice_status",
+        toolset="realmheart_companion",
+        handler=_companion_voice_status,
+        description=(
+            "Report the companion widget's voice engine configuration and readiness: per-engine "
+            "backend (local/cloud), endpoint/model or command/model, readiness probes (wake model "
+            "files, STT binary, Linnet install), and the last setup outcome. Local engines are "
+            "suggested defaults; cloud is used only when configured."
+        ),
+        schema={
+            "name": "companion_voice_status",
+            "description": "Get voice engine status from the companion widget.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    )
+    ctx.register_tool(
+        name="companion_voice_configure",
+        toolset="realmheart_companion",
+        handler=_companion_voice_configure,
+        description=(
+            "Switch or configure a voice engine (wake|stt|tts) backend (local|cloud) at any time. "
+            "Cloud engines take endpoint + cloud_model + api_key_env (environment variable NAME "
+            "only, never the key itself). Local engines take a command template and model path. "
+            "Wake phrase is plain text, no retraining."
+        ),
+        schema={
+            "name": "companion_voice_configure",
+            "description": "Configure a voice engine backend.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "engine": {"type": "string", "enum": ["wake", "stt", "tts"]},
+                    "backend": {"type": "string", "enum": ["local", "cloud"]},
+                    "command": {"type": "string", "description": "Local command template."},
+                    "model": {"type": "string", "description": "Local model path (for TTS: adapter script path)."},
+                    "voice": {"type": "string"},
+                    "phrase": {"type": "string", "description": "Wake phrase."},
+                    "endpoint": {"type": "string", "description": "Cloud endpoint URL."},
+                    "cloud_model": {"type": "string"},
+                    "api_key_env": {"type": "string", "description": "Env var holding the API key."},
+                },
+                "required": ["engine"],
+            },
+        },
+    )
+    ctx.register_tool(
+        name="companion_voice_setup",
+        toolset="realmheart_companion",
+        handler=_companion_voice_setup,
+        description=(
+            "Pull and install the suggested local voice stack for an engine (wake: Sherpa-ONNX KWS "
+            "model, sha256-verified; stt: transcribe.cpp runtime + Parakeet 110M GGUF; tts: verifies "
+            "the Linnet install). Runs in the background on the widget; poll companion_voice_status "
+            "for the outcome. Setup failures are reported back via status, never hidden."
+        ),
+        schema={
+            "name": "companion_voice_setup",
+            "description": "Download/setup the suggested local voice engine.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "engine": {"type": "string", "enum": ["wake", "stt", "tts"]},
+                },
+                "required": ["engine"],
             },
         },
     )

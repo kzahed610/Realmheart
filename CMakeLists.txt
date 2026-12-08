@@ -331,6 +331,9 @@ add_library(realmheart_ui STATIC
     src/services/companion/GatewayProtocol.cpp
     src/services/companion/PanelDocument.cpp
     src/services/companion/SessionBridge.cpp
+    src/services/companion/VoiceConfig.cpp
+    src/services/companion/VoiceEngines.cpp
+    src/services/companion/VoiceSetup.cpp
     src/ui/companion/CompanionAnnotation.cpp
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
@@ -1730,6 +1733,31 @@ if(BUILD_TESTING)
         tests/CaptureGateTests.cpp
         src/services/companion/CaptureGate.cpp)
     realmheart_register_test(realmheart_capture_gate_tests)
+
+    add_executable(realmheart_voice_config_tests
+        tests/VoiceConfigTests.cpp
+        src/services/companion/VoiceConfig.cpp
+        src/services/companion/GatewayProtocol.cpp)
+    target_link_libraries(realmheart_voice_config_tests PRIVATE PkgConfig::GIO)
+    realmheart_register_test(realmheart_voice_config_tests)
+
+    add_executable(realmheart_voice_engines_tests
+        tests/VoiceEnginesTests.cpp
+        src/services/companion/VoiceEngines.cpp
+        src/services/companion/VoiceConfig.cpp
+        src/services/companion/GatewayProtocol.cpp
+        src/core/Command.cpp)
+    target_link_libraries(realmheart_voice_engines_tests PRIVATE PkgConfig::GIO Threads::Threads)
+    realmheart_register_test(realmheart_voice_engines_tests)
+
+    add_executable(realmheart_voice_setup_tests
+        tests/VoiceSetupTests.cpp
+        src/services/companion/VoiceSetup.cpp
+        src/services/companion/VoiceConfig.cpp
+        src/services/companion/GatewayProtocol.cpp
+        src/core/Command.cpp)
+    target_link_libraries(realmheart_voice_setup_tests PRIVATE PkgConfig::GIO Threads::Threads)
+    realmheart_register_test(realmheart_voice_setup_tests)
 
     add_executable(realmheart_notification_tests tests/NotificationsTests.cpp src/services/Notifications.cpp)
     realmheart_register_test(realmheart_notification_tests)

@@ -8,3 +8,6 @@ provides_tools:
   - companion_send_hidden
   - companion_alert
   - companion_point_at
+  - companion_voice_status
+  - companion_voice_configure
+  - companion_voice_setup
