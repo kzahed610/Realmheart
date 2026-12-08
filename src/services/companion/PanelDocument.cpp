@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <utility>
@@ -296,8 +297,7 @@ constexpr std::size_t kMaxDataUriBytes = 2 * 1024 * 1024; // decoded data-URI ca
 bool data_uri_mime_allowed(const std::string& mime) {
     // Raster formats only: SVG (image/svg+xml) never reaches an XML loader.
     static constexpr const char* kRaster[] = {"image/png", "image/jpeg", "image/gif", "image/webp",
-                                              "image/bmp", "image/x-icon", "image/vnd.microsoft.icon",
-                                              "image/avif"};
+                                              "image/bmp", "image/x-icon", "image/vnd.microsoft.icon"};
     for (const char* allowed : kRaster) {
         if (mime == allowed) {
             return true;
@@ -327,14 +327,29 @@ bool local_image_path_allowed(const std::string& decoded) {
 }
 
 std::string resolve_local_image_path(const std::string& decoded) {
-    // Relative paths resolve against the user's home, never the process cwd.
-    if (!decoded.empty() && decoded[0] == '/') {
-        return decoded;
+    // Canonicalize lexically and confine to the user's home directory:
+    // absolute paths outside $HOME and escapes via ".." (already rejected
+    // by the caller) never resolve. Symlink escapes are rechecked with
+    // realpath at the file-read sink. Relative paths anchor at $HOME,
+    // never the process cwd. Returns "" when confinement fails.
+    const char* home_env = std::getenv("HOME");
+    if (home_env == nullptr || home_env[0] == '\0') {
+        return "";
     }
-    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        return std::string(home) + "/" + decoded;
+    const std::filesystem::path home(home_env);
+    const std::filesystem::path candidate =
+        (!decoded.empty() && decoded[0] == '/') ? std::filesystem::path(decoded) : home / decoded;
+    std::error_code ec;
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec) {
+        return "";
     }
-    return decoded;
+    const std::string canon = canonical.string();
+    const std::string home_str = std::filesystem::weakly_canonical(home, ec).string();
+    if (ec || (canon != home_str && !canon.starts_with(home_str + "/"))) {
+        return "";
+    }
+    return canon;
 }
 
 std::optional<PanelImage> classify_image_src(const std::string& raw_src, const std::string& alt) {
@@ -386,6 +401,9 @@ std::optional<PanelImage> classify_image_src(const std::string& raw_src, const s
             return std::nullopt;
         }
         image.path = resolve_local_image_path(decoded);
+        if (image.path.empty()) {
+            return std::nullopt; // outside the HOME confinement root
+        }
         return image;
     }
     // No scheme: a local (possibly relative) path.
@@ -394,6 +412,9 @@ std::optional<PanelImage> classify_image_src(const std::string& raw_src, const s
         return std::nullopt;
     }
     image.path = resolve_local_image_path(decoded);
+    if (image.path.empty()) {
+        return std::nullopt; // outside the HOME confinement root
+    }
     return image;
 }
 
@@ -636,7 +657,8 @@ std::optional<std::pair<HtmlTag, std::size_t>> parse_html_tag(const std::string&
                     ++k;
                 }
                 value = html.substr(value_begin, k - value_begin);
-                if (k >= content_end && tag.self_closing && !value.empty() && value.back() == '/') {
+                if (k >= content_end && tag.self_closing && is_void_tag(tag.name) && !value.empty() &&
+                    value.back() == '/') {
                     value.pop_back(); // trailing self-closing slash, not part of the value
                 }
             }
@@ -695,23 +717,38 @@ private:
     bool cell_open_ = false;
     // inline style
     InlineStyle style_;
-    std::vector<std::pair<std::string, InlineStyle>> style_stack_;
+    struct StyleEntry {
+        std::uint64_t seq = 0;
+        InlineStyle saved;
+    };
+    // Per-tag stacks indexed by tag name: unmatched closes bail in O(1)
+    // amortized instead of scanning the whole open-element history.
+    std::map<std::string, std::vector<StyleEntry>> style_by_tag_;
+    std::uint64_t style_seq_ = 0;
     // title capture
     bool in_title_ = false;
     std::string title_text_;
 
     void push_style(const std::string& tag, const InlineStyle& next) {
-        style_stack_.emplace_back(tag, style_);
+        style_by_tag_[tag].push_back(StyleEntry{++style_seq_, style_});
         style_ = next;
     }
 
     void pop_style(const std::string& tag) {
-        for (std::size_t i = style_stack_.size(); i-- > 0;) {
-            if (style_stack_[i].first == tag) {
-                const InlineStyle saved = style_stack_[i].second;
-                style_stack_.erase(style_stack_.begin() + static_cast<long>(i), style_stack_.end());
-                style_ = saved;
-                return;
+        auto it = style_by_tag_.find(tag);
+        if (it == style_by_tag_.end() || it->second.empty()) {
+            return; // unmatched close: O(1) bail
+        }
+        const StyleEntry entry = it->second.back();
+        it->second.pop_back();
+        style_ = entry.saved;
+        // Elements opened after the closed one are implicitly closed too:
+        // drop every entry at or after its sequence number (amortized O(1)
+        // per entry; distinct inline tag names are few).
+        for (auto& [name, entries] : style_by_tag_) {
+            (void)name;
+            while (!entries.empty() && entries.back().seq >= entry.seq) {
+                entries.pop_back();
             }
         }
     }
@@ -1138,6 +1175,12 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
     bool dead_em_under = false;
     bool dead_code = false;
     bool dead_bracket = false;
+    bool dead_paren = false;
+    std::optional<std::size_t> failed_label_pos; // ']' that already failed the '(' check
+    const auto find_before = [&](char ch, std::size_t from) -> std::size_t {
+        const std::size_t pos = s.find(ch, from);
+        return (pos != std::string::npos && pos < end) ? pos : std::string::npos;
+    };
     const auto flush_literal = [&]() {
         if (!literal.empty()) {
             out.append(literal, base);
@@ -1158,9 +1201,9 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
             if (!dead) {
                 const std::string marker(2, c);
                 const std::size_t close = s.find(marker, i + 2);
-                if (close == std::string::npos) {
+                if (close == std::string::npos || close + 2 > end) {
                     dead = true;
-                } else if (close + 2 <= end && close > i + 2) {
+                } else if (close > i + 2) {
                     flush_literal();
                     InlineStyle next = base;
                     next.bold = true;
@@ -1174,7 +1217,7 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         if (c == '*' || c == '_') {
             bool& dead = c == '*' ? dead_em_star : dead_em_under;
             if (!dead) {
-                const std::size_t close = s.find(c, i + 1);
+                const std::size_t close = find_before(c, i + 1);
                 if (close == std::string::npos) {
                     dead = true;
                 } else if (close < end && close > i + 1 && s[i + 1] != ' ' && s[close - 1] != ' ') {
@@ -1189,7 +1232,7 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         }
         // Code span: `x`
         if (c == '`' && !dead_code) {
-            const std::size_t close = s.find('`', i + 1);
+            const std::size_t close = find_before('`', i + 1);
             if (close == std::string::npos) {
                 dead_code = true;
             } else if (close < end) {
@@ -1204,37 +1247,53 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         // Image (inline): only alt text surfaces here; block extraction
         // happens before inline parsing at paragraph level.
         if (c == '!' && i + 1 < end && s[i + 1] == '[' && !dead_bracket) {
-            const std::size_t label_end = s.find(']', i + 2);
+            const std::size_t label_end = find_before(']', i + 2);
             if (label_end == std::string::npos) {
                 dead_bracket = true;
+            } else if (failed_label_pos.has_value() && *failed_label_pos == label_end) {
+                // Known-dead label: fall through as literal text.
             } else if (label_end + 1 < end && s[label_end + 1] == '(') {
-                const std::size_t url_end = s.find(')', label_end + 2);
-                if (url_end != std::string::npos && url_end <= end) {
-                    literal += s.substr(i + 2, label_end - i - 2);
-                    i = url_end + 1;
-                    continue;
+                if (!dead_paren) {
+                    const std::size_t url_end = find_before(')', label_end + 2);
+                    if (url_end == std::string::npos) {
+                        dead_paren = true;
+                    } else {
+                        literal += s.substr(i + 2, label_end - i - 2);
+                        i = url_end + 1;
+                        continue;
+                    }
                 }
+            } else {
+                failed_label_pos = label_end;
             }
         }
         // Link: [text](url)
         if (c == '[' && !dead_bracket) {
-            const std::size_t label_end = s.find(']', i + 1);
+            const std::size_t label_end = find_before(']', i + 1);
             if (label_end == std::string::npos) {
                 dead_bracket = true;
+            } else if (failed_label_pos.has_value() && *failed_label_pos == label_end) {
+                // Known-dead label: fall through as literal text.
             } else if (label_end + 1 < end && s[label_end + 1] == '(') {
-                const std::size_t url_end = s.find(')', label_end + 2);
-                if (url_end != std::string::npos && url_end <= end) {
-                    const std::string url = trim_copy(
-                        s.substr(label_end + 2, url_end - label_end - 2));
-                    flush_literal();
-                    InlineStyle next = base;
-                    if (valid_link_url(url)) {
-                        next.link = url;
+                if (!dead_paren) {
+                    const std::size_t url_end = find_before(')', label_end + 2);
+                    if (url_end == std::string::npos) {
+                        dead_paren = true;
+                    } else {
+                        const std::string url = trim_copy(
+                            s.substr(label_end + 2, url_end - label_end - 2));
+                        flush_literal();
+                        InlineStyle next = base;
+                        if (valid_link_url(url)) {
+                            next.link = url;
+                        }
+                        parse_md_inline_range(s, i + 1, label_end, next, out, depth + 1);
+                        i = url_end + 1;
+                        continue;
                     }
-                    parse_md_inline_range(s, i + 1, label_end, next, out, depth + 1);
-                    i = url_end + 1;
-                    continue;
                 }
+            } else {
+                failed_label_pos = label_end;
             }
         }
         literal += c;
@@ -1362,14 +1421,167 @@ std::optional<PanelImage> md_whole_paragraph_image(const std::string& trimmed) {
     return classify_image_src(src, alt);
 }
 
+// Per-document image budget: at most 32 images and 8 MiB of decoded
+// data-URI bytes; excess blocks degrade to their alt text. Path images
+// are additionally deduped/capped at the render sink.
+void enforce_image_budget(PanelDocument& document) {
+    constexpr std::size_t kMaxImages = 32;
+    constexpr std::size_t kMaxImageBytesTotal = 8 * 1024 * 1024;
+    std::size_t count = 0;
+    std::size_t bytes = 0;
+    for (PanelBlock& block : document.blocks) {
+        if (block.kind != PanelBlockKind::Image) {
+            continue;
+        }
+        ++count;
+        bytes += block.image.bytes.size();
+        if (count > kMaxImages || bytes > kMaxImageBytesTotal) {
+            PanelBlock degraded;
+            degraded.kind = PanelBlockKind::Paragraph;
+            if (!block.image.alt.empty()) {
+                PanelRun run;
+                run.text = block.image.alt;
+                degraded.runs.push_back(std::move(run));
+            }
+            block = std::move(degraded);
+        }
+    }
+}
+
 } // namespace
 
 PanelDocument parse_panel_html(const std::string& html) {
     HtmlParser parser;
     const std::string capped =
         html.size() > kMaxPanelInputBytes ? html.substr(0, kMaxPanelInputBytes) : html;
-    return parser.parse(capped);
+    PanelDocument document = parser.parse(capped);
+    enforce_image_budget(document);
+    return document;
 }
+
+std::optional<std::pair<unsigned int, unsigned int>> probe_panel_image_dimensions(
+    const std::vector<std::uint8_t>& b) {
+    using Dims = std::pair<unsigned int, unsigned int>;
+    const auto be32 = [&b](std::size_t at) -> unsigned int {
+        return (static_cast<unsigned int>(b[at]) << 24) | (static_cast<unsigned int>(b[at + 1]) << 16) |
+               (static_cast<unsigned int>(b[at + 2]) << 8) | b[at + 3];
+    };
+    const auto le16 = [&b](std::size_t at) -> unsigned int {
+        return static_cast<unsigned int>(b[at]) | (static_cast<unsigned int>(b[at + 1]) << 8);
+    };
+    const auto le32 = [&b](std::size_t at) -> unsigned int {
+        return static_cast<unsigned int>(b[at]) | (static_cast<unsigned int>(b[at + 1]) << 8) |
+               (static_cast<unsigned int>(b[at + 2]) << 16) |
+               (static_cast<unsigned int>(b[at + 3]) << 24);
+    };
+    const auto png_dims_at = [&](std::size_t base) -> std::optional<Dims> {
+        static constexpr std::uint8_t kSig[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+        if (b.size() < base + 24 || std::memcmp(b.data() + base, kSig, sizeof(kSig)) != 0) {
+            return std::nullopt;
+        }
+        return Dims{be32(base + 16), be32(base + 20)};
+    };
+    if (auto dims = png_dims_at(0)) {
+        return dims;
+    }
+    if (b.size() >= 10 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') {
+        return Dims{le16(6), le16(8)};
+    }
+    if (b.size() >= 26 && b[0] == 'B' && b[1] == 'M') {
+        unsigned int height = le32(22);
+        if ((height & 0x80000000u) != 0) {
+            height = 0u - height; // magnitude of a negative stored height (top-down)
+        }
+        return Dims{le32(18), height};
+    }
+    // ICO: pick the largest entry; embedded PNGs report their own dims.
+    if (b.size() >= 6 && le16(2) == 1 && le16(4) >= 1 && le16(4) <= 16) {
+        const unsigned int count = le16(4);
+        std::optional<Dims> best;
+        unsigned long long best_area = 0;
+        for (unsigned int entry = 0; entry < count; ++entry) {
+            const std::size_t at = 6 + static_cast<std::size_t>(entry) * 16;
+            if (at + 16 > b.size()) {
+                break;
+            }
+            Dims dims{0, 0};
+            if (auto embedded = png_dims_at(le32(at + 8))) {
+                dims = *embedded;
+            } else {
+                dims = Dims{b[at] != 0 ? b[at] : 256u, b[at + 1] != 0 ? b[at + 1] : 256u};
+            }
+            const unsigned long long area =
+                static_cast<unsigned long long>(dims.first) * dims.second;
+            if (area > best_area) {
+                best_area = area;
+                best = dims;
+            }
+        }
+        return best;
+    }
+    // WebP: VP8X canvas, VP8L packed, or VP8 lossy frame dims.
+    if (b.size() >= 30 && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' && b[12] == 'V' &&
+        b[13] == 'P' && b[14] == '8') {
+        if (b[15] == 'X') {
+            const unsigned int width = (b[24] | (b[25] << 8) | (b[26] << 16)) + 1;
+            const unsigned int height = (b[27] | (b[28] << 8) | (b[29] << 16)) + 1;
+            return Dims{width, height};
+        }
+        if (b[15] == 'L' && b.size() >= 25) {
+            const unsigned int bits = le32(21);
+            return Dims{(bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1};
+        }
+        if (b[15] == ' ' && b.size() >= 30) {
+            // Lossy VP8: 3-byte frame tag, 9d 01 2a magic, then 14-bit dims.
+            if (b[23] == 0x9D && b[24] == 0x01 && b[25] == 0x2A) {
+                return Dims{le16(26) & 0x3FFF, le16(28) & 0x3FFF};
+            }
+        }
+        return std::nullopt;
+    }
+    // JPEG: scan segments for a start-of-frame marker.
+    if (b.size() >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+        std::size_t p = 2;
+        while (p + 4 <= b.size()) {
+            if (b[p] != 0xFF) {
+                ++p;
+                continue;
+            }
+            while (p < b.size() && b[p] == 0xFF) {
+                ++p;
+            }
+            if (p >= b.size()) {
+                break;
+            }
+            const std::uint8_t marker = b[p++];
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+                continue; // TEM / RSTn: standalone markers carry no length field
+            }
+            if (marker == 0xD9 || marker == 0xDA) {
+                break;
+            }
+            if (p + 2 > b.size()) {
+                break;
+            }
+            const std::size_t seg_len = (static_cast<std::size_t>(b[p]) << 8) | b[p + 1];
+            const bool is_sof = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 &&
+                                marker != 0xC8 && marker != 0xCC;
+            if (is_sof && p + 7 <= b.size()) {
+                const unsigned int height =
+                    (static_cast<unsigned int>(b[p + 3]) << 8) | b[p + 4];
+                const unsigned int width =
+                    (static_cast<unsigned int>(b[p + 5]) << 8) | b[p + 6];
+                return Dims{width, height};
+            }
+            if (seg_len < 2) {
+                break;
+            }
+            p += seg_len;
+        }
+    }
+    return std::nullopt;
+}
+
 
 bool panel_link_url_allowed(const std::string& url) {
     return valid_link_url(url);
@@ -1595,6 +1807,7 @@ PanelDocument parse_panel_markdown(const std::string& markdown) {
         document.blocks.push_back(std::move(block));
     }
     flush_all();
+    enforce_image_budget(document);
     return document;
 }
 

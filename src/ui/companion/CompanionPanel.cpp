@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
+
+#include <sys/stat.h>
 
 namespace realmheart::ui::companion {
 namespace {
@@ -27,6 +30,7 @@ GtkTextTag* ensure_tag(GtkTextTagTable* table, const char* name) {
     }
     GtkTextTag* tag = gtk_text_tag_new(name);
     gtk_text_tag_table_add(table, tag);
+    g_object_unref(tag); // the table becomes the sole owner
     return tag;
 }
 
@@ -68,6 +72,7 @@ GtkTextTag* make_link_tag(GtkTextTagTable* table, const std::string& url, bool& 
     tag_int(tag, "underline", PANGO_UNDERLINE_SINGLE);
     tag_string(tag, "foreground", "#8ab4f8");
     gtk_text_tag_table_add(table, tag);
+    g_object_unref(tag); // the table becomes the sole owner; callers borrow
     created = true;
     return tag;
 }
@@ -120,7 +125,7 @@ bool raster_format_allowed(const char* name) {
     if (name == nullptr) {
         return false;
     }
-    static constexpr const char* kRaster[] = {"png", "jpeg", "gif", "webp", "bmp", "ico", "ani"};
+    static constexpr const char* kRaster[] = {"png", "jpeg", "gif", "webp", "bmp", "ico"};
     for (const char* allowed : kRaster) {
         if (std::strcmp(name, allowed) == 0) {
             return true;
@@ -133,108 +138,21 @@ constexpr std::size_t kMaxImageDimension = 8192;
 constexpr long long kMaxImagePixels = 16LL * 1024 * 1024;
 constexpr std::size_t kMaxImageFileBytes = 16 * 1024 * 1024;
 
-struct ImageDims {
-    int width = 0;
-    int height = 0;
-};
-
-// Header-only dimension probe (no decode): returns 0x0 when the format is
-// unknown to the probe, in which case the byte caps are the only bound.
-ImageDims probe_image_dimensions(const std::vector<std::uint8_t>& b) {
-    const auto be32 = [&b](std::size_t at) -> unsigned int {
-        return (static_cast<unsigned int>(b[at]) << 24) | (static_cast<unsigned int>(b[at + 1]) << 16) |
-               (static_cast<unsigned int>(b[at + 2]) << 8) | b[at + 3];
-    };
-    const auto le16 = [&b](std::size_t at) -> unsigned int {
-        return static_cast<unsigned int>(b[at]) | (static_cast<unsigned int>(b[at + 1]) << 8);
-    };
-    const auto le32 = [&b](std::size_t at) -> unsigned int {
-        return static_cast<unsigned int>(b[at]) | (static_cast<unsigned int>(b[at + 1]) << 8) |
-               (static_cast<unsigned int>(b[at + 2]) << 16) |
-               (static_cast<unsigned int>(b[at + 3]) << 24);
-    };
-    // PNG: IHDR width/height are the first two BE32 fields after the chunk header.
-    static constexpr std::uint8_t kPngSig[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
-    if (b.size() >= 24 && std::memcmp(b.data(), kPngSig, sizeof(kPngSig)) == 0) {
-        return {static_cast<int>(be32(16)), static_cast<int>(be32(20))};
-    }
-    // GIF logical screen size.
-    if (b.size() >= 10 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') {
-        return {static_cast<int>(le16(6)), static_cast<int>(le16(8))};
-    }
-    // BMP DIB header dimensions.
-    if (b.size() >= 26 && b[0] == 'B' && b[1] == 'M') {
-        const int width = static_cast<int>(le32(18));
-        int height = static_cast<int>(le32(22));
-        if (height < 0) {
-            height = -height;
-        }
-        return {width, height};
-    }
-    // WebP: VP8X canvas size, or VP8L packed size.
-    if (b.size() >= 30 && b[0] == 'W' && b[1] == 'E' && b[2] == 'B' && b[3] == 'P' && b[8] == 'V' &&
-        b[9] == 'P' && b[10] == '8') {
-        if (b[11] == 'X') {
-            const unsigned int width =
-                (b[24] | (b[25] << 8) | (b[26] << 16)) + 1;
-            const unsigned int height =
-                (b[27] | (b[28] << 8) | (b[29] << 16)) + 1;
-            return {static_cast<int>(width), static_cast<int>(height)};
-        }
-        if (b[11] == 'L' && b.size() >= 25) {
-            const unsigned int bits = le32(21);
-            return {static_cast<int>((bits & 0x3FFF) + 1),
-                    static_cast<int>(((bits >> 14) & 0x3FFF) + 1)};
-        }
-    }
-    // JPEG: scan segments for a start-of-frame marker.
-    if (b.size() >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
-        std::size_t p = 2;
-        while (p + 4 <= b.size()) {
-            if (b[p] != 0xFF) {
-                ++p;
-                continue;
-            }
-            while (p < b.size() && b[p] == 0xFF) {
-                ++p;
-            }
-            if (p >= b.size()) {
-                break;
-            }
-            const std::uint8_t marker = b[p++];
-            if (marker == 0xD9 || marker == 0xDA) {
-                break;
-            }
-            if (p + 2 > b.size()) {
-                break;
-            }
-            const std::size_t seg_len = (static_cast<std::size_t>(b[p]) << 8) | b[p + 1];
-            const bool is_sof = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 &&
-                                marker != 0xC8 && marker != 0xCC;
-            if (is_sof && p + 7 <= b.size()) {
-                const int height = (b[p + 3] << 8) | b[p + 4];
-                const int width = (b[p + 5] << 8) | b[p + 6];
-                return {width, height};
-            }
-            if (seg_len < 2) {
-                break;
-            }
-            p += seg_len;
-        }
-    }
-    return {};
-}
-
 // Decode with format allowlist + dimension gates BEFORE full rasterization:
 // the pixbuf loader is fed in chunks and format/size are rejected as soon
 // as the header is known, so a decompression bomb cannot allocate first.
 GdkTexture* load_gated_texture(const std::vector<std::uint8_t>& bytes) {
-    const ImageDims dims = probe_image_dimensions(bytes);
-    if (dims.width > 0 && dims.height > 0 &&
-        (static_cast<std::size_t>(dims.width) > kMaxImageDimension ||
-         static_cast<std::size_t>(dims.height) > kMaxImageDimension ||
-         static_cast<long long>(dims.width) * dims.height > kMaxImagePixels)) {
-        g_warning("companion-panel: image dimensions %dx%d exceed panel limits", dims.width, dims.height);
+    // Fail closed: undimensioned/unrecognized formats never reach a loader.
+    const auto dims = services::companion::probe_panel_image_dimensions(bytes);
+    if (!dims.has_value()) {
+        g_warning("companion-panel: image format/dimensions not recognized — rejected");
+        return nullptr;
+    }
+    const unsigned int width = dims->first;
+    const unsigned int height = dims->second;
+    if (width == 0 || height == 0 || width > kMaxImageDimension || height > kMaxImageDimension ||
+        static_cast<unsigned long long>(width) * height > kMaxImagePixels) {
+        g_warning("companion-panel: image dimensions %ux%u exceed panel limits", width, height);
         return nullptr;
     }
     GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
@@ -264,9 +182,18 @@ GdkTexture* load_gated_texture(const std::vector<std::uint8_t>& bytes) {
     GdkTexture* texture = nullptr;
     if (!rejected && gdk_pixbuf_loader_close(loader, nullptr) != FALSE) {
         if (GdkPixbuf* pixbuf = gdk_pixbuf_loader_get_pixbuf(loader)) {
+            // Defense in depth: re-check decoded dimensions before re-encode.
+            const int pw = gdk_pixbuf_get_width(pixbuf);
+            const int ph = gdk_pixbuf_get_height(pixbuf);
+            const bool decoded_ok = pw > 0 && ph > 0 &&
+                                    static_cast<unsigned int>(pw) <= kMaxImageDimension &&
+                                    static_cast<unsigned int>(ph) <= kMaxImageDimension &&
+                                    static_cast<unsigned long long>(pw) * ph <=
+                                        static_cast<unsigned long long>(kMaxImagePixels);
             gchar* png = nullptr;
             gsize png_len = 0;
-            if (gdk_pixbuf_save_to_buffer(pixbuf, &png, &png_len, "png", nullptr, nullptr) != FALSE) {
+            if (decoded_ok &&
+                gdk_pixbuf_save_to_buffer(pixbuf, &png, &png_len, "png", nullptr, nullptr) != FALSE) {
                 GBytes* png_bytes = g_bytes_new(png, png_len);
                 g_free(png);
                 GError* error = nullptr;
@@ -284,7 +211,34 @@ GdkTexture* load_gated_texture(const std::vector<std::uint8_t>& bytes) {
 }
 
 std::optional<std::vector<std::uint8_t>> read_capped_file(const std::string& path) {
-    GFile* file = g_file_new_for_path(path.c_str());
+    // Sink-side confinement (defense in depth vs the parser): canonicalize
+    // with realpath (symlinks resolved), require a regular file under
+    // $HOME, then read with a hard byte cap. FIFO/device paths can
+    // neither block nor escape.
+    char* resolved = realpath(path.c_str(), nullptr);
+    if (resolved == nullptr) {
+        return std::nullopt;
+    }
+    const std::string canonical(resolved);
+    std::free(resolved);
+    const char* home_env = std::getenv("HOME");
+    if (home_env == nullptr || home_env[0] == '\0') {
+        return std::nullopt;
+    }
+    char* home_resolved = realpath(home_env, nullptr);
+    if (home_resolved == nullptr) {
+        return std::nullopt;
+    }
+    const std::string home(home_resolved);
+    std::free(home_resolved);
+    if (canonical != home && !canonical.starts_with(home + "/")) {
+        return std::nullopt;
+    }
+    struct stat st {};
+    if (::stat(canonical.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return std::nullopt;
+    }
+    GFile* file = g_file_new_for_path(canonical.c_str());
     GError* error = nullptr;
     GFileInputStream* stream = g_file_read(file, nullptr, &error);
     g_object_unref(file);
@@ -331,6 +285,11 @@ CompanionPanel::CompanionPanel(GtkApplication* application, int monitor_index)
 }
 
 CompanionPanel::~CompanionPanel() {
+    for (auto& [key, texture] : texture_cache_) {
+        (void)key;
+        g_object_unref(texture);
+    }
+    texture_cache_.clear();
     if (window_ != nullptr) {
         gtk_window_destroy(GTK_WINDOW(window_));
         window_ = nullptr;
@@ -444,18 +403,47 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
     gtk_picture_set_can_shrink(picture, TRUE);
     gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
     bool loaded = false;
-    std::vector<std::uint8_t> bytes = image.bytes;
-    if (bytes.empty() && !image.path.empty()) {
-        if (auto file_bytes = read_capped_file(image.path)) {
-            bytes = std::move(*file_bytes);
+    std::string cache_key;
+    if (!image.bytes.empty()) {
+        std::uint64_t hash = 1469598103934665603ULL;
+        for (const std::uint8_t byte : image.bytes) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        cache_key = "data:" + std::to_string(image.bytes.size()) + ":" + std::to_string(hash);
+    } else if (!image.path.empty()) {
+        cache_key = "file:" + image.path;
+    }
+    GdkTexture* texture = nullptr;
+    if (!cache_key.empty()) {
+        if (const auto cached = texture_cache_.find(cache_key); cached != texture_cache_.end()) {
+            texture = cached->second;
         }
     }
-    if (!bytes.empty()) {
-        if (GdkTexture* texture = load_gated_texture(bytes)) {
-            gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
-            g_object_unref(texture);
-            loaded = true;
+    if (texture == nullptr) {
+        std::vector<std::uint8_t> bytes = image.bytes;
+        if (bytes.empty() && !image.path.empty()) {
+            if (auto file_bytes = read_capped_file(image.path)) {
+                bytes = std::move(*file_bytes);
+            }
         }
+        if (!bytes.empty()) {
+            texture = load_gated_texture(bytes);
+            if (texture != nullptr && !cache_key.empty()) {
+                if (texture_cache_.size() >= 8) {
+                    for (auto& [key, owned] : texture_cache_) {
+                        (void)key;
+                        g_object_unref(owned);
+                    }
+                    texture_cache_.clear();
+                }
+                texture_cache_.emplace(cache_key, texture); // cache owns this ref
+            }
+        }
+    }
+    if (texture != nullptr) {
+        gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
+        loaded = true;
     }
     gtk_widget_set_size_request(GTK_WIDGET(picture), 480, 320);
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(picture));
@@ -513,9 +501,9 @@ void CompanionPanel::render(const PanelDocument& document) {
     tag_table_ = gtk_text_buffer_get_tag_table(buffer);
     gtk_text_buffer_set_text(buffer, "", 0);
     // Drop last render's per-URL link tags: the table must not grow forever.
+    // (Tags are table-owned; removal drops the final ref.)
     for (GtkTextTag* tag : link_tags_) {
         gtk_text_tag_table_remove(tag_table_, tag);
-        g_object_unref(tag);
     }
     link_tags_.clear();
 

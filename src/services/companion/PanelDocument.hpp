@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace realmheart::services::companion {
@@ -69,5 +71,11 @@ PanelDocument parse_panel_markdown(const std::string& markdown);
 // Link policy sink check (http/https/mailto only), shared with the panel
 // surface so hand-built runs are re-validated before any launch.
 bool panel_link_url_allowed(const std::string& url);
+
+// Header-only image dimension probe (no decode). Returns (width, height)
+// for PNG/GIF/BMP/JPEG/WebP(VP8X/VP8L/VP8)/ICO inputs, or nullopt when the
+// format/dimensions cannot be determined — callers must fail closed.
+std::optional<std::pair<unsigned int, unsigned int>> probe_panel_image_dimensions(
+    const std::vector<std::uint8_t>& bytes);
 
 } // namespace realmheart::services::companion

@@ -1,5 +1,6 @@
 #include "services/companion/PanelDocument.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -63,11 +64,13 @@ void test_html_strip_tags_and_attrs() {
 }
 
 void test_html_links_and_images_policy() {
+    const std::string home = std::getenv("HOME") != nullptr ? std::getenv("HOME") : "/home/user";
     const auto doc = parse_panel_html(
         "<p><a href=\"https://example.com/x\">good</a> <a href=\"javascript:alert(1)\">bad</a></p>"
         "<img src=\"https://evil.test/px.png\" alt=\"remote alt\">"
         "<img src=\"data:image/png;base64,aGVsbG8=\" alt=\"tiny\">"
-        "<img src=\"file:///home/user/pic%20one.png\" alt=\"local\">");
+        "<img src=\"file://" +
+        home + "/pic%20one.png\" alt=\"local\">");
     require(doc.blocks.size() == 4, "html policy: para + alt-para + 2 image blocks");
     const PanelBlock* para = block_at(doc, 0);
     bool saw_good_link = false;
@@ -92,8 +95,8 @@ void test_html_links_and_images_policy() {
                 data_img->image.mime == "image/png",
             "html policy: data URI base64 decoded");
     const PanelBlock* local_img = block_at(doc, 3);
-    require(local_img != nullptr && local_img->image.path == "/home/user/pic one.png",
-            "html policy: file:// path stripped + percent-decoded");
+    require(local_img != nullptr && local_img->image.path == home + "/pic one.png",
+            "html policy: file:// path stripped + percent-decoded + HOME-confined");
 }
 
 void test_html_structure_blocks() {
@@ -190,13 +193,17 @@ void test_markdown_fence_and_table() {
 }
 
 void test_markdown_images_and_bad_links() {
+    const std::string home = std::getenv("HOME") != nullptr ? std::getenv("HOME") : "/home/user";
     const auto doc = parse_panel_markdown(
-        "![local](/tmp/pic.png)\n\n"
+        "![local](" +
+        home +
+        "/pic.png)\n\n"
         "![remote](https://evil.test/x.png)\n\n"
         "Text [bad](javascript:alert(1)) end.\n");
     require(doc.blocks.size() == 3, "md images: image block, alt para, text para");
     const PanelBlock* img = block_at(doc, 0);
-    require(img != nullptr && img->kind == PanelBlockKind::Image && img->image.path == "/tmp/pic.png",
+    require(img != nullptr && img->kind == PanelBlockKind::Image &&
+                img->image.path == home + "/pic.png",
             "md images: local path image block");
     const PanelBlock* alt = block_at(doc, 1);
     require(alt != nullptr && alt->kind == PanelBlockKind::Paragraph &&
@@ -222,10 +229,15 @@ void test_bad_data_uri_dropped() {
 }
 
 void test_unquoted_attributes() {
+    const std::string home = std::getenv("HOME") != nullptr ? std::getenv("HOME") : "/home/user";
     const auto doc = parse_panel_html(
         "<p><a href=https://example.com/x>u</a></p>"
-        "<img src=/tmp/x.png alt=y>"
-        "<img src=/tmp/z.png/>");
+        "<img src=" +
+        home +
+        "/x.png alt=y>"
+        "<img src=" +
+        home +
+        "/z.png/>");
     require(doc.blocks.size() == 3, "unquoted: para + 2 images");
     bool saw_link = false;
     for (const PanelRun& run : doc.blocks[0].runs) {
@@ -234,9 +246,9 @@ void test_unquoted_attributes() {
         }
     }
     require(saw_link, "unquoted: href with slashes kept whole");
-    require(doc.blocks[1].kind == PanelBlockKind::Image && doc.blocks[1].image.path == "/tmp/x.png",
+    require(doc.blocks[1].kind == PanelBlockKind::Image && doc.blocks[1].image.path == home + "/x.png",
             "unquoted: absolute src kept");
-    require(doc.blocks[2].kind == PanelBlockKind::Image && doc.blocks[2].image.path == "/tmp/z.png",
+    require(doc.blocks[2].kind == PanelBlockKind::Image && doc.blocks[2].image.path == home + "/z.png",
             "unquoted: self-closing slash stripped from value");
 }
 
@@ -263,6 +275,10 @@ void test_image_policy_hardening() {
         require(doc.blocks.size() == 1 && doc.blocks[0].kind == PanelBlockKind::Paragraph,
                 std::string("hardening: path rejected: ") + src);
     }
+    // Absolute path outside $HOME is confined out (alt-text degradation).
+    const auto outside = parse_panel_html("<img src=\"/etc/hostname.png\" alt=\"outside\">");
+    require(outside.blocks.size() == 1 && outside.blocks[0].kind == PanelBlockKind::Paragraph,
+            "hardening: absolute path outside HOME rejected");
     // Relative path resolves under $HOME, not cwd.
     const auto rel = parse_panel_html("<img src=\"pics/one.png\" alt=\"rel\">");
     require(rel.blocks.size() == 1 && rel.blocks[0].kind == PanelBlockKind::Image &&
@@ -298,6 +314,106 @@ void test_input_cap_and_link_validator() {
     require(!panel_link_url_allowed(""), "validator: empty rejected");
 }
 
+void test_probe_dimensions() {
+    using Bytes = std::vector<std::uint8_t>;
+    const auto dims = [](const Bytes& b) { return probe_panel_image_dimensions(b); };
+    // PNG 20000x20000 (bomb-shaped header must be reported, gate rejects later).
+    Bytes png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                 0, 0, 0x4E, 0x20, 0, 0, 0x4E, 0x20};
+    auto found = dims(png);
+    require(found.has_value() && found->first == 20000 && found->second == 20000, "probe: PNG dims");
+    // GIF 320x200.
+    const Bytes gif = {'G', 'I', 'F', '8', '9', 'a', 0x40, 0x01, 0xC8, 0x00};
+    found = dims(gif);
+    require(found.has_value() && found->first == 320 && found->second == 200, "probe: GIF dims");
+    // BMP 100 x -2 (top-down height magnitude 2).
+    Bytes bmp(26, 0);
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    bmp[18] = 100;
+    bmp[22] = 0xFE;
+    bmp[23] = 0xFF;
+    bmp[24] = 0xFF;
+    bmp[25] = 0xFF;
+    found = dims(bmp);
+    require(found.has_value() && found->first == 100 && found->second == 2, "probe: BMP dims");
+    // JPEG with standalone RST0 before SOF0: 640x480.
+    const Bytes jpg = {0xFF, 0xD8, 0xFF, 0xD0, 0xFF, 0xC0, 0x00, 0x08, 0x08,
+                       0x01, 0xE0, 0x02, 0x80, 0x01};
+    found = dims(jpg);
+    require(found.has_value() && found->first == 640 && found->second == 480,
+            "probe: JPEG SOF after standalone marker");
+    // WebP VP8X 801x601.
+    Bytes webp(30, 0);
+    const char* riff = "RIFF";
+    const char* webp_tag = "WEBP";
+    const char* vp8x = "VP8X";
+    std::copy(riff, riff + 4, webp.begin());
+    std::copy(webp_tag, webp_tag + 4, webp.begin() + 8);
+    std::copy(vp8x, vp8x + 4, webp.begin() + 12);
+    webp[24] = 0x20;
+    webp[25] = 0x03; // 801-1 = 0x320
+    webp[27] = 0x58;
+    webp[28] = 0x02; // 601-1 = 0x258
+    found = dims(webp);
+    require(found.has_value() && found->first == 801 && found->second == 601, "probe: VP8X dims");
+    // WebP VP8 lossy 320x240.
+    Bytes vp8(30, 0);
+    std::copy(riff, riff + 4, vp8.begin());
+    std::copy(webp_tag, webp_tag + 4, vp8.begin() + 8);
+    vp8[8] = 'W';
+    vp8[12] = 'V';
+    vp8[13] = 'P';
+    vp8[14] = '8';
+    vp8[15] = ' ';
+    vp8[23] = 0x9D;
+    vp8[24] = 0x01;
+    vp8[25] = 0x2A;
+    vp8[26] = 0x40;
+    vp8[27] = 0x01; // 320
+    vp8[28] = 0xF0;
+    vp8[29] = 0x00; // 240
+    found = dims(vp8);
+    require(found.has_value() && found->first == 320 && found->second == 240, "probe: VP8 dims");
+    // ICO wrapping a 512x256 PNG.
+    Bytes ico(22 + 24, 0);
+    ico[2] = 1;
+    ico[4] = 1;
+    ico[22] = 0x89;
+    ico[23] = 0x50;
+    std::copy(png.begin(), png.begin() + 8, ico.begin() + 22);
+    ico[22 + 16] = 0;
+    ico[22 + 17] = 0;
+    ico[22 + 18] = 0x02;
+    ico[22 + 19] = 0x00; // 512
+    ico[22 + 20] = 0;
+    ico[22 + 21] = 0;
+    ico[22 + 22] = 0x01;
+    ico[22 + 23] = 0x00; // 256
+    ico[14] = 22;        // data offset LE32 at entry+8
+    found = dims(ico);
+    require(found.has_value() && found->first == 512 && found->second == 256,
+            "probe: ICO embedded PNG dims");
+    // Unknowns fail closed.
+    require(!dims(Bytes{'h', 'e', 'l', 'l', 'o'}).has_value(), "probe: unknown rejected");
+    require(!dims(Bytes{}).has_value(), "probe: empty rejected");
+}
+
+void test_image_budget() {
+    std::string html;
+    for (int i = 0; i < 40; ++i) {
+        html += "<img src=\"data:image/png;base64,aGVsbG8=\" alt=\"a\">";
+    }
+    const auto doc = parse_panel_html(html);
+    int images = 0;
+    for (const PanelBlock& block : doc.blocks) {
+        if (block.kind == PanelBlockKind::Image) {
+            ++images;
+        }
+    }
+    require(images == 32, "budget: at most 32 images per document");
+}
+
 } // namespace
 
 int main() {
@@ -314,6 +430,8 @@ int main() {
     test_image_policy_hardening();
     test_numeric_entities_hardened();
     test_input_cap_and_link_validator();
+    test_probe_dimensions();
+    test_image_budget();
     std::cout << "PanelDocument tests passed (" << g_checks << " checks)\n";
     return 0;
 }
