@@ -89,7 +89,7 @@ def _companion_show_panel(args: dict, **_) -> str:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
         return f"Error: companion surface reply unparseable: {exc}"
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
         return f"Error: companion surface unreachable: {exc}"
     return str(reply.get("result", "panel shown"))
 
@@ -112,7 +112,7 @@ def _companion_inbox_card(args: dict, **_) -> str:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
         return f"Error: companion surface reply unparseable: {exc}"
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
         return f"Error: companion surface unreachable: {exc}"
     return str(reply.get("result", "card presented"))
 

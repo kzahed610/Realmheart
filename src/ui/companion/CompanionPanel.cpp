@@ -462,6 +462,11 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     std::map<std::string, std::pair<double, double>> box_size;
     // Assign slots per layer deterministically in node order.
     std::map<int, int> next_slot;
+    const double row_step = layout.layer_count > 1
+                                ? std::clamp((height - 48.0) / layout.layer_count, 40.0, 92.0)
+                                : 92.0;
+    const double col_step =
+        std::clamp((width - 48.0) / std::max(1, layout.layer_count), 70.0, 240.0);
     for (const PanelNode& node : diagram.nodes) {
         const int layer = layout.layer_of.at(node.id);
         const int slot = next_slot[layer]++;
@@ -478,9 +483,9 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
                                                    ? layout.layer_sizes.at(layer)
                                                    : 1);
             x = width * (static_cast<double>(slot + 1) / (layer_size + 1)) - bw / 2.0;
-            y = 24.0 + eff_layer * 92.0;
+            y = 24.0 + eff_layer * row_step;
         } else {
-            x = 24.0 + eff_layer * std::max(140.0, (width - 48.0) / std::max(1, layout.layer_count));
+            x = 24.0 + eff_layer * col_step;
             const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
                                                    ? layout.layer_sizes.at(layer)
                                                    : 1);

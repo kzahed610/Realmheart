@@ -562,6 +562,31 @@ void test_builder_caps_and_quotes() {
             "mermaid: quoted semicolons/percents preserved");
 }
 
+void test_aggregate_budgets_and_quotes() {
+    // Markdown table aggregate: 5000 rows -> cells capped at 4096 total.
+    std::string md = "| a |\n| --- |\n";
+    for (int i = 0; i < 5000; ++i) {
+        md += "| 1 |\n";
+    }
+    const auto md_doc = parse_panel_markdown(md);
+    std::size_t cells = 0;
+    for (const PanelBlock& block : md_doc.blocks) {
+        for (const auto& row : block.rows) {
+            cells += row.size();
+        }
+    }
+    require(cells <= 4096, "aggregate: markdown table cells capped");
+    // Apostrophe in unquoted mermaid label does not swallow the edge.
+    const auto apostrophe = parse_mermaid_diagram("graph TD\nA[don't] --> B\n");
+    require(apostrophe.nodes.size() == 2 && apostrophe.edges.size() == 1 &&
+                apostrophe.nodes[0].label == "don't",
+            "mermaid: apostrophe in unquoted label");
+    // Escaped quote inside quoted label: ';' stays inside the label.
+    const auto escaped = parse_mermaid_diagram("graph TD\nA[\"a\\\";b\"] --> B\n");
+    require(escaped.nodes.size() == 2 && escaped.edges.size() == 1,
+            "mermaid: escaped quote does not split statement");
+}
+
 } // namespace
 
 int main() {
@@ -583,6 +608,7 @@ int main() {
     test_mermaid_subset();
     test_json_document_builder();
     test_builder_caps_and_quotes();
+    test_aggregate_budgets_and_quotes();
     std::cout << "PanelDocument tests passed (" << g_checks << " checks)\n";
     return 0;
 }

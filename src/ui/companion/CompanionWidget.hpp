@@ -160,12 +160,14 @@ private:
         std::string buffer;
         char chunk[8192] = {};
         guint timeout_id = 0;
+        gint64 deadline_us = 0; // absolute per-connection deadline (monotonic)
     };
     GSocketService* panel_service_ = nullptr;
     guint panel_incoming_handler_ = 0;
     std::string panel_socket_path_;
     std::uint64_t panel_socket_dev_ = 0; // inode recorded at bind; stop unlinks only on match
     std::uint64_t panel_socket_ino_ = 0;
+    int panel_lock_fd_ = -1; // flock held for listener lifetime (atomic ownership)
     std::set<PanelReadState*> panel_reads_;
     std::uint64_t panel_notice_seq_ = 0;
 

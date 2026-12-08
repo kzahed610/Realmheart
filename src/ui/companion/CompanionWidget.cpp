@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -651,8 +653,10 @@ void CompanionController::present_demo_inbox_card() {
 
 void CompanionController::start_panel_listener() {
     std::string path;
+    bool custom_override = false;
     if (const char* env = g_getenv("REALMHEART_COMPANION_SOCK"); env != nullptr && env[0] != '\0') {
         path = env;
+        custom_override = true;
     } else if (const char* runtime = g_getenv("XDG_RUNTIME_DIR");
                runtime != nullptr && runtime[0] != '\0') {
         path = std::string(runtime) + "/realmheart-companion.sock";
@@ -661,18 +665,33 @@ void CompanionController::start_panel_listener() {
     }
     gchar* dir = g_path_get_dirname(path.c_str());
     g_mkdir_with_parents(dir, 0700);
-    if (::chmod(dir, 0700) != 0) {
-        // Fail closed: a pre-existing world-traversable parent must not be
-        // used for a socket other local users could connect to.
+    if (!custom_override && ::chmod(dir, 0700) != 0) {
+        // Fail closed on dedicated socket dirs: a pre-existing
+        // world-traversable parent must not host the socket. Explicit env
+        // overrides in shared dirs rely on the socket-file 0600 instead
+        // (and must never chmod somebody else's directory, e.g. $HOME).
         g_warning("companion-panel: could not chmod socket dir %s (0700); not binding", dir);
         g_free(dir);
         return;
     }
     g_free(dir);
+    // Atomic ownership: hold an flock on a sibling lockfile for the whole
+    // listener lifetime; a successor fails closed instead of racing the
+    // probe/unlink/bind sequence.
+    const std::string lock_path = path + ".lock";
+    const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (lock_fd < 0 || ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        g_warning("companion-panel: socket %s lock busy/unavailable; not binding", path.c_str());
+        if (lock_fd >= 0) {
+            ::close(lock_fd);
+        }
+        return;
+    }
+    panel_lock_fd_ = lock_fd;
     const auto path_is_live = [&path]() {
         const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) {
-            return false;
+            return true; // fail closed: cannot prove the path is free
         }
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -752,6 +771,10 @@ void CompanionController::stop_panel_listener() {
         }
         panel_socket_path_.clear();
     }
+    if (panel_lock_fd_ >= 0) {
+        ::close(panel_lock_fd_); // releases the flock; lockfile itself stays
+        panel_lock_fd_ = -1;
+    }
 }
 
 gboolean CompanionController::on_panel_incoming(GSocketService* /*service*/,
@@ -768,6 +791,7 @@ gboolean CompanionController::on_panel_incoming(GSocketService* /*service*/,
     state->input = G_INPUT_STREAM(g_object_ref(g_io_stream_get_input_stream(G_IO_STREAM(connection))));
     state->output = G_OUTPUT_STREAM(g_object_ref(g_io_stream_get_output_stream(G_IO_STREAM(connection))));
     self->panel_reads_.insert(state);
+    state->deadline_us = g_get_monotonic_time() + 10LL * 1000000LL;
     state->timeout_id = g_timeout_add_seconds(10, on_panel_read_timeout, state);
     g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
                               nullptr, on_panel_read_finish, state);
@@ -803,16 +827,27 @@ void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* re
     } else {
         complete = true; // EOF or error: finish with whatever arrived
     }
+    bool timed_out = false;
     if (!complete && self != nullptr) {
-        state->timeout_id = g_timeout_add_seconds(10, on_panel_read_timeout, state);
-        g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
-                                  nullptr, on_panel_read_finish, state);
-        return;
+        const gint64 remaining_us = state->deadline_us - g_get_monotonic_time();
+        if (remaining_us <= 0) {
+            timed_out = true; // absolute deadline: trickling does not extend it
+            g_input_stream_close(state->input, nullptr, nullptr);
+        } else {
+            state->timeout_id = g_timeout_add(
+                static_cast<guint>(std::max<gint64>(remaining_us / 1000, 1)), on_panel_read_timeout,
+                state);
+            g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
+                                      nullptr, on_panel_read_finish, state);
+            return;
+        }
     }
 
     std::string result_text;
     if (self != nullptr) {
-        if (n < 0 || state->buffer.size() > kMaxPayload) {
+        if (timed_out) {
+            result_text = "Error: read timeout";
+        } else if (n < 0 || state->buffer.size() > kMaxPayload) {
             result_text = "Error: malformed or oversized payload";
         } else {
             const std::size_t newline = state->buffer.find('\n');

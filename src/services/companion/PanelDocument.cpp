@@ -767,6 +767,9 @@ private:
         }
         if (mode_ == Mode::Table) {
             if (!cell_open_) {
+                if (row_cells_.size() >= 16) {
+                    return; // per-row cell cap reached: drop stray text
+                }
                 row_cells_.emplace_back();
                 cell_open_ = true;
             }
@@ -875,7 +878,7 @@ private:
                     break;
                 }
             }
-            if (any) {
+            if (any && table_rows_.size() < 128) {
                 table_rows_.push_back(std::move(row));
             }
             row_cells_.clear();
@@ -1029,8 +1032,10 @@ private:
             if (name == "td" || name == "th") {
                 if (mode_ == Mode::Table) {
                     finish_cell();
-                    row_cells_.emplace_back();
-                    cell_open_ = true;
+                    if (row_cells_.size() < 16) {
+                        row_cells_.emplace_back();
+                        cell_open_ = true;
+                    }
                 }
                 return;
             }
@@ -1464,6 +1469,54 @@ void enforce_image_budget(PanelDocument& document) {
             block = std::move(degraded);
         }
     }
+    // Aggregate render-cost budgets across the whole document (all three
+    // builders funnel here): table cells, list items, chart values.
+    constexpr std::size_t kMaxTableCells = 4096;
+    constexpr std::size_t kMaxListItems = 4096;
+    constexpr std::size_t kMaxChartValues = 8192;
+    std::size_t cells = 0;
+    std::size_t items = 0;
+    std::size_t values = 0;
+    for (PanelBlock& block : document.blocks) {
+        switch (block.kind) {
+        case PanelBlockKind::Table: {
+            std::size_t kept_rows = 0;
+            for (auto& row : block.rows) {
+                if (cells >= kMaxTableCells) {
+                    break;
+                }
+                const std::size_t room = kMaxTableCells - cells;
+                if (row.size() > room) {
+                    row.resize(room);
+                }
+                cells += row.size();
+                ++kept_rows;
+            }
+            block.rows.resize(kept_rows);
+            break;
+        }
+        case PanelBlockKind::List: {
+            const std::size_t room = items >= kMaxListItems ? 0 : kMaxListItems - items;
+            if (block.items.size() > room) {
+                block.items.resize(room);
+            }
+            items += block.items.size();
+            break;
+        }
+        case PanelBlockKind::Chart: {
+            for (auto& series : block.chart.series) {
+                const std::size_t room = values >= kMaxChartValues ? 0 : kMaxChartValues - values;
+                if (series.values.size() > room) {
+                    series.values.resize(room);
+                }
+                values += series.values.size();
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
 }
 
 } // namespace
@@ -1741,7 +1794,7 @@ PanelDocument parse_panel_markdown(const std::string& markdown) {
             }
             block.rows.push_back(std::move(row));
             idx += 2; // consume separator; idx now at first body row
-            while (idx < lines.size()) {
+            while (idx < lines.size() && block.rows.size() < 128) {
                 const std::string next = trim_copy(lines[idx]);
                 if (next.empty() || next.front() != '|') {
                     break;
@@ -1847,16 +1900,26 @@ std::size_t find_outside_quotes(const std::string& s, const std::string& needle,
     bool in_double = false;
     for (std::size_t i = from; i < s.size(); ++i) {
         const char c = s[i];
-        if (in_single) {
-            if (c == '\'') in_single = false;
-            continue;
-        }
-        if (in_double) {
-            if (c == '"') in_double = false;
+        if (in_single || in_double) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i; // escaped char never toggles quote state
+                continue;
+            }
+            if (in_single && c == '\'') {
+                in_single = false;
+            } else if (in_double && c == '"') {
+                in_double = false;
+            }
             continue;
         }
         if (c == '\'') {
-            in_single = true;
+            // Apostrophes inside words (don't) don't open quote state:
+            // single quotes only open at label-start-ish positions.
+            const char prev = i > 0 ? s[i - 1] : '\0';
+            if (i == from || prev == ' ' || prev == '\t' || prev == '[' || prev == '(' ||
+                prev == '{' || prev == '=') {
+                in_single = true;
+            }
             continue;
         }
         if (c == '"') {
