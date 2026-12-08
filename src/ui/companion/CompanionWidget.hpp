@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -94,6 +95,12 @@ private:
 
     void build_window();
     void build_hotspot();
+    void start_panel_listener();
+    void stop_panel_listener();
+    std::string dispatch_panel_payload(const std::string& line);
+    static gboolean on_panel_incoming(GSocketService* /*service*/, GSocketConnection* connection,
+                                      GObject* /*source*/, gpointer data);
+    static void on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data);
     void apply_effects(const std::vector<services::companion::Effect>& effects);
     void set_revealed(bool revealed);
     void start_bridge_worker();
@@ -142,6 +149,21 @@ private:
     GtkWidget* inbox_box_ = nullptr;
     std::map<std::string, GtkWidget*> inbox_cards_;
     std::unique_ptr<CompanionPanel> panel_;
+
+    // Panel socket listener (plugin transport): newline-JSON over UDS.
+    struct PanelReadState {
+        CompanionController* self = nullptr; // nulled on stop; callback then only cleans up
+        GSocketConnection* connection = nullptr;
+        GInputStream* input = nullptr;
+        GOutputStream* output = nullptr;
+        std::string buffer;
+        char chunk[8192] = {};
+    };
+    GSocketService* panel_service_ = nullptr;
+    guint panel_incoming_handler_ = 0;
+    std::string panel_socket_path_;
+    std::set<PanelReadState*> panel_reads_;
+    std::uint64_t panel_notice_seq_ = 0;
 
     std::string transcript_text_;
     bool revealed_ = false;

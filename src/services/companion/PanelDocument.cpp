@@ -1,3 +1,4 @@
+#include "services/companion/GatewayProtocol.hpp"
 #include "services/companion/PanelDocument.hpp"
 
 #include <algorithm>
@@ -1828,6 +1829,483 @@ PanelDocument parse_panel_markdown(const std::string& markdown) {
         document.blocks.push_back(std::move(block));
     }
     flush_all();
+    enforce_image_budget(document);
+    return document;
+}
+
+namespace {
+
+struct MermaidNodeRef {
+    std::string id;
+    std::string label;
+    bool explicit_label = false;
+};
+
+void mermaid_skip_ws(const std::string& s, std::size_t& p) {
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) {
+        ++p;
+    }
+}
+
+std::string mermaid_unquote(std::string text) {
+    text = trim_copy(std::move(text));
+    if (text.size() >= 2 &&
+        ((text.front() == '"' && text.back() == '"') || (text.front() == '\'' && text.back() == '\''))) {
+        text = text.substr(1, text.size() - 2);
+    }
+    return text;
+}
+
+MermaidNodeRef mermaid_parse_node(const std::string& s, std::size_t& p) {
+    mermaid_skip_ws(s, p);
+    const std::size_t begin = p;
+    while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) != 0 || s[p] == '_')) {
+        ++p;
+    }
+    if (p == begin) {
+        return {};
+    }
+    MermaidNodeRef node;
+    node.id = s.substr(begin, p - begin);
+    node.label = node.id;
+    struct Shape {
+        const char* open;
+        const char* close;
+    };
+    static constexpr Shape kShapes[] = {{"[[", "]]"}, {"((", "))"}, {"[(", ")]"},
+                                        {"[", "]"}, {"(", ")"}, {"{", "}"}};
+    for (const Shape& shape : kShapes) {
+        const std::size_t open_len = std::strlen(shape.open);
+        if (s.compare(p, open_len, shape.open) == 0) {
+            const std::size_t close_at = s.find(shape.close, p + open_len);
+            if (close_at == std::string::npos) {
+                return node; // unterminated shape: keep bare id
+            }
+            node.label = mermaid_unquote(s.substr(p + open_len, close_at - p - open_len));
+            if (node.label.empty()) {
+                node.label = node.id;
+            }
+            node.explicit_label = true;
+            p = close_at + std::strlen(shape.close);
+            break;
+        }
+    }
+    return node;
+}
+
+std::vector<MermaidNodeRef> mermaid_parse_node_list(const std::string& s, std::size_t& p) {
+    std::vector<MermaidNodeRef> nodes;
+    MermaidNodeRef first = mermaid_parse_node(s, p);
+    if (first.id.empty()) {
+        return nodes;
+    }
+    nodes.push_back(std::move(first));
+    while (true) {
+        const std::size_t save = p;
+        mermaid_skip_ws(s, p);
+        if (p >= s.size() || s[p] != '&') {
+            p = save;
+            break;
+        }
+        ++p;
+        MermaidNodeRef next = mermaid_parse_node(s, p);
+        if (next.id.empty()) {
+            p = save;
+            break;
+        }
+        nodes.push_back(std::move(next));
+    }
+    return nodes;
+}
+
+} // namespace
+
+PanelDiagram parse_mermaid_diagram(const std::string& source) {
+    PanelDiagram diagram;
+    diagram.direction = "TD";
+    constexpr std::size_t kMaxNodes = 256;
+    constexpr std::size_t kMaxEdges = 1024;
+    std::map<std::string, std::size_t> node_index;
+    std::map<std::string, bool> label_explicit;
+    const auto ensure_node = [&](const MermaidNodeRef& node) {
+        if (node.id.empty() || diagram.nodes.size() >= kMaxNodes) {
+            return;
+        }
+        const auto it = node_index.find(node.id);
+        if (it == node_index.end()) {
+            node_index[node.id] = diagram.nodes.size();
+            diagram.nodes.push_back(PanelNode{node.id, node.label});
+            label_explicit[node.id] = node.explicit_label;
+        } else if (node.explicit_label && !label_explicit[node.id]) {
+            diagram.nodes[it->second].label = node.label;
+            label_explicit[node.id] = true;
+        }
+    };
+
+    for (const std::string& raw_line : split_lines(source)) {
+        std::string line = raw_line;
+        if (const std::size_t comment = line.find("%%"); comment != std::string::npos) {
+            line.erase(comment);
+        }
+        std::size_t stmt_begin = 0;
+        while (stmt_begin <= line.size()) {
+            const std::size_t semi = line.find(';', stmt_begin);
+            const std::string stmt =
+                trim_copy(line.substr(stmt_begin, semi == std::string::npos ? std::string::npos
+                                                                            : semi - stmt_begin));
+            stmt_begin = semi == std::string::npos ? line.size() + 1 : semi + 1;
+            if (stmt.empty()) {
+                continue;
+            }
+            // Header / directive statements.
+            const std::size_t first_space = stmt.find_first_of(" \t");
+            const std::string head =
+                lower_ascii(stmt.substr(0, first_space == std::string::npos ? stmt.size() : first_space));
+            if (head == "graph" || head == "flowchart") {
+                if (first_space != std::string::npos) {
+                    std::string dir = stmt.substr(first_space + 1);
+                    dir = dir.substr(0, dir.find_first_of(" \t"));
+                    dir = trim_copy(dir);
+                    for (char& c : dir) {
+                        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    }
+                    if (dir == "TD" || dir == "TB") {
+                        diagram.direction = "TD";
+                    } else if (dir == "LR" || dir == "RL" || dir == "BT") {
+                        diagram.direction = dir;
+                    }
+                }
+                continue;
+            }
+            if (head == "subgraph" || head == "end" || head == "classdef" || head == "class" ||
+                head == "style" || head == "direction" || head == "click" || head == "linkstyle") {
+                continue; // flattened / ignored in the subset
+            }
+
+            std::size_t p = 0;
+            std::vector<MermaidNodeRef> lefts = mermaid_parse_node_list(stmt, p);
+            if (lefts.empty()) {
+                continue;
+            }
+            for (const MermaidNodeRef& node : lefts) {
+                ensure_node(node);
+            }
+            while (true) {
+                mermaid_skip_ws(stmt, p);
+                if (p >= stmt.size()) {
+                    break;
+                }
+                const auto starts = [&](const char* token) {
+                    return stmt.compare(p, std::strlen(token), token) == 0;
+                };
+                std::string label;
+                bool matched = true;
+                if (starts("-->") || starts("---") || starts("==>") || starts("===")) {
+                    p += 3;
+                } else if (starts("-.->")) {
+                    p += 4;
+                } else if (starts("-.-")) {
+                    p += 3;
+                } else if (starts("--")) {
+                    const std::size_t arrow = stmt.find("-->", p + 2);
+                    const std::size_t dash = stmt.find("---", p + 2);
+                    std::size_t at = std::string::npos;
+                    std::size_t oplen = 3;
+                    if (arrow != std::string::npos && (dash == std::string::npos || arrow < dash)) {
+                        at = arrow;
+                    } else if (dash != std::string::npos) {
+                        at = dash;
+                    }
+                    if (at == std::string::npos) {
+                        matched = false;
+                    } else {
+                        label = mermaid_unquote(stmt.substr(p + 2, at - p - 2));
+                        p = at + oplen;
+                    }
+                } else if (starts("-.")) {
+                    const std::size_t arrow = stmt.find(".->", p + 2);
+                    const std::size_t dash = stmt.find("-.", p + 2);
+                    std::size_t at = std::string::npos;
+                    std::size_t oplen = 3;
+                    if (arrow != std::string::npos && (dash == std::string::npos || arrow < dash)) {
+                        at = arrow;
+                        oplen = 3;
+                    } else if (dash != std::string::npos) {
+                        at = dash;
+                        oplen = 2;
+                    }
+                    if (at == std::string::npos) {
+                        matched = false;
+                    } else {
+                        label = mermaid_unquote(stmt.substr(p + 2, at - p - 2));
+                        p = at + oplen;
+                    }
+                } else {
+                    matched = false;
+                }
+                if (!matched) {
+                    break;
+                }
+                mermaid_skip_ws(stmt, p);
+                if (p < stmt.size() && stmt[p] == '|') {
+                    const std::size_t close_pipe = stmt.find('|', p + 1);
+                    if (close_pipe != std::string::npos) {
+                        label = mermaid_unquote(stmt.substr(p + 1, close_pipe - p - 1));
+                        p = close_pipe + 1;
+                    }
+                }
+                std::vector<MermaidNodeRef> rights = mermaid_parse_node_list(stmt, p);
+                if (rights.empty()) {
+                    break;
+                }
+                for (const MermaidNodeRef& node : rights) {
+                    ensure_node(node);
+                }
+                for (const MermaidNodeRef& from : lefts) {
+                    for (const MermaidNodeRef& to : rights) {
+                        if (diagram.edges.size() >= kMaxEdges) {
+                            break;
+                        }
+                        diagram.edges.push_back(PanelEdge{from.id, to.id, label});
+                    }
+                }
+                lefts = std::move(rights);
+            }
+        }
+    }
+    return diagram;
+}
+
+std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
+    if (!root.is_object()) {
+        return std::nullopt;
+    }
+    const JsonValue* blocks_value = root.find("blocks");
+    if (blocks_value == nullptr || !blocks_value->is_array()) {
+        return std::nullopt;
+    }
+    constexpr std::size_t kMaxBlocks = 512;
+    PanelDocument document;
+    if (const JsonValue* title = root.find("title"); title != nullptr && title->is_string()) {
+        document.title = title->as_string();
+    }
+    const auto field_str = [](const JsonValue& obj, const char* key) -> std::string {
+        const JsonValue* value = obj.find(key);
+        return (value != nullptr && value->is_string()) ? value->as_string() : std::string{};
+    };
+    const auto field_runs = [&](const JsonValue& obj, const char* key) {
+        return md_runs(field_str(obj, key));
+    };
+
+    for (const JsonValue& item : *blocks_value->as_array()) {
+        if (document.blocks.size() >= kMaxBlocks) {
+            break;
+        }
+        if (!item.is_object()) {
+            continue;
+        }
+        const std::string kind = lower_ascii(field_str(item, "kind"));
+        if (kind == "heading") {
+            const JsonValue* level_value = item.find("level");
+            int level = level_value != nullptr ? static_cast<int>(level_value->as_int(1)) : 1;
+            level = std::clamp(level, 1, 6);
+            auto runs = field_runs(item, "text");
+            if (!runs.empty()) {
+                PanelBlock block;
+                block.kind = PanelBlockKind::Heading;
+                block.level = level;
+                block.runs = std::move(runs);
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "paragraph") {
+            auto runs = field_runs(item, "text");
+            if (!runs.empty()) {
+                PanelBlock block;
+                block.kind = PanelBlockKind::Paragraph;
+                block.runs = std::move(runs);
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "list") {
+            PanelBlock block;
+            block.kind = PanelBlockKind::List;
+            const JsonValue* ordered = item.find("ordered");
+            block.ordered = ordered != nullptr && ordered->as_bool(false);
+            if (const JsonValue* items = item.find("items"); items != nullptr && items->is_array()) {
+                for (const JsonValue& entry : *items->as_array()) {
+                    if (entry.is_string()) {
+                        block.items.push_back(md_runs(entry.as_string()));
+                    }
+                }
+            }
+            if (!block.items.empty()) {
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "code") {
+            PanelBlock block;
+            block.kind = PanelBlockKind::CodeBlock;
+            block.code = field_str(item, "text");
+            if (!block.code.empty()) {
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "table") {
+            PanelBlock block;
+            block.kind = PanelBlockKind::Table;
+            if (const JsonValue* rows = item.find("rows"); rows != nullptr && rows->is_array()) {
+                for (const JsonValue& row : *rows->as_array()) {
+                    if (!row.is_array()) {
+                        continue;
+                    }
+                    std::vector<std::vector<PanelRun>> row_cells;
+                    for (const JsonValue& cell : *row.as_array()) {
+                        if (cell.is_string()) {
+                            row_cells.push_back(md_runs(cell.as_string()));
+                        } else if (cell.is_number()) {
+                            PanelRun run;
+                            run.text = std::to_string(cell.as_number());
+                            row_cells.push_back({run});
+                        } else {
+                            row_cells.emplace_back();
+                        }
+                    }
+                    block.rows.push_back(std::move(row_cells));
+                }
+            }
+            if (!block.rows.empty()) {
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "image") {
+            const std::string src = field_str(item, "src");
+            const std::string alt = field_str(item, "alt");
+            if (auto image = classify_image_src(src, alt)) {
+                PanelBlock block;
+                block.kind = PanelBlockKind::Image;
+                block.image = std::move(*image);
+                document.blocks.push_back(std::move(block));
+            } else if (!trim_copy(alt).empty()) {
+                PanelBlock block;
+                block.kind = PanelBlockKind::Paragraph;
+                PanelRun run;
+                run.text = alt;
+                block.runs.push_back(std::move(run));
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "chart") {
+            PanelChart chart;
+            chart.chart_type = lower_ascii(field_str(item, "chart_type"));
+            if (chart.chart_type != "bar" && chart.chart_type != "line" && chart.chart_type != "pie") {
+                continue;
+            }
+            chart.title = field_str(item, "title");
+            if (const JsonValue* cats = item.find("categories");
+                cats != nullptr && cats->is_array()) {
+                for (const JsonValue& cat : *cats->as_array()) {
+                    chart.categories.push_back(cat.is_string() ? cat.as_string() : std::string{});
+                }
+            }
+            if (const JsonValue* series = item.find("series");
+                series != nullptr && series->is_array()) {
+                for (const JsonValue& entry : *series->as_array()) {
+                    if (!entry.is_object()) {
+                        continue;
+                    }
+                    PanelChartSeries one;
+                    one.label = field_str(entry, "label");
+                    const JsonValue* values = entry.find("values");
+                    if (values == nullptr || !values->is_array()) {
+                        continue;
+                    }
+                    bool all_numbers = true;
+                    for (const JsonValue& v : *values->as_array()) {
+                        if (!v.is_number()) {
+                            all_numbers = false;
+                            break;
+                        }
+                        one.values.push_back(v.as_number());
+                    }
+                    if (all_numbers && !one.values.empty()) {
+                        chart.series.push_back(std::move(one));
+                    }
+                }
+            }
+            if (!chart.series.empty()) {
+                PanelBlock block;
+                block.kind = PanelBlockKind::Chart;
+                block.chart = std::move(chart);
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "diagram") {
+            PanelDiagram diagram;
+            diagram.title = field_str(item, "title");
+            const std::string direction = field_str(item, "direction");
+            diagram.direction =
+                (direction == "LR" || direction == "RL" || direction == "BT") ? direction : "TD";
+            std::map<std::string, std::size_t> index;
+            const auto ensure = [&](const std::string& id, const std::string& label) {
+                if (id.empty() || index.count(id) != 0) {
+                    return;
+                }
+                index[id] = diagram.nodes.size();
+                diagram.nodes.push_back(PanelNode{id, label.empty() ? id : label});
+            };
+            if (const JsonValue* nodes = item.find("nodes"); nodes != nullptr && nodes->is_array()) {
+                for (const JsonValue& entry : *nodes->as_array()) {
+                    if (!entry.is_object()) {
+                        continue;
+                    }
+                    ensure(field_str(entry, "id"), field_str(entry, "label"));
+                }
+            }
+            if (const JsonValue* edges = item.find("edges"); edges != nullptr && edges->is_array()) {
+                for (const JsonValue& entry : *edges->as_array()) {
+                    if (!entry.is_object()) {
+                        continue;
+                    }
+                    const std::string from = field_str(entry, "from");
+                    const std::string to = field_str(entry, "to");
+                    if (from.empty() || to.empty()) {
+                        continue;
+                    }
+                    ensure(from, "");
+                    ensure(to, "");
+                    diagram.edges.push_back(PanelEdge{from, to, field_str(entry, "label")});
+                }
+            }
+            if (!diagram.nodes.empty()) {
+                PanelBlock block;
+                block.kind = PanelBlockKind::Diagram;
+                block.diagram = std::move(diagram);
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "mermaid") {
+            PanelBlock block;
+            block.kind = PanelBlockKind::Diagram;
+            block.diagram = parse_mermaid_diagram(field_str(item, "source"));
+            if (!block.diagram.nodes.empty()) {
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "markdown") {
+            PanelDocument sub = parse_panel_markdown(field_str(item, "text"));
+            for (PanelBlock& block : sub.blocks) {
+                if (document.blocks.size() >= kMaxBlocks) {
+                    break;
+                }
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "html") {
+            PanelDocument sub = parse_panel_html(field_str(item, "text"));
+            for (PanelBlock& block : sub.blocks) {
+                if (document.blocks.size() >= kMaxBlocks) {
+                    break;
+                }
+                document.blocks.push_back(std::move(block));
+            }
+        } else if (kind == "hr") {
+            PanelBlock block;
+            block.kind = PanelBlockKind::HorizontalRule;
+            document.blocks.push_back(std::move(block));
+        }
+        // Unknown kinds are skipped (degrade silently).
+    }
     enforce_image_budget(document);
     return document;
 }

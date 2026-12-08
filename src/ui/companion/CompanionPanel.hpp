@@ -37,8 +37,9 @@ private:
                      const std::vector<services::companion::PanelRun>& runs);
     GtkWidget* make_image_widget(const services::companion::PanelImage& image);
     GtkWidget* make_table_widget(const services::companion::PanelBlock& block);
+    GtkWidget* make_chart_widget(const services::companion::PanelBlock& block);
+    GtkWidget* make_diagram_widget(const services::companion::PanelBlock& block);
 
-    static gboolean on_activate_link(GtkTextView* view, GtkTextIter* iter, gpointer data);
     static void on_close_clicked(GtkButton* /*button*/, gpointer data);
     static gboolean on_close_request(GtkWidget* /*window*/, gpointer data);
     static void on_destroy(GtkWidget* /*window*/, gpointer data);

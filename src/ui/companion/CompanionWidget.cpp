@@ -2,11 +2,14 @@
 
 #include "ui/LayerSurface.hpp"
 #include "ui/sidebar/VerticalRevealClip.hpp"
+#include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
 #include <gtk4-layer-shell/gtk4-layer-shell.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <unistd.h>
 #include <utility>
 
 namespace realmheart::ui::companion {
@@ -101,9 +104,11 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     fire_core(services::companion::CompanionEvent::component_enabled());
     // The bridge worker drives real gateway reachability from here.
     start_bridge_worker();
+    start_panel_listener();
 }
 
 CompanionController::~CompanionController() {
+    stop_panel_listener();
     panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
     {
@@ -639,6 +644,189 @@ Remote images, scripts, and event handlers never reach this surface.
 void CompanionController::present_demo_inbox_card() {
     present_inbox_card("demo-notice-1",
                        "Demo notice: a background check finished and needs nothing from you. Dismiss it freely.");
+}
+
+void CompanionController::start_panel_listener() {
+    std::string path;
+    if (const char* env = g_getenv("REALMHEART_COMPANION_SOCK"); env != nullptr && env[0] != '\0') {
+        path = env;
+    } else if (const char* runtime = g_getenv("XDG_RUNTIME_DIR");
+               runtime != nullptr && runtime[0] != '\0') {
+        path = std::string(runtime) + "/realmheart-companion.sock";
+    } else {
+        path = std::string(g_get_home_dir()) + "/.local/state/realmheart/realmheart-companion.sock";
+    }
+    gchar* dir = g_path_get_dirname(path.c_str());
+    g_mkdir_with_parents(dir, 0700);
+    g_free(dir);
+    ::unlink(path.c_str()); // stale socket from a previous shell incarnation
+    GSocketAddress* address = g_unix_socket_address_new(path.c_str());
+    panel_service_ = g_socket_service_new();
+    GError* error = nullptr;
+    if (!g_socket_listener_add_address(G_SOCKET_LISTENER(panel_service_), address, G_SOCKET_TYPE_STREAM,
+                                        G_SOCKET_PROTOCOL_DEFAULT, nullptr, nullptr, &error)) {
+        g_warning("companion-panel: could not bind %s: %s", path.c_str(),
+                  error != nullptr ? error->message : "unknown error");
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        g_clear_object(&panel_service_);
+        g_object_unref(address);
+        return;
+    }
+    g_object_unref(address);
+    panel_socket_path_ = std::move(path);
+    panel_incoming_handler_ =
+        g_signal_connect(panel_service_, "incoming", G_CALLBACK(on_panel_incoming), this);
+    g_socket_service_start(panel_service_);
+}
+
+void CompanionController::stop_panel_listener() {
+    for (PanelReadState* state : panel_reads_) {
+        state->self = nullptr;
+        if (state->input != nullptr) {
+            g_input_stream_close(state->input, nullptr, nullptr);
+        }
+    }
+    panel_reads_.clear();
+    if (panel_service_ != nullptr) {
+        if (panel_incoming_handler_ != 0) {
+            g_signal_handler_disconnect(panel_service_, panel_incoming_handler_);
+            panel_incoming_handler_ = 0;
+        }
+        g_socket_service_stop(panel_service_);
+        g_clear_object(&panel_service_);
+    }
+    if (!panel_socket_path_.empty()) {
+        ::unlink(panel_socket_path_.c_str());
+        panel_socket_path_.clear();
+    }
+}
+
+gboolean CompanionController::on_panel_incoming(GSocketService* /*service*/,
+                                                GSocketConnection* connection, GObject* /*source*/,
+                                                gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    auto* state = new PanelReadState();
+    state->self = self;
+    state->connection = G_SOCKET_CONNECTION(g_object_ref(connection));
+    state->input = G_INPUT_STREAM(g_object_ref(g_io_stream_get_input_stream(G_IO_STREAM(connection))));
+    state->output = G_OUTPUT_STREAM(g_object_ref(g_io_stream_get_output_stream(G_IO_STREAM(connection))));
+    self->panel_reads_.insert(state);
+    g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
+                              nullptr, on_panel_read_finish, state);
+    return TRUE; // handled
+}
+
+void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* state = static_cast<PanelReadState*>(data);
+    CompanionController* self = state->self;
+    constexpr std::size_t kMaxPayload = 1024 * 1024;
+    GError* error = nullptr;
+    const gssize n = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
+    bool complete = false;
+    if (n > 0) {
+        state->buffer.append(state->chunk, static_cast<std::size_t>(n));
+        complete = state->buffer.find('\n') != std::string::npos ||
+                   state->buffer.size() > kMaxPayload;
+    } else {
+        complete = true; // EOF or error: finish with whatever arrived
+    }
+    if (!complete) {
+        g_input_stream_read_async(state->input, state->chunk, sizeof(state->chunk), G_PRIORITY_DEFAULT,
+                                  nullptr, on_panel_read_finish, state);
+        return;
+    }
+
+    std::string result_text;
+    if (self != nullptr) {
+        if (n < 0 || state->buffer.size() > kMaxPayload) {
+            result_text = "Error: malformed or oversized payload";
+        } else {
+            const std::size_t newline = state->buffer.find('\n');
+            const std::string line = state->buffer.substr(0, newline);
+            result_text = self->dispatch_panel_payload(line);
+        }
+        self->panel_reads_.erase(state);
+    }
+    if (self != nullptr && state->output != nullptr) {
+        const services::companion::JsonValue reply(
+            services::companion::JsonValue::Object{{"result", services::companion::JsonValue(result_text)}});
+        const std::string payload = reply.dump() + "\n";
+        GError* write_error = nullptr;
+        g_output_stream_write_all(state->output, payload.data(), payload.size(), nullptr, nullptr,
+                                  &write_error);
+        if (write_error != nullptr) {
+            g_error_free(write_error);
+        }
+    }
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (state->input != nullptr) {
+        g_input_stream_close(state->input, nullptr, nullptr);
+        g_object_unref(state->input);
+    }
+    if (state->output != nullptr) {
+        g_output_stream_close(state->output, nullptr, nullptr);
+        g_object_unref(state->output);
+    }
+    if (state->connection != nullptr) {
+        g_object_unref(state->connection);
+    }
+    delete state;
+}
+
+std::string CompanionController::dispatch_panel_payload(const std::string& line) {
+    using services::companion::JsonValue;
+    const auto parsed = JsonValue::parse(line);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return "Error: malformed payload";
+    }
+    const auto str_field = [&](const char* key) -> std::string {
+        const JsonValue* value = parsed->find(key);
+        return (value != nullptr && value->is_string()) ? value->as_string() : std::string{};
+    };
+    const std::string tool = str_field("tool");
+    if (tool == "show_panel") {
+        const std::string title = str_field("title");
+        if (const JsonValue* document = parsed->find("document"); document != nullptr) {
+            auto built = services::companion::panel_document_from_json(*document);
+            if (!built.has_value()) {
+                return "Error: invalid panel document";
+            }
+            show_panel_document(std::move(*built), title);
+            return "panel shown";
+        }
+        if (const JsonValue* markdown = parsed->find("markdown");
+            markdown != nullptr && markdown->is_string()) {
+            show_panel_document(services::companion::parse_panel_markdown(markdown->as_string()), title);
+            return "panel shown";
+        }
+        if (const JsonValue* html = parsed->find("html"); html != nullptr && html->is_string()) {
+            show_panel_document(services::companion::parse_panel_html(html->as_string()), title);
+            return "panel shown";
+        }
+        return "Error: show_panel needs document, markdown, or html";
+    }
+    if (tool == "inbox_card") {
+        std::string id = str_field("id");
+        if (id.empty()) {
+            id = "notice-" + std::to_string(++panel_notice_seq_);
+        }
+        const std::string summary = str_field("summary");
+        if (summary.empty()) {
+            return "Error: inbox_card needs a summary";
+        }
+        const std::string urgency = str_field("urgency");
+        const auto level = urgency == "urgent" ? services::companion::Urgency::Urgent
+                           : urgency == "low"  ? services::companion::Urgency::Low
+                                               : services::companion::Urgency::Normal;
+        fire_core(services::companion::CompanionEvent::proactive_notice(
+            id, summary, services::companion::NoticeSource::PluginTool, level));
+        return "card presented";
+    }
+    return "Error: unknown tool";
 }
 
 void CompanionController::submit_entry_text() {

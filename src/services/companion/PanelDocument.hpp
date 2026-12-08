@@ -8,6 +8,8 @@
 
 namespace realmheart::services::companion {
 
+class JsonValue;
+
 // Detached-panel content model (Architecture §5.3/§5.4). Pure and GTK-free:
 // the sanitised-HTML and markdown-subset parsers below produce this model,
 // the GTK panel surface renders it. Nothing outside the subset survives
@@ -33,7 +35,57 @@ struct PanelImage {
     bool operator==(const PanelImage&) const = default;
 };
 
-enum class PanelBlockKind { Heading, Paragraph, List, CodeBlock, Table, Image, HorizontalRule };
+enum class PanelBlockKind {
+    Heading,
+    Paragraph,
+    List,
+    CodeBlock,
+    Table,
+    Image,
+    HorizontalRule,
+    Chart,
+    Diagram,
+};
+
+struct PanelChartSeries {
+    std::string label;
+    std::vector<double> values;
+
+    bool operator==(const PanelChartSeries&) const = default;
+};
+
+struct PanelChart {
+    std::string chart_type; // "bar" | "line" | "pie"
+    std::string title;
+    std::vector<std::string> categories;
+    std::vector<PanelChartSeries> series;
+
+    bool operator==(const PanelChart&) const = default;
+};
+
+struct PanelNode {
+    std::string id;
+    std::string label;
+
+    bool operator==(const PanelNode&) const = default;
+};
+
+struct PanelEdge {
+    std::string from;
+    std::string to;
+    std::string label;
+
+    bool operator==(const PanelEdge&) const = default;
+};
+
+struct PanelDiagram {
+    std::string title;
+    std::string direction; // "TD" (default) | "LR" | "RL" | "BT"
+    std::vector<PanelNode> nodes;
+    std::vector<PanelEdge> edges;
+
+    bool operator==(const PanelDiagram&) const = default;
+};
 
 struct PanelBlock {
     PanelBlockKind kind = PanelBlockKind::Paragraph;
@@ -43,7 +95,9 @@ struct PanelBlock {
     std::vector<std::vector<PanelRun>> items; // List items (each item's runs)
     std::string code;                         // CodeBlock (verbatim)
     std::vector<std::vector<std::vector<PanelRun>>> rows; // rows -> cells -> runs
-    PanelImage image;                         // Image
+    PanelImage image;                                     // Image
+    PanelChart chart;                                     // Chart
+    PanelDiagram diagram;                                 // Diagram
 
     bool operator==(const PanelBlock&) const = default;
 };
@@ -71,6 +125,20 @@ PanelDocument parse_panel_markdown(const std::string& markdown);
 // Link policy sink check (http/https/mailto only), shared with the panel
 // surface so hand-built runs are re-validated before any launch.
 bool panel_link_url_allowed(const std::string& url);
+
+// Mermaid subset -> diagram model: `graph TD|LR|RL|BT` / `flowchart ...`
+// headers, node shapes A[label] A(label) A((label)) A{label} A[[label]],
+// edges --> --- -.-> -.- ==> === with -- text --> / -->|text| labels and
+// `&` fan-out, `subgraph` flattened. Unknown statements are ignored.
+PanelDiagram parse_mermaid_diagram(const std::string& source);
+
+// Structured document builder for the plugin transport: consumes the
+// JSON schema documented on parse_panel_markdown's sibling builders —
+// {title?, blocks:[{kind, ...}]} with kinds heading/paragraph/list/code/
+// table/image/chart/diagram/mermaid/markdown/html/hr. Unknown kinds and
+// malformed blocks are skipped; returns nullopt only when the root shape
+// is wrong. Image budget (count/bytes) is enforced like the parsers.
+std::optional<PanelDocument> panel_document_from_json(const JsonValue& root);
 
 // Header-only image dimension probe (no decode). Returns (width, height)
 // for PNG/GIF/BMP/JPEG/WebP(VP8X/VP8L/VP8)/ICO inputs, or nullopt when the

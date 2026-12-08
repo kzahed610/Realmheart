@@ -1,3 +1,4 @@
+#include "services/companion/GatewayProtocol.hpp"
 #include "services/companion/PanelDocument.hpp"
 
 #include <algorithm>
@@ -444,6 +445,82 @@ void test_image_budget() {
     require(images == 32, "budget: at most 32 images per document");
 }
 
+void test_mermaid_subset() {
+    const auto diagram = parse_mermaid_diagram(
+        "graph LR\n"
+        "%% a comment\n"
+        "A[Start] --> B{Decision}\n"
+        "B -- yes --> C((Done))\n"
+        "B -->|no| D[Retry]\n"
+        "D --> A\n"
+        "subgraph Group\n"
+        "E --> F\n"
+        "end\n"
+        "A & F --> G\n");
+    require(diagram.direction == "LR", "mermaid: direction parsed");
+    require(diagram.nodes.size() == 7, "mermaid: nodes deduped (A B C D E F G)");
+    require(diagram.nodes[0].label == "Start", "mermaid: bracket label kept");
+    require(diagram.nodes[1].label == "Decision", "mermaid: brace label kept");
+    require(diagram.nodes[2].label == "Done", "mermaid: circle label kept");
+    bool saw_yes = false;
+    bool saw_no = false;
+    bool saw_fanout = false;
+    for (const PanelEdge& edge : diagram.edges) {
+        if (edge.from == "B" && edge.to == "C" && edge.label == "yes") {
+            saw_yes = true;
+        }
+        if (edge.from == "B" && edge.to == "D" && edge.label == "no") {
+            saw_no = true;
+        }
+        if (edge.from == "F" && edge.to == "G") {
+            saw_fanout = true;
+        }
+    }
+    require(saw_yes, "mermaid: -- label --> edge label");
+    require(saw_no, "mermaid: -->|label| edge label");
+    require(saw_fanout, "mermaid: & fan-out source");
+    const auto bare = parse_mermaid_diagram("A\n");
+    require(bare.nodes.size() == 1 && bare.nodes[0].label == "A" && bare.direction == "TD",
+            "mermaid: bare node with default direction");
+}
+
+void test_json_document_builder() {
+    const auto parsed = JsonValue::parse(
+        R"({"title":"Dash","blocks":[
+          {"kind":"heading","level":9,"text":"Head"},
+          {"kind":"paragraph","text":"Some **bold** text"},
+          {"kind":"chart","chart_type":"bar","title":"Sales","categories":["Q1","Q2"],
+           "series":[{"label":"2025","values":[3,7]},{"label":"bad","values":["x"]}]},
+          {"kind":"diagram","nodes":[{"id":"a","label":"Alpha"},{"id":"b"}],
+           "edges":[{"from":"a","to":"b","label":"go"},{"from":"b","to":"c"}]},
+          {"kind":"mermaid","source":"graph TD\nX --> Y"},
+          {"kind":"bogus","text":"skip me"},
+          {"kind":"image","src":"https://evil.test/x.png","alt":"remote"},
+          {"kind":"chart","chart_type":"scatter","series":[{"label":"s","values":[1]}]}
+        ]})");
+    require(parsed.has_value(), "json: parses");
+    const auto doc = panel_document_from_json(*parsed);
+    require(doc.has_value() && doc->title == "Dash", "json: root shape + title");
+    require(doc->blocks.size() == 6, "json: unknown/bad blocks skipped (heading,para,chart,diagram,mermaid,image-alt)");
+    require(doc->blocks[0].kind == PanelBlockKind::Heading && doc->blocks[0].level == 6,
+            "json: heading level clamped");
+    require(doc->blocks[2].kind == PanelBlockKind::Chart && doc->blocks[2].chart.series.size() == 1 &&
+                doc->blocks[2].chart.series[0].values == std::vector<double>{3, 7},
+            "json: chart series filtered to numeric");
+    require(doc->blocks[3].kind == PanelBlockKind::Diagram && doc->blocks[3].diagram.nodes.size() == 3 &&
+                doc->blocks[3].diagram.edges.size() == 2,
+            "json: diagram implicit endpoint node");
+    require(doc->blocks[4].kind == PanelBlockKind::Diagram && doc->blocks[4].diagram.nodes.size() == 2,
+            "json: mermaid block");
+    require(doc->blocks[5].kind == PanelBlockKind::Paragraph &&
+                runs_text(doc->blocks[5].runs) == "remote",
+            "json: remote image degraded to alt");
+    require(!panel_document_from_json(JsonValue::parse("[1,2]").value()).has_value(),
+            "json: non-object root rejected");
+    require(!panel_document_from_json(JsonValue::parse(R"({"title":"x"})").value()).has_value(),
+            "json: missing blocks rejected");
+}
+
 } // namespace
 
 int main() {
@@ -462,6 +539,8 @@ int main() {
     test_input_cap_and_link_validator();
     test_probe_dimensions();
     test_image_budget();
+    test_mermaid_subset();
+    test_json_document_builder();
     std::cout << "PanelDocument tests passed (" << g_checks << " checks)\n";
     return 0;
 }

@@ -21,6 +21,11 @@ using services::companion::PanelBlock;
 using services::companion::PanelBlockKind;
 using services::companion::PanelDocument;
 using services::companion::PanelImage;
+using services::companion::PanelChart;
+using services::companion::PanelChartSeries;
+using services::companion::PanelDiagram;
+using services::companion::PanelEdge;
+using services::companion::PanelNode;
 using services::companion::PanelRun;
 using services::companion::panel_link_url_allowed;
 
@@ -95,8 +100,10 @@ void insert_runs_into(GtkTextBuffer* buffer, GtkTextIter* iter, GtkTextTagTable*
         if (run.text.empty()) {
             continue;
         }
-        GtkTextIter start = *iter;
+        const int start_offset = gtk_text_iter_get_offset(iter);
         gtk_text_buffer_insert(buffer, iter, run.text.data(), static_cast<int>(run.text.size()));
+        GtkTextIter start;
+        gtk_text_buffer_get_iter_at_offset(buffer, &start, start_offset);
         GtkTextIter end = *iter;
         if (run.bold) {
             gtk_text_buffer_apply_tag(buffer, bold, &start, &end);
@@ -121,6 +128,54 @@ void insert_runs_into(GtkTextBuffer* buffer, GtkTextIter* iter, GtkTextTagTable*
     }
 }
 
+void launch_link_at_iter(GtkTextIter* iter) {
+    GSList* tags = gtk_text_iter_get_tags(iter);
+    for (GSList* node = tags; node != nullptr; node = node->next) {
+        auto* tag = GTK_TEXT_TAG(node->data);
+        gchar* name = nullptr;
+        g_object_get(tag, "name", &name, nullptr);
+        if (name != nullptr && std::string(name).starts_with("link:")) {
+            const std::string url = std::string(name).substr(5);
+            if (!panel_link_url_allowed(url)) {
+                g_warning("companion-panel: blocked disallowed link target");
+            } else {
+                GError* error = nullptr;
+                if (!g_app_info_launch_default_for_uri(url.c_str(), nullptr, &error) && error != nullptr) {
+                    g_warning("companion-panel: could not open link: %s", error->message);
+                    g_error_free(error);
+                }
+            }
+            g_free(name);
+            break;
+        }
+        g_free(name);
+    }
+    g_slist_free(tags);
+}
+
+// GTK4 has no activate-link signal: clicks are resolved manually through
+// the iter at the press location. Links never navigate in-panel (§5.4).
+void panel_text_clicked(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, gdouble y,
+                        gpointer /*data*/) {
+    GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!GTK_IS_TEXT_VIEW(widget)) {
+        return;
+    }
+    GtkTextIter iter;
+    if (!gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(widget), &iter, static_cast<int>(x),
+                                            static_cast<int>(y))) {
+        return;
+    }
+    launch_link_at_iter(&iter);
+}
+
+void add_link_click_gesture(GtkWidget* view) {
+    auto* click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
+    g_signal_connect(click, "pressed", G_CALLBACK(panel_text_clicked), nullptr);
+    gtk_widget_add_controller(view, GTK_EVENT_CONTROLLER(click));
+}
+
 bool raster_format_allowed(const char* name) {
     if (name == nullptr) {
         return false;
@@ -137,6 +192,357 @@ bool raster_format_allowed(const char* name) {
 constexpr std::size_t kMaxImageDimension = 8192;
 constexpr long long kMaxImagePixels = 16LL * 1024 * 1024;
 constexpr std::size_t kMaxImageFileBytes = 16 * 1024 * 1024;
+
+// --- chart + diagram drawing (predefined layout; theming is a later pass) ---
+
+struct DiagramLayout {
+    std::map<std::string, int> layer_of;
+    int layer_count = 1;
+    int max_layer_size = 1;
+};
+
+DiagramLayout layout_diagram_layers(const PanelDiagram& diagram) {
+    DiagramLayout layout;
+    for (const PanelNode& node : diagram.nodes) {
+        layout.layer_of[node.id] = 0;
+    }
+    // Longest-path layering by relaxation (cycles settle by cap).
+    for (std::size_t pass = 0; pass < diagram.nodes.size(); ++pass) {
+        bool changed = false;
+        for (const PanelEdge& edge : diagram.edges) {
+            const auto from = layout.layer_of.find(edge.from);
+            const auto to = layout.layer_of.find(edge.to);
+            if (from == layout.layer_of.end() || to == layout.layer_of.end()) {
+                continue;
+            }
+            if (to->second < from->second + 1) {
+                to->second = from->second + 1;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    std::map<int, int> sizes;
+    for (const auto& [id, layer] : layout.layer_of) {
+        (void)id;
+        sizes[layer] += 1;
+        layout.layer_count = std::max(layout.layer_count, layer + 1);
+    }
+    for (const auto& [layer, size] : sizes) {
+        (void)layer;
+        layout.max_layer_size = std::max(layout.max_layer_size, size);
+    }
+    return layout;
+}
+
+const double kChartPalette[8][4] = {
+    {0.45, 0.65, 0.95, 1.0}, {0.95, 0.65, 0.40, 1.0}, {0.55, 0.85, 0.55, 1.0}, {0.85, 0.55, 0.75, 1.0},
+    {0.95, 0.85, 0.45, 1.0}, {0.50, 0.80, 0.85, 1.0}, {0.90, 0.50, 0.50, 1.0}, {0.70, 0.70, 0.85, 1.0},
+};
+
+std::string chart_format_value(double value) {
+    char buffer[32];
+    if (value == static_cast<double>(static_cast<long long>(value)) &&
+        std::abs(value) < 1.0e15) {
+        std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(value));
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%.4g", value);
+    }
+    return buffer;
+}
+
+void draw_chart_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data) {
+    const auto* block = static_cast<const PanelBlock*>(data);
+    const PanelChart& chart = block->chart;
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 11.0);
+
+    if (!chart.series.empty() && chart.chart_type == "pie") {
+        const PanelChartSeries& series = chart.series.front();
+        double total = 0.0;
+        for (double v : series.values) {
+            total += std::abs(v);
+        }
+        const double cx = width / 2.0;
+        const double cy = height / 2.0;
+        const double radius = std::min(width, height) / 2.0 - 34.0;
+        if (radius <= 10.0 || total <= 0.0) {
+            return;
+        }
+        double angle = -1.57079632679;
+        for (std::size_t i = 0; i < series.values.size(); ++i) {
+            const double frac = std::abs(series.values[i]) / total;
+            const double sweep = frac * 6.28318530718;
+            const double* color = kChartPalette[i % 8];
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], color[3]);
+            cairo_move_to(cr, cx, cy);
+            cairo_arc(cr, cx, cy, radius, angle, angle + sweep);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            const double mid = angle + sweep / 2.0;
+            const std::string label = (i < chart.categories.size() ? chart.categories[i] : series.label) +
+                                      " " + chart_format_value(series.values[i]);
+            cairo_text_extents_t ext{};
+            cairo_text_extents(cr, label.c_str(), &ext);
+            cairo_set_source_rgba(cr, 0.92, 0.92, 0.94, 1.0);
+            cairo_move_to(cr, cx + std::cos(mid) * radius * 0.62 - ext.width / 2.0,
+                          cy + std::sin(mid) * radius * 0.62 + ext.height / 2.0);
+            cairo_show_text(cr, label.c_str());
+            angle += sweep;
+        }
+        return;
+    }
+
+    const double margin_left = 52.0;
+    const double margin_right = 12.0;
+    const double margin_top = 14.0;
+    const double margin_bottom = 28.0;
+    const double plot_w = std::max(10.0, width - margin_left - margin_right);
+    const double plot_h = std::max(10.0, height - margin_top - margin_bottom);
+
+    double vmin = 0.0;
+    double vmax = 0.0;
+    std::size_t points = chart.categories.size();
+    for (const PanelChartSeries& series : chart.series) {
+        points = std::max(points, series.values.size());
+        for (double v : series.values) {
+            vmin = std::min(vmin, v);
+            vmax = std::max(vmax, v);
+        }
+    }
+    if (points == 0 || vmax == vmin) {
+        return;
+    }
+    const double span = vmax - vmin;
+    const auto y_for = [&](double v) {
+        return margin_top + plot_h * (1.0 - (v - vmin) / span);
+    };
+    const double group_w = plot_w / static_cast<double>(points);
+    const double baseline_y = y_for(0.0);
+
+    // Axes + extreme tick labels.
+    cairo_set_source_rgba(cr, 0.55, 0.55, 0.60, 0.9);
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, margin_left, margin_top);
+    cairo_line_to(cr, margin_left, margin_top + plot_h);
+    cairo_line_to(cr, margin_left + plot_w, margin_top + plot_h);
+    cairo_stroke(cr);
+    cairo_move_to(cr, margin_left, baseline_y);
+    cairo_line_to(cr, margin_left + plot_w, baseline_y);
+    cairo_stroke(cr);
+    cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
+    const std::string top_label = chart_format_value(vmax);
+    cairo_move_to(cr, margin_left - 6.0 - 0.0, margin_top + 4.0);
+    cairo_text_extents_t ext{};
+    cairo_text_extents(cr, top_label.c_str(), &ext);
+    cairo_move_to(cr, margin_left - ext.width - 6.0, margin_top + 4.0);
+    cairo_show_text(cr, top_label.c_str());
+    const std::string bottom_label = chart_format_value(vmin);
+    cairo_text_extents(cr, bottom_label.c_str(), &ext);
+    cairo_move_to(cr, margin_left - ext.width - 6.0, margin_top + plot_h + 4.0);
+    cairo_show_text(cr, bottom_label.c_str());
+
+    if (chart.chart_type == "line") {
+        for (std::size_t s = 0; s < chart.series.size(); ++s) {
+            const PanelChartSeries& series = chart.series[s];
+            const double* color = kChartPalette[s % 8];
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], color[3]);
+            cairo_set_line_width(cr, 2.0);
+            const std::size_t n = series.values.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                const double x = n == 1 ? margin_left + plot_w / 2.0
+                                        : margin_left + plot_w * static_cast<double>(i) / (n - 1);
+                const double y = y_for(series.values[i]);
+                if (i == 0) {
+                    cairo_move_to(cr, x, y);
+                } else {
+                    cairo_line_to(cr, x, y);
+                }
+            }
+            cairo_stroke(cr);
+            cairo_set_line_width(cr, 1.0);
+            for (std::size_t i = 0; i < n; ++i) {
+                const double x = n == 1 ? margin_left + plot_w / 2.0
+                                        : margin_left + plot_w * static_cast<double>(i) / (n - 1);
+                cairo_arc(cr, x, y_for(series.values[i]), 3.0, 0.0, 6.28318530718);
+                cairo_fill(cr);
+            }
+        }
+    } else { // bar (default)
+        const double series_count = static_cast<double>(std::max<std::size_t>(chart.series.size(), 1));
+        const double bar_w = std::max(2.0, (group_w * 0.72) / series_count);
+        for (std::size_t s = 0; s < chart.series.size(); ++s) {
+            const PanelChartSeries& series = chart.series[s];
+            const double* color = kChartPalette[s % 8];
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], color[3]);
+            for (std::size_t i = 0; i < series.values.size() && i < points; ++i) {
+                const double x = margin_left + group_w * static_cast<double>(i) +
+                                 (group_w * 0.72) * (1.0 - 1.0 / series_count) / 2.0 +
+                                 bar_w * static_cast<double>(s);
+                const double y = y_for(series.values[i]);
+                const double top = std::min(y, baseline_y);
+                const double hgt = std::max(1.0, std::abs(baseline_y - y));
+                cairo_rectangle(cr, x, top, bar_w, hgt);
+                cairo_fill(cr);
+            }
+        }
+    }
+
+    // Category labels under groups.
+    cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
+    for (std::size_t i = 0; i < points; ++i) {
+        std::string label = i < chart.categories.size() ? chart.categories[i] : std::to_string(i + 1);
+        if (label.size() > 14) {
+            label = label.substr(0, 13) + "…";
+        }
+        cairo_text_extents_t label_ext{};
+        cairo_text_extents(cr, label.c_str(), &label_ext);
+        const double cx = margin_left + group_w * (static_cast<double>(i) + 0.5);
+        cairo_move_to(cr, cx - label_ext.width / 2.0, margin_top + plot_h + 16.0);
+        cairo_show_text(cr, label.c_str());
+    }
+}
+
+void rounded_rect_path(cairo_t* cr, double x, double y, double w, double h, double r) {
+    r = std::min(r, std::min(w, h) / 2.0);
+    cairo_new_path(cr);
+    cairo_move_to(cr, x + r, y);
+    cairo_line_to(cr, x + w - r, y);
+    cairo_arc(cr, x + w - r, y + r, r, -1.57079632679, 0.0);
+    cairo_line_to(cr, x + w, y + h - r);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, 1.57079632679);
+    cairo_line_to(cr, x + r, y + h);
+    cairo_arc(cr, x + r, y + h - r, r, 1.57079632679, 3.14159265359);
+    cairo_line_to(cr, x, y + r);
+    cairo_arc(cr, x + r, y + r, r, 3.14159265359, 4.71238898038);
+    cairo_close_path(cr);
+}
+
+void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data) {
+    const auto* block = static_cast<const PanelBlock*>(data);
+    const PanelDiagram& diagram = block->diagram;
+    const DiagramLayout layout = layout_diagram_layers(diagram);
+    const bool horizontal = diagram.direction == "LR" || diagram.direction == "RL";
+    const bool flip_main = diagram.direction == "RL" || diagram.direction == "BT";
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 12.0);
+
+    std::map<std::string, std::pair<double, double>> center;
+    std::map<std::string, std::pair<double, double>> box_size;
+    // Assign slots per layer deterministically in node order.
+    std::map<int, int> next_slot;
+    for (const PanelNode& node : diagram.nodes) {
+        const int layer = layout.layer_of.at(node.id);
+        const int slot = next_slot[layer]++;
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, node.label.c_str(), &ext);
+        const double bw = ext.width + 24.0;
+        const double bh = 34.0;
+        box_size[node.id] = {bw, bh};
+        const int eff_layer = flip_main ? (layout.layer_count - 1 - layer) : layer;
+        double x = 0.0;
+        double y = 0.0;
+        if (!horizontal) {
+            const int layer_size = [&] {
+                int n = 0;
+                for (const auto& [id, l] : layout.layer_of) {
+                    (void)id;
+                    if (l == layer) {
+                        ++n;
+                    }
+                }
+                return std::max(1, n);
+            }();
+            x = width * (static_cast<double>(slot + 1) / (layer_size + 1)) - bw / 2.0;
+            y = 24.0 + eff_layer * 92.0;
+        } else {
+            const int layer_height = static_cast<int>(height - 48.0);
+            (void)layer_height;
+            x = 24.0 + eff_layer * std::max(140.0, (width - 48.0) / std::max(1, layout.layer_count));
+            const int layer_size = [&] {
+                int n = 0;
+                for (const auto& [id, l] : layout.layer_of) {
+                    (void)id;
+                    if (l == layer) {
+                        ++n;
+                    }
+                }
+                return std::max(1, n);
+            }();
+            y = height * (static_cast<double>(slot + 1) / (layer_size + 1)) - bh / 2.0;
+        }
+        center[node.id] = {x + bw / 2.0, y + bh / 2.0};
+        box_size[node.id] = {bw, bh};
+    }
+
+    const auto corner = [&](const std::string& id) {
+        const auto c = center[id];
+        const auto sz = box_size[id];
+        return std::pair<double, double>{c.first - sz.first / 2.0, c.second - sz.second / 2.0};
+    };
+
+    // Edges first (under nodes).
+    cairo_set_line_width(cr, 1.5);
+    for (const PanelEdge& edge : diagram.edges) {
+        const auto from_it = center.find(edge.from);
+        const auto to_it = center.find(edge.to);
+        if (from_it == center.end() || to_it == center.end()) {
+            continue;
+        }
+        const double x1 = from_it->second.first;
+        const double y1 = from_it->second.second;
+        const double x2 = to_it->second.first;
+        const double y2 = to_it->second.second;
+        cairo_set_source_rgba(cr, 0.65, 0.65, 0.70, 0.9);
+        cairo_move_to(cr, x1, y1);
+        cairo_line_to(cr, x2, y2);
+        cairo_stroke(cr);
+        const double dx = x2 - x1;
+        const double dy = y2 - y1;
+        const double len = std::max(1.0, std::sqrt(dx * dx + dy * dy));
+        const double ux = dx / len;
+        const double uy = dy / len;
+        const double px = -uy;
+        const double py = ux;
+        const double ah = 9.0;
+        const double tipx = x2 - ux * 20.0;
+        const double tipy = y2 - uy * 20.0;
+        cairo_move_to(cr, tipx, tipy);
+        cairo_line_to(cr, tipx - ux * ah + px * ah * 0.5, tipy - uy * ah + py * ah * 0.5);
+        cairo_line_to(cr, tipx - ux * ah - px * ah * 0.5, tipy - uy * ah - py * ah * 0.5);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, 0.75, 0.75, 0.80, 1.0);
+        cairo_fill(cr);
+        if (!edge.label.empty()) {
+            cairo_text_extents_t ext{};
+            cairo_text_extents(cr, edge.label.c_str(), &ext);
+            cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
+            cairo_move_to(cr, (x1 + x2) / 2.0 - ext.width / 2.0, (y1 + y2) / 2.0 - 6.0);
+            cairo_show_text(cr, edge.label.c_str());
+        }
+    }
+
+    // Nodes.
+    for (const PanelNode& node : diagram.nodes) {
+        const auto [bx, by] = corner(node.id);
+        const auto [bw, bh] = box_size[node.id];
+        cairo_set_source_rgba(cr, 0.22, 0.23, 0.28, 0.97);
+        rounded_rect_path(cr, bx, by, bw, bh, 8.0);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, 0.70, 0.70, 0.75, 1.0);
+        cairo_set_line_width(cr, 1.0);
+        rounded_rect_path(cr, bx, by, bw, bh, 8.0);
+        cairo_stroke(cr);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, node.label.c_str(), &ext);
+        cairo_set_source_rgba(cr, 0.92, 0.92, 0.94, 1.0);
+        cairo_move_to(cr, bx + (bw - ext.width) / 2.0, by + (bh + ext.height) / 2.0 - ext.y_bearing);
+        cairo_show_text(cr, node.label.c_str());
+    }
+}
+
 
 // Decode with format allowlist + dimension gates BEFORE full rasterization:
 // the pixbuf loader is fed in chunks and format/size are rejected as soon
@@ -364,7 +770,7 @@ void CompanionPanel::build_window() {
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), this);
     gtk_widget_add_controller(window_, keys);
-    g_signal_connect(text_view_, "activate-link", G_CALLBACK(on_activate_link), this);
+    add_link_click_gesture(GTK_WIDGET(text_view_));
 }
 
 bool CompanionPanel::visible() const {
@@ -484,7 +890,7 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
             GtkTextIter cell_iter;
             gtk_text_buffer_get_end_iter(cell_buffer, &cell_iter);
             insert_runs_into(cell_buffer, &cell_iter, cell_table, cell, nullptr);
-            g_signal_connect(cell_view, "activate-link", G_CALLBACK(on_activate_link), this);
+            add_link_click_gesture(GTK_WIDGET(cell_view));
             if (row_index == 0) {
                 gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-head");
             }
@@ -494,6 +900,52 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
         ++row_index;
     }
     return grid;
+}
+
+GtkWidget* CompanionPanel::make_chart_widget(const PanelBlock& block) {
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_hexpand(box, TRUE);
+    if (!block.chart.title.empty()) {
+        auto* title = gtk_label_new(block.chart.title.c_str());
+        gtk_widget_add_css_class(title, "realmheart-companion-panel-title");
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_box_append(GTK_BOX(box), title);
+    }
+    auto* area = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(area, TRUE);
+    const int height = block.chart.chart_type == "pie" ? 300 : 260;
+    gtk_widget_set_size_request(area, 640, height);
+    auto* owned = new PanelBlock(block);
+    g_object_set_data_full(G_OBJECT(area), "realmheart-panel-block", owned,
+                           +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw_chart_block, owned, nullptr);
+    gtk_box_append(GTK_BOX(box), area);
+    return box;
+}
+
+GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_hexpand(box, TRUE);
+    if (!block.diagram.title.empty()) {
+        auto* title = gtk_label_new(block.diagram.title.c_str());
+        gtk_widget_add_css_class(title, "realmheart-companion-panel-title");
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_box_append(GTK_BOX(box), title);
+    }
+    const DiagramLayout layout = layout_diagram_layers(block.diagram);
+    const bool horizontal =
+        block.diagram.direction == "LR" || block.diagram.direction == "RL";
+    const int extent = horizontal ? layout.max_layer_size : layout.layer_count;
+    const int height = std::clamp(extent * 92 + 48, 180, 900);
+    auto* area = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(area, TRUE);
+    gtk_widget_set_size_request(area, 640, height);
+    auto* owned = new PanelBlock(block);
+    g_object_set_data_full(G_OBJECT(area), "realmheart-panel-block", owned,
+                           +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw_diagram_block, owned, nullptr);
+    gtk_box_append(GTK_BOX(box), area);
+    return box;
 }
 
 void CompanionPanel::render(const PanelDocument& document) {
@@ -538,8 +990,10 @@ void CompanionPanel::render(const PanelDocument& document) {
     for (const PanelBlock& block : document.blocks) {
         switch (block.kind) {
         case PanelBlockKind::Heading: {
-            GtkTextIter start = iter;
+            const int start_offset = gtk_text_iter_get_offset(&iter);
             insert_runs(buffer, &iter, block.runs);
+            GtkTextIter start;
+            gtk_text_buffer_get_iter_at_offset(buffer, &start, start_offset);
             GtkTextTag* tag = block.level <= 1 ? h1 : (block.level == 2 ? h2 : (block.level == 3 ? h3 : heading_tag));
             gtk_text_buffer_apply_tag(buffer, tag, &start, &iter);
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
@@ -561,9 +1015,11 @@ void CompanionPanel::render(const PanelDocument& document) {
             break;
         }
         case PanelBlockKind::CodeBlock: {
-            GtkTextIter start = iter;
+            const int start_offset = gtk_text_iter_get_offset(&iter);
             gtk_text_buffer_insert(buffer, &iter, block.code.data(),
                                    static_cast<int>(block.code.size()));
+            GtkTextIter start;
+            gtk_text_buffer_get_iter_at_offset(buffer, &start, start_offset);
             gtk_text_buffer_apply_tag(buffer, code_tag, &start, &iter);
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
@@ -578,6 +1034,16 @@ void CompanionPanel::render(const PanelDocument& document) {
             insert_child(make_image_widget(block.image));
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
+        case PanelBlockKind::Chart:
+            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            insert_child(make_chart_widget(block));
+            gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
+            break;
+        case PanelBlockKind::Diagram:
+            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            insert_child(make_diagram_widget(block));
+            gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
+            break;
         case PanelBlockKind::HorizontalRule:
             gtk_text_buffer_insert(buffer, &iter, "────────────────\n\n", -1);
             break;
@@ -585,31 +1051,7 @@ void CompanionPanel::render(const PanelDocument& document) {
     }
 }
 
-gboolean CompanionPanel::on_activate_link(GtkTextView* /*view*/, GtkTextIter* iter, gpointer data) {
-    auto* self = static_cast<CompanionPanel*>(data);
-    (void)self;
-    GSList* tags = gtk_text_iter_get_tags(iter);
-    for (GSList* node = tags; node != nullptr; node = node->next) {
-        auto* tag = GTK_TEXT_TAG(node->data);
-        gchar* name = nullptr;
-        g_object_get(tag, "name", &name, nullptr);
-        if (name != nullptr && std::string(name).starts_with("link:")) {
-            const std::string url = std::string(name).substr(5);
-            if (!panel_link_url_allowed(url)) {
-                g_warning("companion-panel: blocked disallowed link target");
-            } else {
-                GError* error = nullptr;
-                if (!g_app_info_launch_default_for_uri(url.c_str(), nullptr, &error) && error != nullptr) {
-                    g_warning("companion-panel: could not open link: %s", error->message);
-                    g_error_free(error);
-                }
-            }
-        }
-        g_free(name);
-    }
-    g_slist_free(tags);
-    return TRUE; // handled: never navigate in-panel (§5.4)
-}
+// (Link activation lives in panel_text_clicked gestures — see anon helpers.)
 
 void CompanionPanel::on_close_clicked(GtkButton* /*button*/, gpointer data) {
     static_cast<CompanionPanel*>(data)->hide();
