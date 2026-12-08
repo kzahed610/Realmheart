@@ -38,15 +38,23 @@ int main() {
     // Template rendering.
     {
         const auto argv = render_command_template(
-            "transcribe-cli -m {model} {wav} {missing}",
-            {{"model", "/m/model.gguf"}, {"wav", "/tmp/a.wav"}, {"missing", ""}});
-        require(argv.size() == 4, "template drops empty substitutions");
-        require(argv[0] == "transcribe-cli" && argv[2] == "/m/model.gguf" &&
-                    argv[3] == "/tmp/a.wav",
+            "transcribe-cli -m {model} {wav}",
+            {{"model", "/m/model.gguf"}, {"wav", "/tmp/a.wav"}});
+        require(argv.has_value() && argv->size() == 4, "template renders full substitution");
+        require((*argv)[0] == "transcribe-cli" && (*argv)[2] == "/m/model.gguf" &&
+                    (*argv)[3] == "/tmp/a.wav",
                 "template substitutes values");
+        const auto empty_value = render_command_template(
+            "transcribe-cli -m {model} {wav}",
+            {{"model", ""}, {"wav", "/tmp/a.wav"}});
+        require(!empty_value.has_value(), "template rejects empty substitution");
+        const auto unknown = render_command_template(
+            "transcribe-cli {bogus} {wav}", {{"wav", "/tmp/a.wav"}});
+        require(!unknown.has_value(), "template rejects unknown placeholder");
         const auto home = render_command_template("run {model}", {{"model", "~/x.gguf"}});
-        require(home.size() == 2 && home[1].find("/x.gguf") != std::string::npos &&
-                    home[1].rfind("~", 0) != 0,
+        require(home.has_value() && home->size() == 2 &&
+                    (*home)[1].find("/x.gguf") != std::string::npos &&
+                    (*home)[1].rfind("~", 0) != 0,
                 "template expands leading ~/");
     }
     // Command STT happy path + argv shape.
@@ -64,7 +72,7 @@ int main() {
             {});
         const EngineResult result = engine->transcribe("/tmp/in.wav");
         require(result.ok, "command stt ok");
-        require(result.text == "hello brave new world", "command stt joins transcript lines");
+        require(result.text == "new world", "command stt takes last non-empty line");
         require(seen.size() == 4 && seen[2] == "/models/p.gguf" && seen[3] == "/tmp/in.wav",
                 "command stt argv substituted");
     }
@@ -198,10 +206,14 @@ int main() {
     }
     // Response text extraction shapes.
     {
-        require(extract_stt_text(R"({"text":"a"})") == "a", "extract text key");
-        require(extract_stt_text(R"({"transcript":"b"})") == "b", "extract transcript key");
-        require(extract_stt_text(R"({"choices":[{"text":"c"}]})") == "c", "extract choices");
-        require(extract_stt_text("not json").empty(), "extract junk empty");
+        require(extract_stt_text(R"({"text":"a"})").value_or("?") == "a", "extract text key");
+        require(extract_stt_text(R"({"transcript":"b"})").value_or("?") == "b",
+                "extract transcript key");
+        require(extract_stt_text(R"({"choices":[{"text":"c"}]})").value_or("?") == "c",
+                "extract choices");
+        require(!extract_stt_text("not json").has_value(), "extract junk is nullopt");
+        require(!extract_stt_text(R"({"error":"nope"})").has_value(),
+                "extract error-shaped is nullopt");
     }
     // Cloud engine without endpoint errors plainly.
     {

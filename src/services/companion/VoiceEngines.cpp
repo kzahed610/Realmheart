@@ -4,10 +4,13 @@
 
 #include <gio/gio.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 
 namespace realmheart::services::companion {
@@ -23,12 +26,24 @@ namespace {
 }
 
 [[nodiscard]] std::optional<std::string> read_file_bytes(const std::string& path) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (ec || !std::filesystem::is_regular_file(status)) {
+        return std::nullopt;
+    }
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > 64ull * 1024 * 1024) {
+        return std::nullopt;
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         return std::nullopt;
     }
     std::ostringstream buffer;
     buffer << in.rdbuf();
+    if (in.bad()) {
+        return std::nullopt;
+    }
     return buffer.str();
 }
 
@@ -38,7 +53,21 @@ namespace {
         return false;
     }
     out << bytes;
+    out.flush();
+    if (!out) {
+        return false;
+    }
+    out.close();
     return static_cast<bool>(out);
+}
+
+[[nodiscard]] bool contains_control_chars(const std::string& value) {
+    for (const unsigned char ch : value) {
+        if (ch < 0x20 || ch == 0x7f) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] std::string api_key_for(const VoiceEngineConfig& config) {
@@ -61,9 +90,14 @@ public:
         : config_(std::move(config)), runner_(std::move(runner)) {}
 
     [[nodiscard]] EngineResult transcribe(const std::string& wav_path) override {
-        const std::vector<std::string> argv = render_command_template(
+        const auto rendered = render_command_template(
             config_.local_command,
             {{"wav", wav_path}, {"model", expand_home(config_.local_model_path)}});
+        if (!rendered.has_value()) {
+            return engine_error(
+                "stt: local command template has an empty or unknown placeholder");
+        }
+        const std::vector<std::string>& argv = *rendered;
         if (argv.empty()) {
             return engine_error("stt: local command template is empty");
         }
@@ -72,23 +106,33 @@ public:
             return engine_error("stt: local engine failed: " +
                                 core::command_failure_detail(result, "exit failure"));
         }
-        std::string text = core::trim(result.output);
-        // Transcribers may print banners; the transcript is the joined text lines.
-        std::string joined;
-        std::istringstream lines(text);
+        const std::string trimmed = core::trim(result.output);
+        EngineResult ok;
+        if (!trimmed.empty() && trimmed.front() == '{') {
+            const std::optional<std::string> text = extract_stt_text(trimmed);
+            if (!text.has_value()) {
+                return engine_error("stt: local engine JSON output has no transcript text");
+            }
+            ok.ok = true;
+            ok.text = *text;
+            return ok;
+        }
+        // Plain-text transcribers: the transcript is the last non-empty line
+        // (earlier lines are banners/progress, never transcript content).
+        std::string last;
+        std::istringstream lines(trimmed);
         std::string line;
         while (std::getline(lines, line)) {
-            const std::string trimmed = core::trim(line);
-            if (!trimmed.empty()) {
-                if (!joined.empty()) {
-                    joined += ' ';
-                }
-                joined += trimmed;
+            const std::string candidate = core::trim(line);
+            if (!candidate.empty()) {
+                last = candidate;
             }
         }
-        EngineResult ok;
+        if (last.empty()) {
+            return engine_error("stt: local engine produced no transcript (empty output)");
+        }
         ok.ok = true;
-        ok.text = std::move(joined);
+        ok.text = std::move(last);
         return ok;
     }
 
@@ -122,7 +166,7 @@ public:
             }
         }
         ::close(fd);
-        const std::vector<std::string> argv = render_command_template(
+        const auto rendered = render_command_template(
             config_.local_command,
             {{"text_file", text_path},
              {"wav_out", wav_out_path},
@@ -130,18 +174,24 @@ public:
              {"model", expand_home(config_.local_model_path)},
              {"adapter", expand_home(config_.local_model_path)}});
         EngineResult result;
-        if (argv.empty()) {
+        if (!rendered.has_value()) {
+            result = engine_error(
+                "tts: local command template has an empty or unknown placeholder");
+        } else if (rendered->empty()) {
             result = engine_error("tts: local command template is empty");
         } else {
-            const core::CommandResult run = runner_(argv);
+            const core::CommandResult run = runner_(*rendered);
             if (!run.succeeded()) {
                 result = engine_error("tts: local engine failed: " +
                                       core::command_failure_detail(run, "exit failure"));
-            } else if (!std::filesystem::exists(wav_out_path) ||
-                       std::filesystem::file_size(wav_out_path) == 0) {
-                result = engine_error("tts: local engine produced no audio");
             } else {
-                result.ok = true;
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(wav_out_path, ec);
+                if (ec || size == 0) {
+                    result = engine_error("tts: local engine produced no audio");
+                } else {
+                    result.ok = true;
+                }
             }
         }
         std::remove(text_path.c_str());
@@ -162,9 +212,14 @@ public:
         if (config_.cloud_endpoint.empty()) {
             return engine_error("stt: cloud endpoint is not configured");
         }
+        if (contains_control_chars(config_.cloud_endpoint) ||
+            contains_control_chars(config_.cloud_model)) {
+            return engine_error("stt: cloud endpoint/model contains control characters");
+        }
         const std::optional<std::string> wav = read_file_bytes(wav_path);
         if (!wav.has_value()) {
-            return engine_error("stt: cannot read wav file: " + wav_path);
+            return engine_error("stt: cannot read wav file (missing, not regular, or over 64 MiB): " +
+                                wav_path);
         }
         const std::string boundary = "realmheart-voice-boundary";
         const std::string body = build_multipart_body(
@@ -175,6 +230,9 @@ public:
         if (!config_.cloud_api_key_env.empty() && key.empty()) {
             return engine_error("stt: api key env " + config_.cloud_api_key_env + " is not set");
         }
+        if (contains_control_chars(key)) {
+            return engine_error("stt: api key contains control characters");
+        }
         if (!key.empty()) {
             headers.emplace_back("Authorization", "Bearer " + key);
         }
@@ -184,9 +242,13 @@ public:
         if (!response.has_value()) {
             return engine_error("stt: cloud request failed: " + error);
         }
+        const std::optional<std::string> text = extract_stt_text(*response);
+        if (!text.has_value()) {
+            return engine_error("stt: cloud response has no transcript text field");
+        }
         EngineResult ok;
         ok.ok = true;
-        ok.text = extract_stt_text(*response);
+        ok.text = *text;
         return ok;
     }
 
@@ -205,9 +267,17 @@ public:
         if (config_.cloud_endpoint.empty()) {
             return engine_error("tts: cloud endpoint is not configured");
         }
+        if (contains_control_chars(config_.cloud_endpoint) ||
+            contains_control_chars(config_.cloud_model) ||
+            contains_control_chars(config_.voice)) {
+            return engine_error("tts: cloud endpoint/model/voice contains control characters");
+        }
         const std::string key = api_key_for(config_);
         if (!config_.cloud_api_key_env.empty() && key.empty()) {
             return engine_error("tts: api key env " + config_.cloud_api_key_env + " is not set");
+        }
+        if (contains_control_chars(key)) {
+            return engine_error("tts: api key contains control characters");
         }
         std::vector<std::pair<std::string, std::string>> headers{
             {"Content-Type", "application/json"}};
@@ -244,50 +314,92 @@ struct ParsedUrl {
 };
 
 [[nodiscard]] std::optional<ParsedUrl> parse_url(const std::string& url) {
+    if (contains_control_chars(url)) {
+        return std::nullopt;
+    }
+    GError* gerror = nullptr;
+    GUri* uri = g_uri_parse(url.c_str(), G_URI_FLAGS_NONE, &gerror);
+    if (uri == nullptr) {
+        if (gerror != nullptr) {
+            g_error_free(gerror);
+        }
+        return std::nullopt;
+    }
     ParsedUrl out;
-    std::string rest;
-    if (url.rfind("https://", 0) == 0) {
+    const char* scheme = g_uri_get_scheme(uri);
+    if (scheme != nullptr && std::string(scheme) == "https") {
         out.tls = true;
         out.port = 443;
-        rest = url.substr(8);
-    } else if (url.rfind("http://", 0) == 0) {
-        rest = url.substr(7);
+    } else if (scheme != nullptr && std::string(scheme) == "http") {
+        out.port = 80;
     } else {
+        g_uri_unref(uri);
         return std::nullopt;
     }
-    const std::size_t slash = rest.find('/');
-    const std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
-    out.path = slash == std::string::npos ? "/" : rest.substr(slash);
-    const std::size_t colon = authority.rfind(':');
-    if (colon != std::string::npos) {
-        out.host = authority.substr(0, colon);
-        out.port = std::atoi(authority.substr(colon + 1).c_str());
-    } else {
-        out.host = authority;
-    }
-    if (out.host.empty()) {
+    const char* host = g_uri_get_host(uri);
+    if (host == nullptr || host[0] == '\0' || g_uri_get_user(uri) != nullptr) {
+        g_uri_unref(uri);
         return std::nullopt;
     }
+    out.host = host;
+    const int port = g_uri_get_port(uri);
+    if (port != -1) {
+        if (port < 1 || port > 65535) {
+            g_uri_unref(uri);
+            return std::nullopt;
+        }
+        out.port = port;
+    }
+    const char* path = g_uri_get_path(uri);
+    out.path = path != nullptr && path[0] != '\0' ? path : "/";
+    if (const char* query = g_uri_get_query(uri); query != nullptr) {
+        out.path += "?";
+        out.path += query;
+    }
+    g_uri_unref(uri);
     return out;
 }
 
-[[nodiscard]] std::string decode_chunked(const std::string& body) {
+[[nodiscard]] std::optional<std::string> decode_chunked(const std::string& body) {
     std::string out;
     std::size_t pos = 0;
-    while (pos < body.size()) {
+    while (true) {
         const std::size_t eol = body.find("\r\n", pos);
         if (eol == std::string::npos) {
-            break;
+            return std::nullopt;
         }
-        const long chunk = std::strtol(body.substr(pos, eol - pos).c_str(), nullptr, 16);
-        if (chunk <= 0) {
-            break;
+        const std::string size_text = body.substr(pos, eol - pos);
+        char* end = nullptr;
+        const long chunk = std::strtol(size_text.c_str(), &end, 16);
+        if (end == size_text.c_str() || chunk < 0) {
+            return std::nullopt;
         }
         const std::size_t start = eol + 2;
+        if (chunk == 0) {
+            return out;
+        }
+        if (start + static_cast<std::size_t>(chunk) + 2 > body.size()) {
+            return std::nullopt;
+        }
         out.append(body, start, static_cast<std::size_t>(chunk));
         pos = start + static_cast<std::size_t>(chunk) + 2;
     }
-    return out;
+}
+
+[[nodiscard]] bool header_is_chunked(const std::string& head) {
+    std::istringstream lines(head);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::string lowered = line;
+        for (char& ch : lowered) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (lowered.rfind("transfer-encoding:", 0) == 0 &&
+            lowered.find("chunked") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] std::optional<std::string> gio_http_post(
@@ -299,10 +411,34 @@ struct ParsedUrl {
         return std::nullopt;
     }
     GCancellable* cancellable = g_cancellable_new();
+    // Overall deadline enforced by a timer THREAD (the calling thread is
+    // blocked in synchronous IO and never pumps the GLib main context, so
+    // g_timeout_add would never fire). The timer wakes in slices so the
+    // join in finish() stays prompt.
+    auto deadline_done = std::make_shared<std::atomic<bool>>(false);
+    std::thread deadline_thread([cancellable, deadline_done, deadline_ms]() {
+        const auto until = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(deadline_ms > 0 ? deadline_ms : 1);
+        while (!deadline_done->load()) {
+            if (std::chrono::steady_clock::now() >= until) {
+                g_cancellable_cancel(cancellable);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
     auto finish = [&](std::optional<std::string> value) {
+        deadline_done->store(true);
+        deadline_thread.join();
         g_object_unref(cancellable);
         return value;
     };
+    for (const auto& [name, value] : headers) {
+        if (contains_control_chars(name) || contains_control_chars(value)) {
+            error = "header contains control characters";
+            return finish(std::nullopt);
+        }
+    }
     GSocketClient* client = g_socket_client_new();
     g_socket_client_set_timeout(client, deadline_ms / 1000 > 0 ? deadline_ms / 1000 : 1);
     GError* gerror = nullptr;
@@ -417,9 +553,13 @@ struct ParsedUrl {
     std::string payload = response.substr(split + 4);
     int status = 0;
     std::sscanf(head.c_str(), "HTTP/%*s %d", &status);
-    if (head.find("\r\nTransfer-Encoding: chunked") != std::string::npos ||
-        head.find("\nTransfer-Encoding: chunked") != std::string::npos) {
-        payload = decode_chunked(payload);
+    if (header_is_chunked(head)) {
+        const std::optional<std::string> decoded = decode_chunked(payload);
+        if (!decoded.has_value()) {
+            error = "malformed chunked response";
+            return finish(std::nullopt);
+        }
+        payload = *decoded;
     }
     if (status < 200 || status >= 300) {
         error = "http " + std::to_string(status) + ": " + payload.substr(0, 200);
@@ -447,7 +587,7 @@ HttpPoster default_http_poster() {
     };
 }
 
-std::vector<std::string> render_command_template(
+std::optional<std::vector<std::string>> render_command_template(
     const std::string& templ, const std::map<std::string, std::string>& values) {
     std::vector<std::string> argv;
     std::istringstream tokens(templ);
@@ -458,15 +598,17 @@ std::vector<std::string> render_command_template(
         while (pos < token.size()) {
             if (token[pos] == '{') {
                 const std::size_t close = token.find('}', pos);
-                if (close != std::string::npos) {
-                    const std::string key = token.substr(pos + 1, close - pos - 1);
-                    const auto it = values.find(key);
-                    if (it != values.end()) {
-                        rendered += expand_home(it->second);
-                        pos = close + 1;
-                        continue;
-                    }
+                if (close == std::string::npos) {
+                    return std::nullopt;
                 }
+                const std::string key = token.substr(pos + 1, close - pos - 1);
+                const auto it = values.find(key);
+                if (it == values.end() || it->second.empty()) {
+                    return std::nullopt;
+                }
+                rendered += expand_home(it->second);
+                pos = close + 1;
+                continue;
             }
             rendered += token[pos];
             ++pos;
@@ -506,10 +648,10 @@ std::string build_tts_json_body(const std::string& model, const std::string& tex
     return JsonValue(std::move(root)).dump();
 }
 
-std::string extract_stt_text(const std::string& json) {
+std::optional<std::string> extract_stt_text(const std::string& json) {
     const auto parsed = JsonValue::parse(json);
     if (!parsed.has_value() || !parsed->is_object()) {
-        return {};
+        return std::nullopt;
     }
     if (const JsonValue* text = parsed->find("text"); text != nullptr && text->is_string()) {
         return text->as_string();
@@ -527,7 +669,7 @@ std::string extract_stt_text(const std::string& json) {
             return text->as_string();
         }
     }
-    return {};
+    return std::nullopt;
 }
 
 std::unique_ptr<ISttEngine> make_stt_engine(const VoiceEngineConfig& config,

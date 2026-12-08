@@ -31,8 +31,8 @@ int main() {
         require(config.stt.backend == VoiceBackend::Local, "default stt is local");
         require(config.tts.backend == VoiceBackend::Local, "default tts is local");
         require(config.wake.phrase == "Hey Hermes", "default wake phrase");
-        require(config.stt.local_command.find("transcribe-cli") != std::string::npos,
-                "default stt command targets transcribe-cli");
+        require(config.stt.local_command.find("parakeet-cli transcribe") != std::string::npos,
+                "default stt command targets parakeet-cli");
         require(config.tts.voice == "linnet-en-f1", "default tts voice is linnet f1");
     }
     // JSON roundtrip.
@@ -61,6 +61,24 @@ int main() {
         require(!config.from_json(R"({"stt":{"backend":"carrier-pigeon"}})", error),
                 "invalid backend rejected");
         require(config.stt.backend == VoiceBackend::Local, "reject leaves config untouched");
+    }
+    // Non-string field types rejected (never silently cleared).
+    {
+        VoiceConfig config = VoiceConfig::suggested_defaults();
+        config.stt.local_command = "keep-me";
+        std::string error;
+        require(!config.from_json(R"({"stt":{"command":123}})", error),
+                "non-string field rejected");
+        require(config.stt.local_command == "keep-me", "type reject leaves config untouched");
+    }
+    // Absent fields keep seeded defaults.
+    {
+        VoiceConfig config;
+        std::string error;
+        require(config.from_json(R"({"tts":{"backend":"cloud"}})", error),
+                "partial section parses");
+        require(config.tts.backend == VoiceBackend::Cloud, "partial section applies backend");
+        require(config.stt.backend == VoiceBackend::Local, "absent section keeps defaults");
     }
     // Missing file loads suggested defaults successfully.
     {

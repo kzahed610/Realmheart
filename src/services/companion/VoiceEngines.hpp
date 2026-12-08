@@ -43,9 +43,10 @@ using HttpPoster = std::function<std::optional<std::string>(
 [[nodiscard]] HttpPoster default_http_poster();
 
 // Split a command template on whitespace and substitute {key} placeholders.
-// Tokens that become empty after substitution are dropped; a leading "~/"
+// Returns nullopt on an unknown placeholder or a placeholder whose value is
+// empty (a missing value must never silently shift argv), and a leading "~/"
 // in substituted values expands against $HOME.
-[[nodiscard]] std::vector<std::string> render_command_template(
+[[nodiscard]] std::optional<std::vector<std::string>> render_command_template(
     const std::string& templ, const std::map<std::string, std::string>& values);
 
 // Pure request-shaping helpers (unit-tested without network).
@@ -56,7 +57,7 @@ using HttpPoster = std::function<std::optional<std::string>(
     const std::string& content_type, const std::string& file_bytes);
 [[nodiscard]] std::string build_tts_json_body(const std::string& model, const std::string& text,
                                               const std::string& voice);
-[[nodiscard]] std::string extract_stt_text(const std::string& json);
+[[nodiscard]] std::optional<std::string> extract_stt_text(const std::string& json);
 
 [[nodiscard]] std::unique_ptr<ISttEngine> make_stt_engine(const VoiceEngineConfig& config,
                                                           CommandRunner runner = {},

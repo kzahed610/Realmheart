@@ -29,7 +29,8 @@ void touch(const fs::path& path, const std::string& content = "x") {
 }
 
 VoiceFetcher writing_fetcher(const std::string& bytes, bool succeed = true) {
-    return [bytes, succeed](const std::string&, const std::string& dest, int, std::string& error) {
+    return [bytes, succeed](const std::string&, const std::string& dest, int, std::uintmax_t,
+                            std::string& error) {
         if (!succeed) {
             error = "network unreachable (fake)";
             return false;
@@ -38,6 +39,14 @@ VoiceFetcher writing_fetcher(const std::string& bytes, bool succeed = true) {
         out << bytes;
         return static_cast<bool>(out);
     };
+}
+
+void touch_executable(const fs::path& path) {
+    touch(path);
+    std::error_code ec;
+    fs::permissions(path,
+                    fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                    fs::perm_options::add, ec);
 }
 
 } // namespace
@@ -52,9 +61,10 @@ int main() {
         const fs::path models = root / "wake";
         const fs::path dir =
             models / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
-        touch(dir / "encoder.int8.onnx");
-        touch(dir / "tokens.txt");
-        touch(dir / "keywords.txt");
+        touch(dir / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+              std::string(2 * 1024 * 1024, 'e'));
+        touch(dir / "tokens.txt", "tokens");
+        touch(dir / "keywords.txt", "keywords");
         require(wake_model_ready(models), "wake ready probe true");
         const auto result = pull_wake_model(models, writing_fetcher("unused"), {});
         require(result.ok, "wake pull short-circuits when present");
@@ -74,64 +84,47 @@ int main() {
         require(!result.ok && result.error.find("sha256 mismatch") != std::string::npos,
                 "wake digest mismatch rejected: " + result.error);
     }
-    // STT: fake stack installs runtime binary + model file.
+    // STT: unverified runtime bytes are rejected (digest pinning).
     {
-        const fs::path models = root / "stt";
-        bool runtime_fetch = false;
-        VoiceFetcher fetcher = [&](const std::string& url, const std::string& dest, int,
-                                   std::string& error) {
-            (void)error;
-            std::ofstream out(dest, std::ios::binary);
-            if (url.find("transcribe") != std::string::npos) {
-                runtime_fetch = true;
-                out << "fake-runtime-archive";
-            } else {
-                out << "fake-gguf";
-            }
-            return static_cast<bool>(out);
-        };
-        VoiceExtractor extractor = [](const std::string&, const std::string& dest_dir,
-                                      std::string&) {
-            const fs::path bin_dir = fs::path(dest_dir) / "transcribe-native/bin";
-            fs::create_directories(bin_dir);
-            touch(bin_dir / "transcribe-cli");
-            return true;
-        };
-        const auto result = pull_stt_stack(models, fetcher, extractor);
-        require(result.ok, "stt stack installs: " + result.error);
-        require(runtime_fetch, "stt runtime fetched");
-        require(result.installed_path.find("transcribe-cli") != std::string::npos,
-                "stt reports binary path");
-        require(fs::exists(models / "parakeet-tdt_ctc-110m-Q8_0.gguf"), "stt model landed");
-        // Idempotent second run: no fetch needed for runtime.
-        const auto again = pull_stt_stack(models, writing_fetcher("", false), extractor);
-        require(again.ok, "stt stack idempotent");
+        const fs::path models = root / "stt-bad-runtime";
+        const auto result =
+            pull_stt_stack(models, writing_fetcher("garbage-bytes"), {});
+        require(!result.ok && result.error.find("sha256 mismatch") != std::string::npos,
+                "stt runtime digest mismatch rejected: " + result.error);
     }
-    // STT: model fetch failure surfaces error.
+    // STT: runtime present but model fetch fails -> structured error.
     {
-        const fs::path models = root / "stt-fail";
-        VoiceExtractor extractor = [](const std::string&, const std::string& dest_dir,
-                                      std::string&) {
-            const fs::path bin_dir = fs::path(dest_dir) / "bin";
-            fs::create_directories(bin_dir);
-            touch(bin_dir / "transcribe-cli");
-            return true;
-        };
-        int calls = 0;
-        VoiceFetcher fetcher = [&](const std::string&, const std::string& dest, int,
-                                   std::string& error) {
-            ++calls;
-            if (calls == 1) {
-                std::ofstream out(dest, std::ios::binary);
-                out << "fake-runtime-archive";
-                return true;
-            }
-            error = "connection reset (fake)";
-            return false;
-        };
-        const auto result = pull_stt_stack(models, fetcher, extractor);
-        require(!result.ok && result.error.find("connection reset") != std::string::npos,
+        const fs::path models = root / "stt-model-fail";
+        touch_executable(models / "stt-runtime/parakeet-v0.5.0-bin/parakeet-cli");
+        const auto result = pull_stt_stack(models, writing_fetcher("", false), {});
+        require(!result.ok && result.error.find("network unreachable") != std::string::npos,
                 "stt model failure structured: " + result.error);
+    }
+    // STT: wrong-bytes existing GGUF is NOT accepted on size alone.
+    {
+        const fs::path models = root / "stt-wrong-model";
+        touch_executable(models / "stt-runtime/parakeet-v0.5.0-bin/parakeet-cli");
+        touch(models / "tdt_ctc-110m-q8_0.gguf", "not the real weights");
+        const auto result =
+            pull_stt_stack(models, writing_fetcher("also-wrong"), {});
+        require(!result.ok, "stt wrong model bytes rejected");
+    }
+    // STT: cancelled setup aborts cleanly.
+    {
+        const fs::path models = root / "stt-cancelled";
+        std::atomic<bool> cancelled{true};
+        const auto result =
+            pull_stt_stack(models, writing_fetcher("x"), {}, &cancelled);
+        require(!result.ok && result.error.find("cancelled") != std::string::npos,
+                "stt cancelled setup structured");
+    }
+    // STT binary finder: executable bit required.
+    {
+        const fs::path models = root / "stt-finder";
+        touch(models / "stt-runtime/bin/parakeet-cli"); // no exec bit
+        require(!find_stt_binary(models).has_value(), "finder rejects non-executable");
+        touch_executable(models / "stt-runtime/bin/parakeet-cli");
+        require(find_stt_binary(models).has_value(), "finder accepts executable");
     }
     // Linnet probe: complete install ok, missing reported precisely.
     {

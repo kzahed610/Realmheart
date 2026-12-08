@@ -45,18 +45,22 @@ bool engine_from_json(const JsonValue* value, VoiceEngineConfig& out) {
     if (!parse_voice_backend(backend, out.backend)) {
         return false;
     }
-    const auto str_field = [&](const char* key) {
+    const auto str_field = [&](const char* key, std::string& target) {
         const JsonValue* field = value->find(key);
-        return field != nullptr && field->is_string() ? field->as_string() : std::string{};
+        if (field == nullptr) {
+            return true; // absent: keep the seeded default
+        }
+        if (!field->is_string()) {
+            return false;
+        }
+        target = field->as_string();
+        return true;
     };
-    out.local_command = str_field("command");
-    out.local_model_path = str_field("model");
-    out.voice = str_field("voice");
-    out.phrase = str_field("phrase");
-    out.cloud_endpoint = str_field("endpoint");
-    out.cloud_model = str_field("cloud_model");
-    out.cloud_api_key_env = str_field("api_key_env");
-    return true;
+    return str_field("command", out.local_command) &&
+           str_field("model", out.local_model_path) && str_field("voice", out.voice) &&
+           str_field("phrase", out.phrase) && str_field("endpoint", out.cloud_endpoint) &&
+           str_field("cloud_model", out.cloud_model) &&
+           str_field("api_key_env", out.cloud_api_key_env);
 }
 
 } // namespace
@@ -134,9 +138,9 @@ VoiceConfig VoiceConfig::suggested_defaults() {
     config.wake.phrase = "Hey Hermes";
     config.wake.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Wake) / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01").string();
-    config.stt.local_command = "transcribe-cli -m {model} {wav}";
+    config.stt.local_command = "parakeet-cli transcribe --model {model} --input {wav} --decoder tdt --json";
     config.stt.local_model_path =
-        (companion_voice_models_dir(VoiceEngineKind::Stt) / "parakeet-tdt_ctc-110m-Q8_0.gguf").string();
+        (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
     config.tts.local_command = "{adapter} --input {text_file} --output {wav_out} --voice {voice}";
     config.tts.voice = "linnet-en-f1";
     return config;
@@ -181,9 +185,15 @@ bool VoiceConfig::from_json(const std::string& text, std::string& error) {
 }
 
 bool VoiceConfig::load_from(const std::filesystem::path& path, std::string& error) {
-    if (!std::filesystem::exists(path)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
         *this = suggested_defaults();
         return true; // first run: suggested local defaults, nothing persisted yet
+    }
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > 1024 * 1024) {
+        error = "voice config too large or unreadable: " + path.string();
+        return false;
     }
     std::ifstream in(path);
     if (!in) {
@@ -202,13 +212,34 @@ bool VoiceConfig::save_to(const std::filesystem::path& path, std::string& error)
         error = "cannot create voice config dir: " + path.parent_path().string();
         return false;
     }
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        error = "cannot write voice config: " + path.string();
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) {
+            error = "cannot write voice config temp: " + tmp.string();
+            return false;
+        }
+        out << to_json() << '\n';
+        out.flush();
+        if (!out) {
+            error = "voice config write failed: " + tmp.string();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        out.close();
+        if (!out) {
+            error = "voice config close failed: " + tmp.string();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        error = "cannot install voice config: " + path.string();
+        std::filesystem::remove(tmp, ec);
         return false;
     }
-    out << to_json() << '\n';
-    return static_cast<bool>(out);
+    return true;
 }
 
 std::filesystem::path companion_voice_dir() {

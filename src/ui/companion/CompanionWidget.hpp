@@ -187,7 +187,9 @@ private:
     bool voice_config_loaded_ = false;
     std::thread voice_setup_thread_;
     std::atomic<bool> voice_setup_running_{false};
+    std::atomic<bool> voice_setup_cancel_{false};
     std::string last_voice_setup_;
+    std::string voice_config_load_error_;
     services::companion::VoiceConfig& voice_config();
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;

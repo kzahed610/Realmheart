@@ -15,16 +15,28 @@ constexpr const char* kWakeSha256 =
     "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a";
 constexpr const char* kWakeDirName = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
 
+// parakeet.cpp v0.5.0 release binaries (mudler/parakeet.cpp) — the runtime
+// paired with the mudler GGUF conversions below.
 constexpr const char* kSttRuntimeUrlX64 =
-    "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/"
-    "transcribe-native-0.6.0-linux-x86_64-cpu-vulkan.tar.gz";
+    "https://github.com/mudler/parakeet.cpp/releases/download/v0.5.0/"
+    "parakeet-v0.5.0-bin-linux-vulkan-x64.tar.gz";
+constexpr const char* kSttRuntimeSha256X64 =
+    "36c8d4b93594ec18928c9c76b02e04b2d738e859deda8b5e3944bb34fc0646eb";
 constexpr const char* kSttRuntimeUrlArm =
-    "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/"
-    "transcribe-native-0.6.0-linux-aarch64-cpu-vulkan.tar.gz";
+    "https://github.com/mudler/parakeet.cpp/releases/download/v0.5.0/"
+    "parakeet-v0.5.0-bin-linux-vulkan-arm64.tar.gz";
+constexpr const char* kSttRuntimeSha256Arm =
+    "b95483070eb87ed144b9f39826a69fb67ea516c68aacc4fcf13a121a746ad7e4";
 constexpr const char* kSttModelUrl =
-    "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/main/"
-    "parakeet-tdt_ctc-110m-Q8_0.gguf";
-constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
+    "https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/main/tdt_ctc-110m-q8_0.gguf";
+constexpr const char* kSttModelSha256 =
+    "614feee3a990cf0e672b0314f4da0c80ae8da9094507f5ccb7c42e43b5fc5a12";
+constexpr const char* kSttModelName = "tdt_ctc-110m-q8_0.gguf";
+constexpr const char* kSttBinaryName = "parakeet-cli";
+
+[[nodiscard]] bool cancelled_now(const std::atomic<bool>* cancelled) {
+    return cancelled != nullptr && cancelled->load();
+}
 
 [[nodiscard]] std::string sha256_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -47,6 +59,17 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
     return out;
 }
 
+// Regular file, not a symlink/dir, at least min_bytes.
+[[nodiscard]] bool probe_file(const std::filesystem::path& path, std::uintmax_t min_bytes) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (ec || !std::filesystem::is_regular_file(status)) {
+        return false;
+    }
+    const auto size = std::filesystem::file_size(path, ec);
+    return !ec && size >= min_bytes;
+}
+
 [[nodiscard]] bool dir_has_suffix_file(const std::filesystem::path& dir,
                                        const std::string& suffix) {
     std::error_code ec;
@@ -55,8 +78,7 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
     }
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const std::string name = entry.path().filename().string();
-        if (entry.is_regular_file(ec) &&
-            name.size() >= suffix.size() &&
+        if (probe_file(entry.path(), 1) && name.size() >= suffix.size() &&
             name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
             return true;
         }
@@ -71,6 +93,10 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
     return result;
 }
 
+[[nodiscard]] VoiceSetupResult setup_cancelled(const char* engine) {
+    return setup_error(engine, "setup cancelled");
+}
+
 [[nodiscard]] VoiceSetupResult setup_ok(const char* engine, std::string detail,
                                         std::filesystem::path installed) {
     VoiceSetupResult result;
@@ -81,15 +107,27 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
     return result;
 }
 
-// Download to dest (directly or via .part + rename), enforce cap and digest.
+// Download to dest (via .part + rename), enforce cap and REQUIRED digest.
 [[nodiscard]] bool fetch_verified(const std::string& url, const std::filesystem::path& dest,
                                   const std::string& expected_sha256, std::uintmax_t max_bytes,
                                   int deadline_seconds, const VoiceFetcher& fetcher,
-                                  std::string& error) {
+                                  const std::atomic<bool>* cancelled, std::string& error) {
+    if (expected_sha256.empty()) {
+        error = "refusing unpinned artifact download: " + url;
+        return false;
+    }
+    if (cancelled_now(cancelled)) {
+        error = "setup cancelled";
+        return false;
+    }
     std::error_code ec;
     std::filesystem::create_directories(dest.parent_path(), ec);
+    if (ec) {
+        error = "cannot create download dir: " + dest.parent_path().string();
+        return false;
+    }
     const std::filesystem::path part = dest.string() + ".part";
-    if (!fetcher(url, part.string(), deadline_seconds, error)) {
+    if (!fetcher(url, part.string(), deadline_seconds, max_bytes, error)) {
         std::filesystem::remove(part, ec);
         return false;
     }
@@ -99,17 +137,15 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
         std::filesystem::remove(part, ec);
         return false;
     }
-    if (!expected_sha256.empty()) {
-        const std::string digest = sha256_file(part);
-        if (digest != expected_sha256) {
-            error = "sha256 mismatch for " + url + " (got " + digest + ")";
-            std::filesystem::remove(part, ec);
-            return false;
-        }
+    if (sha256_file(part) != expected_sha256) {
+        error = "sha256 mismatch for " + url;
+        std::filesystem::remove(part, ec);
+        return false;
     }
     std::filesystem::rename(part, dest, ec);
     if (ec) {
         error = "cannot install download to " + dest.string();
+        std::filesystem::remove(part, ec);
         return false;
     }
     return true;
@@ -122,14 +158,20 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
     return result.succeeded() ? core::trim(result.output) : std::string{};
 }
 
-[[nodiscard]] std::optional<std::filesystem::path> find_named_file(
+[[nodiscard]] std::optional<std::filesystem::path> find_named_executable(
     const std::filesystem::path& root, const std::string& filename) {
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec)) {
         return std::nullopt;
     }
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
-        if (entry.is_regular_file(ec) && entry.path().filename() == filename) {
+        if (entry.path().filename() != filename || !probe_file(entry.path(), 1)) {
+            continue;
+        }
+        const auto perms = entry.status(ec).permissions();
+        using Perms = std::filesystem::perms;
+        if ((perms & (Perms::owner_exec | Perms::group_exec | Perms::others_exec)) !=
+            Perms::none) {
             return entry.path();
         }
     }
@@ -138,15 +180,20 @@ constexpr const char* kSttModelName = "parakeet-tdt_ctc-110m-Q8_0.gguf";
 
 } // namespace
 
-VoiceFetcher default_voice_fetcher() {
-    return [](const std::string& url, const std::string& dest_path, int deadline_seconds,
-              std::string& error) {
+VoiceFetcher default_voice_fetcher(const std::atomic<bool>* cancelled) {
+    return [cancelled](const std::string& url, const std::string& dest_path,
+                       int deadline_seconds, std::uintmax_t max_bytes, std::string& error) {
         core::CommandOptions options;
         options.deadline = std::chrono::seconds(deadline_seconds);
         options.terminate_grace = std::chrono::milliseconds(500);
         options.max_output_bytes = 64 * 1024;
+        if (cancelled != nullptr) {
+            options.cancelled = [cancelled]() { return cancelled->load(); };
+        }
         const core::CommandResult result = core::run_capture(
-            {"curl", "-fsSL", "--connect-timeout", "30", "-o", dest_path, url}, options);
+            {"curl", "-fsSL", "--connect-timeout", "30", "--max-filesize",
+             std::to_string(max_bytes), "-o", dest_path, url},
+            options);
         if (!result.succeeded()) {
             error = "download failed for " + url + ": " +
                     core::command_failure_detail(result, "curl failure");
@@ -156,12 +203,15 @@ VoiceFetcher default_voice_fetcher() {
     };
 }
 
-VoiceExtractor default_voice_extractor() {
-    return [](const std::string& archive_path, const std::string& dest_dir,
-              std::string& error) {
+VoiceExtractor default_voice_extractor(const std::atomic<bool>* cancelled) {
+    return [cancelled](const std::string& archive_path, const std::string& dest_dir,
+                       std::string& error) {
         core::CommandOptions options;
         options.deadline = std::chrono::seconds(600);
         options.max_output_bytes = 64 * 1024;
+        if (cancelled != nullptr) {
+            options.cancelled = [cancelled]() { return cancelled->load(); };
+        }
         const core::CommandResult result =
             core::run_capture({"tar", "-xf", archive_path, "-C", dest_dir}, options);
         if (!result.succeeded()) {
@@ -173,34 +223,64 @@ VoiceExtractor default_voice_extractor() {
     };
 }
 
+bool wake_model_ready_at(const std::filesystem::path& model_dir) {
+    if (!probe_file(model_dir / "tokens.txt", 1) ||
+        !probe_file(model_dir / "keywords.txt", 1)) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(model_dir, ec)) {
+        return false;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("encoder", 0) == 0 &&
+            name.size() > 5 && name.compare(name.size() - 5, 5, ".onnx") == 0 &&
+            probe_file(entry.path(), 1024 * 1024)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool wake_model_ready(const std::filesystem::path& models_dir) {
-    const std::filesystem::path dir = models_dir / kWakeDirName;
-    return dir_has_suffix_file(dir, ".onnx") &&
-           std::filesystem::exists(dir / "tokens.txt") &&
-           std::filesystem::exists(dir / "keywords.txt");
+    return wake_model_ready_at(models_dir / kWakeDirName);
 }
 
 VoiceSetupResult pull_wake_model(const std::filesystem::path& models_dir,
-                                 VoiceFetcher fetcher, VoiceExtractor extractor) {
+                                 VoiceFetcher fetcher, VoiceExtractor extractor,
+                                 const std::atomic<bool>* cancelled) {
     if (!fetcher) {
-        fetcher = default_voice_fetcher();
+        fetcher = default_voice_fetcher(cancelled);
     }
     if (!extractor) {
-        extractor = default_voice_extractor();
+        extractor = default_voice_extractor(cancelled);
     }
     if (wake_model_ready(models_dir)) {
         return setup_ok("wake", "sherpa-onnx KWS model already present",
                         models_dir / kWakeDirName);
     }
+    if (cancelled_now(cancelled)) {
+        return setup_cancelled("wake");
+    }
     const std::filesystem::path archive = models_dir / "wake-model.tar.bz2";
     std::string error;
     if (!fetch_verified(kWakeUrl, archive, kWakeSha256, 64ull * 1024 * 1024, 600, fetcher,
-                        error)) {
+                        cancelled, error)) {
         return setup_error("wake", error);
+    }
+    if (cancelled_now(cancelled)) {
+        std::error_code ec;
+        std::filesystem::remove(archive, ec);
+        return setup_cancelled("wake");
     }
     std::error_code ec;
     std::filesystem::create_directories(models_dir, ec);
+    if (ec) {
+        return setup_error("wake", "cannot create wake models dir");
+    }
     if (!extractor(archive.string(), models_dir.string(), error)) {
+        std::filesystem::remove(archive, ec);
         return setup_error("wake", error);
     }
     std::filesystem::remove(archive, ec);
@@ -213,53 +293,72 @@ VoiceSetupResult pull_wake_model(const std::filesystem::path& models_dir,
 }
 
 VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
-                                VoiceFetcher fetcher, VoiceExtractor extractor) {
+                                VoiceFetcher fetcher, VoiceExtractor extractor,
+                                const std::atomic<bool>* cancelled,
+                                const std::filesystem::path& model_dest_override) {
     if (!fetcher) {
-        fetcher = default_voice_fetcher();
+        fetcher = default_voice_fetcher(cancelled);
     }
     if (!extractor) {
-        extractor = default_voice_extractor();
+        extractor = default_voice_extractor(cancelled);
     }
     const std::filesystem::path runtime_dir = models_dir / "stt-runtime";
-    const std::filesystem::path model_path = models_dir / kSttModelName;
+    const std::filesystem::path model_path =
+        model_dest_override.empty() ? models_dir / kSttModelName : model_dest_override;
     std::string error;
 
-    std::optional<std::filesystem::path> binary = find_named_file(runtime_dir, "transcribe-cli");
+    std::optional<std::filesystem::path> binary =
+        find_named_executable(runtime_dir, kSttBinaryName);
     if (!binary.has_value()) {
-        const std::string arch = host_arch();
-        const char* url = arch.rfind("aarch64", 0) == 0 ? kSttRuntimeUrlArm : kSttRuntimeUrlX64;
+        if (cancelled_now(cancelled)) {
+            return setup_cancelled("stt");
+        }
+        const bool arm = host_arch().rfind("aarch64", 0) == 0;
+        const char* url = arm ? kSttRuntimeUrlArm : kSttRuntimeUrlX64;
+        const char* digest = arm ? kSttRuntimeSha256Arm : kSttRuntimeSha256X64;
         const std::filesystem::path archive = models_dir / "stt-runtime.tar.gz";
-        if (!fetch_verified(url, archive, "", 256ull * 1024 * 1024, 900, fetcher, error)) {
+        if (!fetch_verified(url, archive, digest, 256ull * 1024 * 1024, 900, fetcher,
+                            cancelled, error)) {
             return setup_error("stt", error);
+        }
+        if (cancelled_now(cancelled)) {
+            std::error_code ec;
+            std::filesystem::remove(archive, ec);
+            return setup_cancelled("stt");
         }
         std::error_code ec;
         std::filesystem::create_directories(runtime_dir, ec);
+        if (ec) {
+            return setup_error("stt", "cannot create stt runtime dir");
+        }
         if (!extractor(archive.string(), runtime_dir.string(), error)) {
+            std::filesystem::remove(archive, ec);
             return setup_error("stt", error);
         }
         std::filesystem::remove(archive, ec);
-        binary = find_named_file(runtime_dir, "transcribe-cli");
+        binary = find_named_executable(runtime_dir, kSttBinaryName);
         if (!binary.has_value()) {
-            return setup_error("stt",
-                               "extracted runtime does not contain transcribe-cli");
+            return setup_error("stt", "extracted runtime does not contain an executable " +
+                                          std::string(kSttBinaryName));
         }
     }
-    if (!std::filesystem::exists(model_path) ||
-        std::filesystem::file_size(model_path) == 0) {
-        if (!fetch_verified(kSttModelUrl, model_path, "", 512ull * 1024 * 1024, 3600, fetcher,
-                            error)) {
+    if (cancelled_now(cancelled)) {
+        return setup_cancelled("stt");
+    }
+    const bool model_ok = probe_file(model_path, 1) && sha256_file(model_path) == kSttModelSha256;
+    if (!model_ok) {
+        if (!fetch_verified(kSttModelUrl, model_path, kSttModelSha256,
+                            512ull * 1024 * 1024, 3600, fetcher, cancelled, error)) {
             return setup_error("stt", error);
         }
     }
     return setup_ok("stt",
-                    "parakeet runtime + 110M GGUF ready (transcribe-cli: " +
-                        binary->string() + ")",
+                    "parakeet runtime + 110M GGUF ready (parakeet-cli: " + binary->string() +
+                        ", model sha256 verified)",
                     *binary);
 }
 
 VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
-    // Conventional install locations, in priority order. The configured
-    // model path (adapter script) wins when set.
     std::vector<std::filesystem::path> candidates;
     if (!config.local_model_path.empty()) {
         candidates.emplace_back(config.local_model_path); // configured path is authoritative
@@ -270,9 +369,9 @@ VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
     for (const auto& adapter : candidates) {
         const std::filesystem::path base = adapter.parent_path();
         const std::filesystem::path models = base / "models";
-        const bool adapter_ok = std::filesystem::exists(adapter);
+        const bool adapter_ok = probe_file(adapter, 1);
         const bool model_ok = dir_has_suffix_file(models, ".safetensors");
-        const bool tokenizer_ok = std::filesystem::exists(models / "tokenizer.model");
+        const bool tokenizer_ok = probe_file(models / "tokenizer.model", 1);
         if (adapter_ok && model_ok && tokenizer_ok) {
             return setup_ok("tts", "linnet install complete", adapter);
         }
@@ -291,18 +390,44 @@ VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
 }
 
 VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
-                              VoiceFetcher fetcher, VoiceExtractor extractor) {
+                              VoiceFetcher fetcher, VoiceExtractor extractor,
+                              const std::atomic<bool>* cancelled) {
     switch (kind) {
-        case VoiceEngineKind::Wake:
-            return pull_wake_model(companion_voice_models_dir(VoiceEngineKind::Wake),
-                                   std::move(fetcher), std::move(extractor));
-        case VoiceEngineKind::Stt:
+        case VoiceEngineKind::Wake: {
+            if (!fetcher) {
+                fetcher = default_voice_fetcher(cancelled);
+            }
+            if (!extractor) {
+                extractor = default_voice_extractor(cancelled);
+            }
+            const VoiceEngineConfig& wake = config.for_kind(VoiceEngineKind::Wake);
+            const std::filesystem::path configured(wake.local_model_path);
+            if (!configured.empty() &&
+                configured.filename() == kWakeDirName &&
+                wake_model_ready_at(configured)) {
+                return setup_ok("wake", "sherpa-onnx KWS model already present (configured path)",
+                                configured);
+            }
+            const std::filesystem::path parent =
+                !configured.empty() && configured.filename() == kWakeDirName
+                    ? configured.parent_path()
+                    : companion_voice_models_dir(VoiceEngineKind::Wake);
+            return pull_wake_model(parent, std::move(fetcher), std::move(extractor), cancelled);
+        }
+        case VoiceEngineKind::Stt: {
+            const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);
             return pull_stt_stack(companion_voice_models_dir(VoiceEngineKind::Stt),
-                                  std::move(fetcher), std::move(extractor));
+                                  std::move(fetcher), std::move(extractor), cancelled,
+                                  stt.local_model_path);
+        }
         case VoiceEngineKind::Tts:
             return probe_linnet_tts(config.for_kind(VoiceEngineKind::Tts));
     }
     return setup_error("tts", "unknown voice engine");
+}
+
+std::optional<std::filesystem::path> find_stt_binary(const std::filesystem::path& models_dir) {
+    return find_named_executable(models_dir / "stt-runtime", kSttBinaryName);
 }
 
 bool stt_binary_ready(const std::string& command_template) {
@@ -316,7 +441,7 @@ bool stt_binary_ready(const std::string& command_template) {
         return false;
     }
     if (program.find('/') != std::string::npos) {
-        return std::filesystem::exists(program);
+        return probe_file(program, 1);
     }
     return core::find_in_path(program).has_value();
 }

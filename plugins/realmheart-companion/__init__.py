@@ -183,10 +183,15 @@ _DOCUMENT_SCHEMA = {
 
 
 def _companion_voice_status(args: dict, **_) -> str:
-    reply = _send({"tool": "voice_status"})
-    if isinstance(reply, dict) and "error" in reply:
-        return f"Error: {reply['error']}"
-    return json.dumps(reply.get("result", {}))
+    try:
+        reply = _send({"tool": "voice_status"})
+    except UnicodeDecodeError as exc:
+        return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
+    if not isinstance(reply, dict) or "result" not in reply:
+        return "Error: companion surface reply missing result"
+    return json.dumps(reply["result"])
 
 
 def _companion_voice_configure(args: dict, **_) -> str:
@@ -199,10 +204,15 @@ def _companion_voice_configure(args: dict, **_) -> str:
     for key in ("backend", "command", "model", "voice", "phrase", "endpoint",
                 "cloud_model", "api_key_env"):
         if key in args:
+            if not isinstance(args[key], str):
+                return f"Error: companion_voice_configure field {key} must be a string"
             payload[key] = args[key]
-    reply = _send(payload)
-    if isinstance(reply, dict) and "error" in reply:
-        return f"Error: {reply['error']}"
+    try:
+        reply = _send(payload)
+    except UnicodeDecodeError as exc:
+        return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
     return str(reply.get("result", "voice configured"))
 
 
@@ -212,9 +222,12 @@ def _companion_voice_setup(args: dict, **_) -> str:
     engine = args.get("engine")
     if engine not in ("wake", "stt", "tts"):
         return "Error: companion_voice_setup needs engine (wake|stt|tts)"
-    reply = _send({"tool": "voice_setup", "engine": engine})
-    if isinstance(reply, dict) and "error" in reply:
-        return f"Error: {reply['error']}"
+    try:
+        reply = _send({"tool": "voice_setup", "engine": engine})
+    except UnicodeDecodeError as exc:
+        return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
     return str(reply.get("result", "voice setup started"))
 
 

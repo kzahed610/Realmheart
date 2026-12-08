@@ -785,11 +785,19 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (event.kind == CompanionEvent::Kind::VoiceSetupFinished) {
-        // Setup outcomes are surfaced as a plain subtitle, never a state change.
-        Effect note;
-        note.kind = EffectKind::ShowSubtitle;
-        note.text = event.text;
-        effects.push_back(std::move(note));
+        // Setup outcomes are surfaced as a plain subtitle — but never over
+        // a live voice/reply surface (the outcome is always in voice_status).
+        const bool busy_surface = state_ == CompanionState::Listening ||
+                                  state_ == CompanionState::Thinking ||
+                                  state_ == CompanionState::Speaking ||
+                                  state_ == CompanionState::QuietHeld ||
+                                  state_ == CompanionState::Nudging;
+        if (!busy_surface) {
+            Effect note;
+            note.kind = EffectKind::ShowSubtitle;
+            note.text = event.text;
+            effects.push_back(std::move(note));
+        }
         return effects;
     }
 
