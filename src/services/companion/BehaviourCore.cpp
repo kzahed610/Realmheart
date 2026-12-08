@@ -878,18 +878,22 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         if (dropped > 0) {
             Effect overflow;
             overflow.kind = EffectKind::SendHeldStatus;
-            overflow.text = "Some attachments were dropped (limit 8) — send again or Esc "
-                            "while marking to send with " +
-                            std::to_string(pending_attachments_.size());
-            effects.push_back(std::move(overflow));
             if (pre_size < kMaxPendingAttachments) {
+                overflow.text = "Some attachments were dropped (limit 8) — send again or Esc "
+                                "while marking to send with " +
+                                std::to_string(pending_attachments_.size());
+                effects.push_back(std::move(overflow));
                 // Hold the flush: the user sees the notice and can cancel
                 // (flushes with the kept subset) or re-mark. Held text and
                 // the kept subset stay pending — no silent partial send.
                 return effects;
             }
             // Pending was already full before this batch: this completion
-            // is the user's acknowledgment — flush with the kept subset.
+            // is the user's acknowledgment — flush with the kept subset
+            // and say so (no stale instruction).
+            overflow.text = "Sent with " + std::to_string(pending_attachments_.size()) +
+                            " attachment(s); extras dropped (limit 8)";
+            effects.push_back(std::move(overflow));
         }
         // Empty completion = completion without attachment: still flushes a held send.
         if (has_held_text_ &&

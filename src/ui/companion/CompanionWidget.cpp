@@ -400,8 +400,12 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 break;
             }
             case EffectKind::SetGatewayStatus:
+                gateway_reachable_ = effect.gateway_reachable;
                 if (status_label_ != nullptr) {
                     gtk_label_set_text(GTK_LABEL(status_label_), effect.text.c_str());
+                }
+                if (gateway_reachable_) {
+                    pump_hidden_queue();
                 }
                 break;
             case EffectKind::ShowSubtitle:
@@ -913,7 +917,7 @@ void CompanionController::pump_hidden_queue() {
         }
         ++it;
     }
-    while (!pending_hidden_.empty() && outstanding_tokens_.empty()) {
+    while (!pending_hidden_.empty() && outstanding_tokens_.empty() && gateway_reachable_) {
         auto [text, requeued] = pending_hidden_.front();
         pending_hidden_.pop_front();
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
@@ -923,17 +927,27 @@ void CompanionController::pump_hidden_queue() {
     }
 }
 
-void CompanionController::settle_outstanding_token(const std::string& token) {
+void CompanionController::settle_outstanding_token(const std::string& token, bool failed) {
     const auto it = outstanding_tokens_.find(token);
     if (it != outstanding_tokens_.end()) {
         OutstandingInfo info = std::move(it->second);
         outstanding_tokens_.erase(it);
-        if (info.external && !info.text.empty()) {
+        if (!failed) {
+            // Success: cancel any queued retry of this text (placeholder
+            // release) — the turn already delivered; never resubmit.
+            for (auto qit = pending_hidden_.begin(); qit != pending_hidden_.end(); ++qit) {
+                if (qit->first == info.text && qit->second) {
+                    pending_hidden_.erase(qit);
+                    break;
+                }
+            }
+        } else if (info.external && !info.text.empty()) {
             const bool already_queued =
                 !pending_hidden_.empty() && pending_hidden_.front().first == info.text &&
                 pending_hidden_.front().second;
             if (already_queued) {
-                // Placeholder release: the retry is already queued; pump submits it.
+                // Placeholder released by the original's failure: the queued
+                // retry submits on the next pump (reachability permitting).
             } else if (!info.requeued) {
                 // Failed before/without admission: retry once when idle.
                 pending_hidden_.emplace_front(info.text, true);
@@ -1505,7 +1519,7 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
     // Synthetic worker-failure completions also settle the books (the
     // bridge-event path never sees them).
     if (event.kind == services::companion::CompanionEvent::Kind::ReplyCompleted) {
-        self->settle_outstanding_token(event.token);
+        self->settle_outstanding_token(event.token, true);
     }
     self->fire_core(event);
     return G_SOURCE_REMOVE;
@@ -1520,7 +1534,7 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
         case BridgeEvent::Kind::ReplyCompleted:
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status == "error"));
-            settle_outstanding_token(event.core_token);
+            settle_outstanding_token(event.core_token, event.status == "error");
             break;
         case BridgeEvent::Kind::UsageTick:
             if (event.compressions >= 0) {

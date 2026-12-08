@@ -127,7 +127,7 @@ private:
                                std::uint64_t generation);
     void clear_override();
     void pump_hidden_queue();
-    void settle_outstanding_token(const std::string& token);
+    void settle_outstanding_token(const std::string& token, bool failed);
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
     // nullopt = probe failed (caller fails closed to blocked).
@@ -181,6 +181,7 @@ private:
         bool requeued = false;
     };
     std::map<std::string, OutstandingInfo> outstanding_tokens_;
+    bool gateway_reachable_ = false;
     std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)
 
     // Panel socket listener (plugin transport): newline-JSON over UDS.

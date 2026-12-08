@@ -238,6 +238,7 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
         outcome.image_paths.clear();
         outcome.override_crop_path.clear();
         outcome.override_available = false;
+        outcome.decision.override_eligible = false; // align with deny(): no dead override
         outcome.captured = false;
     }
     return outcome;
