@@ -26,15 +26,19 @@ void test_decision_table_user() {
     auto d = decide_capture_gate(inputs(false, false, false, CaptureInitiator::User));
     require(d.verdict == CaptureVerdict::SendBoth && d.send_full && d.send_crop, "user clean/clean");
     d = decide_capture_gate(inputs(true, false, false, CaptureInitiator::User));
-    require(d.verdict == CaptureVerdict::SendCropOnly && !d.send_full && d.send_crop,
+    require(d.verdict == CaptureVerdict::SendCropOnly && !d.send_full && d.send_crop &&
+                !d.override_eligible,
             "user secret/clean sends crop only");
     d = decide_capture_gate(inputs(false, true, false, CaptureInitiator::User));
-    require(d.verdict == CaptureVerdict::Deny && d.needs_user_notice, "user clean/secret denies");
+    require(d.verdict == CaptureVerdict::Deny && d.needs_user_notice && d.override_eligible,
+            "user clean/secret denies with override");
     d = decide_capture_gate(inputs(true, true, false, CaptureInitiator::User));
-    require(d.verdict == CaptureVerdict::Deny && d.needs_user_notice, "user secret/secret denies");
+    require(d.verdict == CaptureVerdict::Deny && d.needs_user_notice && d.override_eligible,
+            "user secret/secret denies with override");
     d = decide_capture_gate(inputs(false, false, true, CaptureInitiator::User));
-    require(d.verdict == CaptureVerdict::Deny && !d.send_full && !d.send_crop,
-            "user blocked context denies even when clean");
+    require(d.verdict == CaptureVerdict::Deny && !d.send_full && !d.send_crop &&
+                !d.override_eligible,
+            "user blocked context denies WITHOUT override");
 }
 
 void test_decision_table_agent() {
@@ -59,6 +63,13 @@ void test_secret_categories() {
     require(capture_text_has_secret("4111.1111.1111.1111"), "secret: dotted card");
     require(!capture_text_has_secret("4111 1111 111"), "clean: too-short digit run");
     require(capture_text_has_secret("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"), "secret: jwt");
+    require(capture_text_has_secret(
+                "key=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+            "secret: glued hex token");
+    require(!capture_text_has_secret("5260181590830166131"),
+            "clean: 19-digit run with no anchored luhn window");
+    require(!capture_text_has_secret("4111 1111 1111 1112"),
+            "clean: luhn-invalid card shape (anchored windows only)");
     // OCR-split token still caught via the squashed variant.
     require(capture_text_has_secret("nvapi - abcdef 1234567890"), "secret: space-split token");
     require(!capture_text_has_secret("order 4111 items shipped"), "clean: short digit run in prose");

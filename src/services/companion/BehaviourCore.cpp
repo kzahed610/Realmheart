@@ -117,21 +117,31 @@ CompanionEvent CompanionEvent::speech_final(std::string text) {
 }
 
 CompanionEvent CompanionEvent::tts_playback_finished() { return simple(Kind::TtsPlaybackFinished); }
-CompanionEvent CompanionEvent::annotation_mark_started() { return simple(Kind::AnnotationMarkStarted); }
+CompanionEvent CompanionEvent::annotation_mark_started() {
+    CompanionEvent event = simple(Kind::AnnotationMarkStarted);
+    event.generation = 1; // default tag; the widget overwrites with its monotonic counter
+    return event;
+}
 
 CompanionEvent CompanionEvent::annotation_completed(std::string attachment_id) {
     CompanionEvent event = simple(Kind::AnnotationCompleted);
     event.token = std::move(attachment_id);
+    event.generation = 1;
     return event;
 }
 
 CompanionEvent CompanionEvent::annotation_completed_batch(std::vector<std::string> attachment_ids) {
     CompanionEvent event = simple(Kind::AnnotationBatchCompleted);
     event.attachments = std::move(attachment_ids);
+    event.generation = 1;
     return event;
 }
 
-CompanionEvent CompanionEvent::annotation_cancelled() { return simple(Kind::AnnotationCancelled); }
+CompanionEvent CompanionEvent::annotation_cancelled() {
+    CompanionEvent event = simple(Kind::AnnotationCancelled);
+    event.generation = 1;
+    return event;
+}
 
 CompanionEvent CompanionEvent::timeout_fired(TimeoutKind kind, std::uint64_t generation) {
     CompanionEvent event = simple(Kind::TimeoutFired);
@@ -234,7 +244,8 @@ void BehaviourCore::queue_or_present_card(std::vector<Effect>& effects, const st
 
 void BehaviourCore::clear_annotation_state() {
     annotation_active_ = false;
-    annotation_generation_ = 0;
+    // Generation counter stays monotonic across clears: stale flights
+    // from before the clear can never collide with the next mark.
     has_held_text_ = false;
     held_text_.clear();
     pending_attachments_.clear();
@@ -846,24 +857,36 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         }
         // Generation-tagged completions only land for the mark that is
         // actually active (stale capture flights after close/cancel/new
-        // mark are dropped); generation 0 is the legacy untagged path.
-        if (event.generation != 0 &&
-            (event.generation != annotation_generation_ || !annotation_active_)) {
+        // mark are dropped). Generation 0 is rejected outright: every
+        // production caller tags its events.
+        if (event.generation == 0 || event.generation != annotation_generation_ ||
+            !annotation_active_) {
             return effects;
         }
         annotation_active_ = false;
         constexpr std::size_t kMaxPendingAttachments = 8;
-        if (event.kind == CompanionEvent::Kind::AnnotationCompleted && !event.token.empty() &&
-            pending_attachments_.size() < kMaxPendingAttachments) {
-            pending_attachments_.push_back(event.token);
+        std::size_t dropped = 0;
+        if (event.kind == CompanionEvent::Kind::AnnotationCompleted && !event.token.empty()) {
+            if (pending_attachments_.size() < kMaxPendingAttachments) {
+                pending_attachments_.push_back(event.token);
+            } else {
+                ++dropped;
+            }
         }
         if (event.kind == CompanionEvent::Kind::AnnotationBatchCompleted) {
             for (const std::string& id : event.attachments) {
                 if (pending_attachments_.size() >= kMaxPendingAttachments) {
-                    break;
+                    ++dropped;
+                    continue;
                 }
                 pending_attachments_.push_back(id);
             }
+        }
+        if (dropped > 0) {
+            Effect overflow;
+            overflow.kind = EffectKind::SendHeldStatus;
+            overflow.text = "Some attachments were dropped (limit 8)";
+            effects.push_back(std::move(overflow));
         }
         // Empty completion = completion without attachment: still flushes a held send.
         if (has_held_text_ &&

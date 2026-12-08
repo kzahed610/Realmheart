@@ -33,6 +33,9 @@ struct CaptureGateDecision {
     bool send_full = false;
     bool send_crop = false;
     bool needs_user_notice = false;
+    // Explicit user override (widget "Send anyway") is offered only for
+    // user-initiated secret denials — never blocked contexts, never Agent.
+    bool override_eligible = false;
     std::string reason;
 };
 

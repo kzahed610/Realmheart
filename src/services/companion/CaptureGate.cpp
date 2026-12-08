@@ -49,19 +49,30 @@ bool luhn_valid(const std::string& digits) {
 }
 
 bool has_card_shape(const std::string& text) {
-    // Collect maximal digit runs (separators space/dash/dot allowed between
-    // digits), then sliding-window Luhn over every 13..19-length window so
-    // a valid card embedded in a longer digit string still matches.
+    // Boundary-anchored, group-aligned windows only: starts at the run
+    // start or at a 4-digit group boundary that follows a separator, with
+    // exact plausible lengths. (Unanchored sliding windows flag ~everything.)
     std::string run;
-    const auto window_match = [&run]() {
-        if (run.size() < 13) {
+    std::vector<std::size_t> group_starts;
+    bool seen_separator = false;
+    const auto window_match = [&run, &group_starts]() {
+        if (run.size() < 14) {
             return false;
         }
-        for (std::size_t len = 13; len <= 19 && len <= run.size(); ++len) {
-            for (std::size_t start = 0; start + len <= run.size(); ++start) {
-                if (luhn_valid(run.substr(start, len))) {
+        const auto try_windows_at = [&](std::size_t start) {
+            for (std::size_t len : {14u, 15u, 16u, 19u}) {
+                if (start + len <= run.size() && luhn_valid(run.substr(start, len))) {
                     return true;
                 }
+            }
+            return false;
+        };
+        if (try_windows_at(0)) {
+            return true;
+        }
+        for (std::size_t at : group_starts) {
+            if (try_windows_at(at)) {
+                return true;
             }
         }
         return false;
@@ -74,12 +85,20 @@ bool has_card_shape(const std::string& text) {
         }
         if ((c == ' ' || c == '-' || c == '.') && !run.empty() && i + 1 < text.size() &&
             is_digit(text[i + 1])) {
-            continue; // separator inside a candidate run
+            if (!seen_separator) {
+                seen_separator = true;
+            }
+            if (run.size() % 4 == 0 && run.size() >= 4) {
+                group_starts.push_back(run.size());
+            }
+            continue;
         }
         if (window_match()) {
             return true;
         }
         run.clear();
+        group_starts.clear();
+        seen_separator = false;
     }
     return window_match();
 }
@@ -91,6 +110,18 @@ bool has_long_token(const std::string& text) {
     const auto is_hex = [](char c) {
         return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     };
+    // Any maximal hex subrun >=32 anywhere (key=<hex>, <hex>zz suffixes):
+    // scan independently of token-run boundaries.
+    std::size_t hex_run = 0;
+    for (char c : text) {
+        if (is_hex(c)) {
+            if (++hex_run >= 32) {
+                return true;
+            }
+        } else {
+            hex_run = 0;
+        }
+    }
     const auto classes_of = [](const std::string& run) {
         bool upper = false;
         bool lower = false;
@@ -138,7 +169,7 @@ std::string squash_whitespace(const std::string& text) {
     return out;
 }
 
-void scan_into(const std::string& text, std::set<std::string>& categories) {
+void scan_into(const std::string& text, std::set<std::string>& categories, bool full_detectors) {
     const std::string lower = lower_ascii(text);
     if (contains(lower, "-----begin") && contains(lower, "private key-----")) {
         categories.insert("private-key");
@@ -206,10 +237,10 @@ void scan_into(const std::string& text, std::set<std::string>& categories) {
             at = lower.find(key, at + 1);
         }
     }
-    if (has_card_shape(text)) {
+    if (full_detectors && has_card_shape(text)) {
         categories.insert("card-number");
     }
-    if (has_long_token(text)) {
+    if (full_detectors && has_long_token(text)) {
         categories.insert("long-token");
     }
 }
@@ -221,6 +252,7 @@ CaptureGateDecision decide_capture_gate(const CaptureGateInputs& inputs) {
     if (inputs.blocked_context) {
         decision.verdict = CaptureVerdict::Deny;
         decision.needs_user_notice = inputs.initiator == CaptureInitiator::User;
+        decision.override_eligible = false; // blocked contexts never send, override or not
         decision.reason = "blocked context (payment/sign-in surface): capture never sent";
         return decision;
     }
@@ -253,6 +285,7 @@ CaptureGateDecision decide_capture_gate(const CaptureGateInputs& inputs) {
         // clean/secret (inconsistent detector) or secret/secret: deny.
         decision.verdict = CaptureVerdict::Deny;
         decision.needs_user_notice = true;
+        decision.override_eligible = true; // user-only override (§6.2 row)
         decision.reason = inputs.full_has_secret ? "secret detected in capture: denied"
                                                  : "secret in crop only (detector inconsistency): denied";
     }
@@ -261,8 +294,11 @@ CaptureGateDecision decide_capture_gate(const CaptureGateInputs& inputs) {
 
 std::vector<std::string> capture_secret_categories(const std::string& text) {
     std::set<std::string> categories;
-    scan_into(text, categories);
-    scan_into(squash_whitespace(text), categories);
+    scan_into(text, categories, true);
+    // Squashed variant only for token-joining patterns (prefixes,
+    // assignments, JWT): card/long-token detectors run on raw text only,
+    // where squashing merges prose into false-positive runs.
+    scan_into(squash_whitespace(text), categories, false);
     return {categories.begin(), categories.end()};
 }
 

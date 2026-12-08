@@ -127,6 +127,7 @@ private:
                                std::uint64_t generation);
     void clear_override();
     void pump_hidden_queue();
+    void settle_outstanding_token(const std::string& token);
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
     // nullopt = probe failed (caller fails closed to blocked).
@@ -173,7 +174,7 @@ private:
     GtkWidget* override_button_ = nullptr;
     std::vector<std::string> pending_override_paths_;
     std::uint64_t pending_override_gen_ = 0;
-    std::set<std::string> outstanding_tokens_;
+    std::map<std::string, gint64> outstanding_tokens_; // token -> settle deadline (µs, monotonic)
     std::deque<std::string> pending_hidden_;
 
     // Panel socket listener (plugin transport): newline-JSON over UDS.

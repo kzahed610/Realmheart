@@ -71,9 +71,11 @@ std::string capture_dir() {
     if (::chmod(dir.c_str(), 0700) != 0) {
         return ""; // fail closed: cannot tighten a pre-existing wider dir
     }
-    // Sweep stale captures (older than 1h) so PNGs do not accumulate.
+    // Sweep stale captures (older than 24h) so PNGs do not accumulate.
+    // In-flight/referenced files are far younger: the widget unlinks on
+    // consume after bridge submit, and pending overrides live minutes.
     std::error_code ec;
-    const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const std::string name = entry.path().filename().string();
         if (!name.starts_with("capture-") || !name.ends_with(".png")) {
@@ -179,9 +181,7 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
     const std::string stamp = std::to_string(g_get_real_time());
     // User-initiated denials may be explicitly overridden (§6.2): the crop
     // is written for the override decision; agent denials never write.
-    const bool may_override =
-        outcome.decision.verdict == CaptureVerdict::Deny && outcome.decision.needs_user_notice &&
-        request.initiator == CaptureInitiator::User;
+    const bool may_override = outcome.decision.override_eligible;
     bool write_failed = false;
     const auto append_png = [&](GdkPixbuf* pixbuf, const std::string& suffix) {
         if (pixbuf == nullptr) {

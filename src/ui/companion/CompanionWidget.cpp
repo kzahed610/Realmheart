@@ -440,16 +440,15 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 append_transcript(effect.text, true);
                 BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, effect.text, false};
                 submit_command.attachments = effect.attachments;
-                outstanding_tokens_.insert(effect.token);
+                outstanding_tokens_[effect.token] = g_get_monotonic_time() + 120LL * 1000000LL;
                 enqueue_bridge_command(std::move(submit_command));
                 break;
             }
             case EffectKind::SendHiddenTurn:
-                outstanding_tokens_.insert(effect.token);
+                outstanding_tokens_[effect.token] = g_get_monotonic_time() + 120LL * 1000000LL;
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, true});
                 break;
             case EffectKind::CancelPrompt:
-                outstanding_tokens_.erase(effect.token);
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Cancel, effect.token, "", false});
                 break;
             case EffectKind::DeleteTurn:
@@ -752,8 +751,10 @@ std::optional<bool> CompanionController::active_window_blocked(
             title != nullptr && title->is_string() ? title->as_string() : std::string{},
             klass != nullptr && klass->is_string() ? klass->as_string() : std::string{});
     };
-    const double cx = logical_crop.x + logical_crop.width / 2.0;
-    const double cy = logical_crop.y + logical_crop.height / 2.0;
+    const double cx0 = logical_crop.x;
+    const double cy0 = logical_crop.y;
+    const double cx1 = cx0 + logical_crop.width;
+    const double cy1 = cy0 + logical_crop.height;
     if (const auto clients = read_json("hyprctl clients -j");
         clients.has_value() && clients->is_array()) {
         for (const JsonValue& window : *clients->as_array()) {
@@ -762,19 +763,27 @@ std::optional<bool> CompanionController::active_window_blocked(
             }
             const JsonValue* at = window.find("at");
             const JsonValue* size = window.find("size");
-            if (at == nullptr || size == nullptr || !at->is_array() || !size->is_array() ||
-                at->as_array()->size() < 2 || size->as_array()->size() < 2) {
-                continue;
+            const bool geometry_ok = at != nullptr && size != nullptr && at->is_array() &&
+                                     size->is_array() && at->as_array()->size() >= 2 &&
+                                     size->as_array()->size() >= 2;
+            if (!geometry_ok) {
+                return true; // malformed geometry on a listed window: fail closed
             }
             const double wx = (*at->as_array())[0].as_number();
             const double wy = (*at->as_array())[1].as_number();
             const double ww = (*size->as_array())[0].as_number();
             const double wh = (*size->as_array())[1].as_number();
-            if (cx >= wx && cx < wx + ww && cy >= wy && cy < wy + wh) {
-                return blocked_of(window);
+            if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(ww) ||
+                !std::isfinite(wh)) {
+                return true; // non-finite geometry: fail closed
+            }
+            const bool intersects =
+                wx < cx1 && cx0 < wx + ww && wy < cy1 && cy0 < wy + wh;
+            if (intersects && blocked_of(window)) {
+                return true; // ANY intersecting blocked window blocks
             }
         }
-        return false; // crop center is over no window (desktop/root): not blocked
+        return false; // no blocked window intersects the crop
     }
     if (const auto active = read_json("hyprctl activewindow -j");
         active.has_value() && active->is_object()) {
@@ -818,6 +827,16 @@ void CompanionController::begin_manual_capture() {
 
 void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
                                                 std::uint64_t generation) {
+    if (generation != annotation_gen_) {
+        // Stale flight (widget closed / re-marked since): drop + unlink.
+        for (const std::string& path : outcome.image_paths) {
+            ::unlink(path.c_str());
+        }
+        if (!outcome.override_crop_path.empty()) {
+            ::unlink(outcome.override_crop_path.c_str());
+        }
+        return;
+    }
     const auto fire_cancelled = [this, generation]() {
         auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
         cancelled.generation = generation;
@@ -837,6 +856,7 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
         return;
     }
     if (outcome.override_available && !outcome.override_crop_path.empty()) {
+        clear_override(); // unlink any superseded pending crop first
         pending_override_paths_ = {outcome.override_crop_path};
         pending_override_gen_ = generation;
         if (override_button_ != nullptr) {
@@ -861,13 +881,28 @@ void CompanionController::clear_override() {
 }
 
 void CompanionController::pump_hidden_queue() {
+    // Self-heal wedged tokens (worker disconnect emits no completions):
+    // entries past their deadline are settled without a completion.
+    const gint64 now = g_get_monotonic_time();
+    for (auto it = outstanding_tokens_.begin(); it != outstanding_tokens_.end();) {
+        if (it->second <= now) {
+            it = outstanding_tokens_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     while (!pending_hidden_.empty() && outstanding_tokens_.empty()) {
         const std::string text = pending_hidden_.front();
         pending_hidden_.pop_front();
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
-        outstanding_tokens_.insert(token);
+        outstanding_tokens_[token] = now + 120LL * 1000000LL;
         enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, true});
     }
+}
+
+void CompanionController::settle_outstanding_token(const std::string& token) {
+    outstanding_tokens_.erase(token);
+    pump_hidden_queue();
 }
 
 void CompanionController::on_override_clicked(GtkButton* /*button*/, gpointer data) {
@@ -1426,6 +1461,11 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
                       [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
     }
     delete heap;
+    // Synthetic worker-failure completions also settle the books (the
+    // bridge-event path never sees them).
+    if (event.kind == services::companion::CompanionEvent::Kind::ReplyCompleted) {
+        self->settle_outstanding_token(event.token);
+    }
     self->fire_core(event);
     return G_SOURCE_REMOVE;
 }
@@ -1439,8 +1479,7 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
         case BridgeEvent::Kind::ReplyCompleted:
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status == "error"));
-            outstanding_tokens_.erase(event.core_token);
-            pump_hidden_queue();
+            settle_outstanding_token(event.core_token);
             break;
         case BridgeEvent::Kind::UsageTick:
             if (event.compressions >= 0) {
@@ -1545,6 +1584,13 @@ void CompanionController::bridge_worker_loop() {
                     }
                     const auto outcome = bridge.submit_prompt(
                         command.core_token, command.text, api_text, command.hidden, attachment_pairs);
+                    if (outcome.ok) {
+                        // Gateway ingress consumed the files at submit time:
+                        // captured PNGs must not linger on disk afterwards.
+                        for (const std::string& path : command.attachments) {
+                            ::unlink(path.c_str());
+                        }
+                    }
                     if (!outcome.ok) {
                         marshal_core_event(services::companion::CompanionEvent::reply_completed(
                             command.text, command.core_token, true));
