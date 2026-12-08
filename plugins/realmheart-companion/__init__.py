@@ -94,6 +94,37 @@ def _companion_show_panel(args: dict, **_) -> str:
     return str(reply.get("result", "panel shown"))
 
 
+def _companion_send_hidden(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        args = {}
+    text = args.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return "Error: companion_send_hidden needs non-empty text"
+    try:
+        reply = _send({"tool": "send_hidden", "text": text})
+    except UnicodeDecodeError as exc:
+        return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
+    return str(reply.get("result", "hidden message sent"))
+
+
+def _companion_alert(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        args = {}
+    summary = args.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        return "Error: companion_alert needs a non-empty summary"
+    notice_id = args.get("id") or ("alert-" + secrets.token_hex(6))
+    try:
+        reply = _send({"tool": "alert", "id": str(notice_id), "summary": summary})
+    except UnicodeDecodeError as exc:
+        return f"Error: companion surface reply unparseable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
+        return f"Error: companion surface unreachable: {exc}"
+    return str(reply.get("result", "alert shown"))
+
+
 def _companion_inbox_card(args: dict, **_) -> str:
     if not isinstance(args, dict):
         args = {}
@@ -151,6 +182,49 @@ def register(ctx) -> None:
                     "markdown": {"type": "string", "description": "Markdown content (shortcut)."},
                     "html": {"type": "string", "description": "Sanitised-subset HTML (shortcut)."},
                 },
+            },
+        },
+    )
+    ctx.register_tool(
+        name="companion_send_hidden",
+        toolset="realmheart_companion",
+        handler=_companion_send_hidden,
+        description=(
+            "Inject a hidden (system-side) message into the companion session: the model "
+            "sees it as context, the user does not. Use for event context (build finished, "
+            "timer fired, screen state changed). Replies to hidden turns are not surfaced "
+            "as chat; surface anything user-visible via companion_inbox_card/companion_alert."
+        ),
+        schema={
+            "name": "companion_send_hidden",
+            "description": "Send a hidden system-side message to the companion session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Hidden message text."},
+                },
+                "required": ["text"],
+            },
+        },
+    )
+    ctx.register_tool(
+        name="companion_alert",
+        toolset="realmheart_companion",
+        handler=_companion_alert,
+        description=(
+            "Raise an urgent alert card and open the companion widget. Use sparingly for "
+            "things that genuinely need the user's attention now."
+        ),
+        schema={
+            "name": "companion_alert",
+            "description": "Show an urgent alert card and open the companion widget.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Optional stable alert id."},
+                    "summary": {"type": "string", "description": "One-line alert summary."},
+                },
+                "required": ["summary"],
             },
         },
     )

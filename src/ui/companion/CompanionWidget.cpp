@@ -925,6 +925,33 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         }
         return "Error: show_panel needs document, markdown, or html";
     }
+    if (tool == "send_hidden") {
+        const std::string text = str_field("text");
+        if (text.empty()) {
+            return "Error: send_hidden needs text";
+        }
+        // System/event-injected hidden turn (distinct from user turns):
+        // the reply is not surfaced by the core (unknown token drops
+        // safely); surfacing goes through inbox cards/nudges instead.
+        const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
+        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, true});
+        return "hidden message sent";
+    }
+    if (tool == "alert") {
+        std::string id = str_field("id");
+        if (id.empty()) {
+            id = "alert-" + std::to_string(++panel_notice_seq_);
+        }
+        const std::string summary = str_field("summary");
+        if (summary.empty()) {
+            return "Error: alert needs a summary";
+        }
+        fire_core(services::companion::CompanionEvent::proactive_notice(
+            id, summary, services::companion::NoticeSource::PluginTool,
+            services::companion::Urgency::Urgent));
+        show();
+        return "alert shown";
+    }
     if (tool == "inbox_card") {
         std::string id = str_field("id");
         if (id.empty()) {
