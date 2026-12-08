@@ -1,0 +1,7 @@
+name: realmheart-companion
+version: 0.1.0
+description: "Tools that present panels and proactive cards on the local Realmheart companion surface over a Unix socket."
+author: "Realmheart contributors"
+provides_tools:
+  - companion_show_panel
+  - companion_inbox_card
