@@ -176,6 +176,8 @@ void CompanionAnnotation::apply_input_region_now() {
     if (window_ == nullptr) {
         return;
     }
+    // No mapped guard: a realized surface exists before map, and the
+    // region must be correct from the first frame (passive = click-through).
     const int mode = selecting_ ? 1 : 0;
     const int width = gtk_widget_get_width(window_);
     const int height = gtk_widget_get_height(window_);

@@ -1035,7 +1035,8 @@ void test_annotation_batch_and_generation() {
         require(!has(effects, EffectKind::SendPrompt), "gen-0 completion dropped");
         require_state(core, CompanionState::Listening, "gen-0: hold intact");
     }
-    // Cap drops are surfaced, and the flush carries only the kept subset.
+    // Cap drops are surfaced and the flush is HELD (no silent subset send):
+    // cancel then flushes with the kept subset.
     {
         BehaviourCore core = listening_core();
         auto started = mark_started();
@@ -1048,13 +1049,37 @@ void test_annotation_batch_and_generation() {
         }
         auto batch = CompanionEvent::annotation_completed_batch(many);
         batch.generation = 5;
-        const auto effects = core.handle(batch);
-        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
-        require(send != nullptr && send->attachments.size() == 8,
-                "cap: flush carries first 8 attachments");
+        auto effects = core.handle(batch);
+        require(!has(effects, EffectKind::SendPrompt), "cap: flush held on drop");
         const Effect* notice = find_kind(effects, EffectKind::SendHeldStatus);
         require(notice != nullptr && notice->text.find("dropped") != std::string::npos,
                 "cap: drop surfaced to the user");
+        require_state(core, CompanionState::Listening, "cap: still held after drop notice");
+        auto cancel = cancelled();
+        cancel.generation = 5;
+        effects = core.handle(cancel);
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 8,
+                "cap: cancel flushes with kept subset");
+    }
+    // Untouched generation across clear: a post-clear mark with a NEW
+    // widget generation cannot be completed by the pre-clear flight.
+    {
+        BehaviourCore core = visible_core();
+        auto first = mark_started();
+        first.generation = 5;
+        core.handle(first);
+        core.handle(CompanionEvent::prompt_submit_requested("typed question"));
+        core.handle(CompanionEvent::user_closed_widget());
+        auto second = mark_started();
+        second.generation = 6;
+        core.handle(second);
+        core.handle(CompanionEvent::user_opened_widget());
+        auto stale = CompanionEvent::annotation_completed_batch({"/tmp/stale.png"});
+        stale.generation = 5;
+        auto effects = core.handle(stale);
+        require(!has(effects, EffectKind::SendPrompt),
+                "monotonic: pre-clear generation cannot complete post-clear mark");
     }
     // Completion after close (annotation state cleared) is dropped.
     {

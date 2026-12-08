@@ -849,8 +849,10 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         // actually active (stale capture flights after close/cancel/new
         // mark are dropped). Generation 0 is rejected outright: every
         // production caller tags its events.
-        if (event.generation == 0 || event.generation != annotation_generation_ ||
-            !annotation_active_) {
+        if (event.generation == 0 || event.generation != annotation_generation_) {
+            return effects;
+        }
+        if (event.kind != CompanionEvent::Kind::AnnotationCancelled && !annotation_active_) {
             return effects;
         }
         annotation_active_ = false;
@@ -877,6 +879,10 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             overflow.kind = EffectKind::SendHeldStatus;
             overflow.text = "Some attachments were dropped (limit 8)";
             effects.push_back(std::move(overflow));
+            // Hold the flush: the user sees the notice and can cancel
+            // (flushes without more attachments) or re-mark. Held text and
+            // the kept subset stay pending — no silent partial send.
+            return effects;
         }
         // Empty completion = completion without attachment: still flushes a held send.
         if (has_held_text_ &&

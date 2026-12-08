@@ -440,12 +440,14 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 append_transcript(effect.text, true);
                 BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, effect.text, false};
                 submit_command.attachments = effect.attachments;
-                outstanding_tokens_[effect.token] = g_get_monotonic_time() + 120LL * 1000000LL;
+                outstanding_tokens_[effect.token] =
+                    OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
                 enqueue_bridge_command(std::move(submit_command));
                 break;
             }
             case EffectKind::SendHiddenTurn:
-                outstanding_tokens_[effect.token] = g_get_monotonic_time() + 120LL * 1000000LL;
+                outstanding_tokens_[effect.token] =
+                    OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, true});
                 break;
             case EffectKind::CancelPrompt:
@@ -886,22 +888,32 @@ void CompanionController::clear_override() {
 
 void CompanionController::pump_hidden_queue() {
     // Self-heal wedged EXTERNAL tokens (worker disconnect emits no
-    // completions): expired ext-hidden entries settle without a
-    // completion. User/core tokens never expire here — they settle only
-    // via terminal completions (bridge or synthetic).
+    // completions): expired ext-hidden entries requeue once, then drop
+    // with a subtitle. User/core tokens never expire here — they settle
+    // only via terminal completions (bridge or synthetic).
     const gint64 now = g_get_monotonic_time();
     for (auto it = outstanding_tokens_.begin(); it != outstanding_tokens_.end();) {
-        if (it->first.starts_with("ext-hidden-") && it->second <= now) {
+        if (it->second.external && it->second.deadline_us <= now) {
+            OutstandingInfo expired = std::move(it->second);
             it = outstanding_tokens_.erase(it);
+            if (!expired.requeued && !expired.text.empty()) {
+                pending_hidden_.emplace_front(expired.text, true);
+                set_subtitle("Hidden message expired; retrying once");
+            } else if (!expired.requeued) {
+                set_subtitle("Hidden message expired; dropped");
+            } else {
+                set_subtitle("Hidden message expired after retry; dropped");
+            }
         } else {
             ++it;
         }
     }
     while (!pending_hidden_.empty() && outstanding_tokens_.empty()) {
-        const std::string text = pending_hidden_.front();
+        auto [text, requeued] = pending_hidden_.front();
         pending_hidden_.pop_front();
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
-        outstanding_tokens_[token] = now + 120LL * 1000000LL;
+        outstanding_tokens_[token] =
+            OutstandingInfo{now + 120LL * 1000000LL, true, text, requeued};
         enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, true});
     }
 }
@@ -1213,9 +1225,9 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         if (pending_hidden_.size() >= 16) {
             return "Error: hidden queue full";
         }
-        pending_hidden_.push_back(text);
+        pending_hidden_.emplace_back(text, false);
         pump_hidden_queue();
-        return pending_hidden_.empty() ? "hidden message sent" : "hidden message queued";
+        return "hidden message queued";
     }
     if (tool == "alert") {
         std::string id = str_field("id");
@@ -1520,6 +1532,14 @@ void CompanionController::bridge_worker_loop() {
             unlink_flight_paths(entry.first);
         }
         admissions.clear();
+        // Any flight paths not tied to a live admission (settled-during-
+        // submit leftovers, superseded stores) die here too.
+        for (auto& [token, paths] : flight_paths) {
+            (void)token;
+            for (const std::string& path : paths) {
+                ::unlink(path.c_str());
+            }
+        }
         flight_paths.clear();
     };
     services::companion::SessionBridge bridge(std::move(config),
@@ -1592,6 +1612,9 @@ void CompanionController::bridge_worker_loop() {
             switch (command.kind) {
                 case BridgeCommand::Kind::Submit: {
                     if (!bound) {
+                        for (const std::string& path : command.attachments) {
+                            ::unlink(path.c_str());
+                        }
                         marshal_core_event(services::companion::CompanionEvent::reply_completed(
                             command.text, command.core_token, true));
                         break;
@@ -1615,7 +1638,15 @@ void CompanionController::bridge_worker_loop() {
                     const auto outcome = bridge.submit_prompt(
                         command.core_token, command.text, api_text, command.hidden, attachment_pairs);
                     if (outcome.ok) {
-                        if (!command.attachments.empty()) {
+                        if (outcome.settled_during_submit) {
+                            // Terminal callback already ran during the RPC:
+                            // the gateway consumed the files; unlink now
+                            // instead of storing flight paths nobody settles.
+                            for (const std::string& path : command.attachments) {
+                                ::unlink(path.c_str());
+                            }
+                        } else if (!command.attachments.empty()) {
+                            unlink_flight_paths(command.core_token); // superseded store
                             flight_paths[command.core_token] = command.attachments;
                         }
                     } else {

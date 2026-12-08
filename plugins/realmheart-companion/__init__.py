@@ -243,9 +243,11 @@ def register(ctx) -> None:
         handler=_companion_send_hidden,
         description=(
             "Inject a hidden (system-side) message into the companion session: the model "
-            "sees it as context, the user does not. Use for event context (build finished, "
-            "timer fired, screen state changed). Replies to hidden turns are not surfaced "
-            "as chat; surface anything user-visible via companion_inbox_card/companion_alert."
+            "sees it as context, the user does not. Queued widget-side until the bridge is "
+            "idle (result: 'hidden message queued'); delivery is best-effort. Use for event "
+            "context (build finished, timer fired, screen state changed). Replies to hidden "
+            "turns are not surfaced as chat; surface anything user-visible via "
+            "companion_inbox_card/companion_alert."
         ),
         schema={
             "name": "companion_send_hidden",

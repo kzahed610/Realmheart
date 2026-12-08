@@ -138,6 +138,7 @@ CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request) {
     const auto deny = [&](const std::string& reason) {
         outcome.captured = false;
         outcome.decision = decide_capture_gate(CaptureGateInputs{true, true, false, request.initiator});
+        outcome.decision.override_eligible = false; // infra denials never override-eligible
         outcome.decision.reason = reason;
         outcome.error = reason;
         return outcome;

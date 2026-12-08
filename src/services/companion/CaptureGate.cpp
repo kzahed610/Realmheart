@@ -60,8 +60,39 @@ bool has_card_shape(const std::string& text) {
             return false;
         }
         const auto try_windows_at = [&](std::size_t start) {
-            for (std::size_t len : {13u, 14u, 15u, 16u, 17u, 18u, 19u}) {
-                if (start + len <= run.size() && luhn_valid(run.substr(start, len))) {
+            const auto iin_ok = [&](std::size_t len) {
+                const std::string d = run.substr(start, len);
+                const auto prefix2 = [&]() { return std::stoi(d.substr(0, 2)); };
+                if (len == 13) {
+                    return d[0] == '4';
+                }
+                if (len == 14) {
+                    const int p3 = std::stoi(d.substr(0, 3));
+                    return d.rfind("36", 0) == 0 || d.rfind("38", 0) == 0 || d.rfind("39", 0) == 0 ||
+                           (p3 >= 300 && p3 <= 305);
+                }
+                if (len == 15) {
+                    return d.rfind("34", 0) == 0 || d.rfind("37", 0) == 0;
+                }
+                if (len == 16) {
+                    if (d[0] == '4' || d[0] == '6') {
+                        return true;
+                    }
+                    const int p2 = prefix2();
+                    if (p2 >= 51 && p2 <= 55) {
+                        return true;
+                    }
+                    const int p4 = std::stoi(d.substr(0, 4));
+                    return p4 >= 2221 && p4 <= 2720;
+                }
+                if (len == 19) {
+                    return d[0] == '4' || d[0] == '6';
+                }
+                return false;
+            };
+            for (std::size_t len : {13u, 14u, 15u, 16u, 19u}) {
+                if (start + len <= run.size() && iin_ok(len) &&
+                    luhn_valid(run.substr(start, len))) {
                     return true;
                 }
             }
@@ -111,11 +142,15 @@ bool has_long_token(const std::string& text) {
         return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     };
     // Any maximal hex subrun >=32 anywhere (key=<hex>, <hex>zz suffixes):
-    // scan independently of token-run boundaries. Exact 32/40-char
-    // all-lowercase hex (MD5/SHA-1 shapes from ordinary code OCR) is
-    // excluded: those are ubiquitous benign identifiers.
+    // scan independently of token-run boundaries. Exact 32/40/64-char
+    // boundary-delimited hex (MD5/SHA-1/SHA-256 shapes from ordinary code
+    // OCR) is exempt; glued forms are not (privacy FN/FP tradeoff, known).
     std::size_t hex_run = 0;
     std::size_t hex_start = 0;
+    const auto is_token_char = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' || c == '/' ||
+               c == '=' || c == '_' || c == '-';
+    };
     for (std::size_t i = 0; i <= text.size(); ++i) {
         const bool hex_char = i < text.size() && is_hex(text[i]);
         if (hex_char) {
@@ -126,15 +161,12 @@ bool has_long_token(const std::string& text) {
             continue;
         }
         if (hex_run >= 32) {
-            bool all_lower_hex = true;
-            for (std::size_t k = hex_start; k < i; ++k) {
-                if (!((text[k] >= '0' && text[k] <= '9') || (text[k] >= 'a' && text[k] <= 'f'))) {
-                    all_lower_hex = false;
-                    break;
-                }
-            }
-            const bool sha_shape = all_lower_hex && (hex_run == 32 || hex_run == 40);
-            if (!sha_shape) {
+            const bool boundary_before = hex_start == 0 || !is_token_char(text[hex_start - 1]);
+            const bool boundary_after = i >= text.size() || !is_token_char(text[i]);
+            const bool checksum_shape =
+                boundary_before && boundary_after &&
+                (hex_run == 32 || hex_run == 40 || hex_run == 64);
+            if (!checksum_shape) {
                 return true;
             }
         }
@@ -271,7 +303,7 @@ CaptureGateDecision decide_capture_gate(const CaptureGateInputs& inputs) {
     if (inputs.initiator == CaptureInitiator::Agent) {
         if (any_secret) {
             decision.verdict = CaptureVerdict::Deny;
-            decision.needs_user_notice = true;
+            decision.needs_user_notice = false;
             decision.reason = "secret detected in agent-requested capture: denied";
             return decision;
         }

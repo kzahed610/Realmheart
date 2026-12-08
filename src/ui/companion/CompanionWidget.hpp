@@ -174,8 +174,14 @@ private:
     GtkWidget* override_button_ = nullptr;
     std::vector<std::string> pending_override_paths_;
     std::uint64_t pending_override_gen_ = 0;
-    std::map<std::string, gint64> outstanding_tokens_; // token -> settle deadline (µs, monotonic)
-    std::deque<std::string> pending_hidden_;
+    struct OutstandingInfo {
+        gint64 deadline_us = 0;
+        bool external = false; // ext-hidden-* tokens only (TTL applies)
+        std::string text;      // external: queued message (for one requeue)
+        bool requeued = false;
+    };
+    std::map<std::string, OutstandingInfo> outstanding_tokens_;
+    std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)
 
     // Panel socket listener (plugin transport): newline-JSON over UDS.
     struct CaptureFlight {
