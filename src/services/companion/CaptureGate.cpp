@@ -27,9 +27,9 @@ bool is_alnum(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) != 0;
 }
 
-// Luhn checksum over a digit string (13..19 digits).
+// Luhn checksum over a digit string (12..19 digits; 12 only via Maestro windows).
 bool luhn_valid(const std::string& digits) {
-    if (digits.size() < 13 || digits.size() > 19) {
+    if (digits.size() < 12 || digits.size() > 19) {
         return false;
     }
     int sum = 0;
@@ -56,7 +56,7 @@ bool has_card_shape(const std::string& text) {
     std::vector<std::size_t> group_starts;
     bool seen_separator = false;
     const auto window_match = [&run, &group_starts]() {
-        if (run.size() < 13) {
+        if (run.size() < 12) {
             return false;
         }
         const auto try_windows_at = [&](std::size_t start) {
@@ -71,6 +71,9 @@ bool has_card_shape(const std::string& text) {
                     }
                     return d.rfind("676770", 0) == 0 || d.rfind("676774", 0) == 0;
                 };
+                if (len == 12) {
+                    return maestro_iin(); // 12-digit PANs exist only for Maestro
+                }
                 if (len == 13) {
                     return d[0] == '4' || maestro_iin();
                 }
@@ -90,7 +93,8 @@ bool has_card_shape(const std::string& text) {
                     if (p4 >= 3528 && p4 <= 3589) {
                         return true; // JCB
                     }
-                    if (p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39 || p2 == 62) {
+                    if (p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39 || p2 == 62 ||
+                        p4 == 6011 || p2 == 65 || (p4 >= 6440 && p4 <= 6499)) {
                         return true; // Diners / Discover GN / UnionPay
                     }
                     if (maestro_iin()) {
@@ -144,7 +148,7 @@ bool has_card_shape(const std::string& text) {
                 }
                 return false;
             };
-            for (std::size_t len : {13u, 14u, 15u, 16u, 17u, 18u, 19u}) {
+            for (std::size_t len : {12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u}) {
                 if (start + len <= run.size() && iin_ok(len) &&
                     luhn_valid(run.substr(start, len))) {
                     return true;

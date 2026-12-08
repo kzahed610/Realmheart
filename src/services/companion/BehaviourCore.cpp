@@ -67,11 +67,13 @@ CompanionEvent CompanionEvent::reply_delta(std::string text, std::string token) 
     return event;
 }
 
-CompanionEvent CompanionEvent::reply_completed(std::string text, std::string token, bool failed) {
+CompanionEvent CompanionEvent::reply_completed(std::string text, std::string token, bool failed,
+                                                bool not_admitted) {
     CompanionEvent event = simple(Kind::ReplyCompleted);
     event.text = std::move(text);
     event.token = std::move(token);
     event.failed = failed;
+    event.not_admitted = not_admitted;
     return event;
 }
 

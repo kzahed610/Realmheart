@@ -137,6 +137,7 @@ struct CompanionEvent {
     TimeoutKind timeout_kind = TimeoutKind::SilenceAfterWake;
     int count = 0;
     bool failed = false; // ReplyCompleted: turn failed before reaching the model
+    bool not_admitted = false; // ReplyCompleted: submit never admitted (worker-side)
     std::uint64_t generation = 0; // TimeoutFired: arming generation the fire answers
     std::vector<std::string> attachments; // AnnotationBatchCompleted: cleared capture paths
 
@@ -149,7 +150,8 @@ struct CompanionEvent {
     static CompanionEvent user_closed_widget();
     static CompanionEvent prompt_submit_requested(std::string text);
     static CompanionEvent reply_delta(std::string text, std::string token);
-    static CompanionEvent reply_completed(std::string text, std::string token, bool failed = false);
+    static CompanionEvent reply_completed(std::string text, std::string token, bool failed = false,
+                                          bool not_admitted = false);
     static CompanionEvent proactive_notice(std::string notice_id, std::string summary,
                                            NoticeSource source, Urgency urgency);
     static CompanionEvent telemetry_notice(std::string notice_id, std::string summary,

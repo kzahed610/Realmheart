@@ -935,7 +935,8 @@ void CompanionController::pump_hidden_queue() {
     }
 }
 
-void CompanionController::settle_outstanding_token(const std::string& token, bool failed) {
+void CompanionController::settle_outstanding_token(const std::string& token, bool failed,
+                                                   bool not_admitted) {
     const auto it = outstanding_tokens_.find(token);
     if (it != outstanding_tokens_.end()) {
         OutstandingInfo info = std::move(it->second);
@@ -960,9 +961,10 @@ void CompanionController::settle_outstanding_token(const std::string& token, boo
                 // Failed before/without admission: retry once when idle.
                 pending_hidden_.emplace_front(info.text, true);
                 set_subtitle("Hidden message failed; retrying once");
-            } else if (!gateway_reachable_) {
-                // Unreachable failure must not consume the one-retry budget:
-                // hold the retry until reachability returns (pump gate).
+            } else if (!gateway_reachable_ || not_admitted) {
+                // Never-admitted failure (transport dead / busy slot / no
+                // session) must not consume the one-retry budget: hold the
+                // retry until admission is possible again (pump gate).
                 pending_hidden_.emplace_front(info.text, true);
             } else {
                 set_subtitle("Hidden message failed; dropped");
@@ -1531,7 +1533,7 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
     // Synthetic worker-failure completions also settle the books (the
     // bridge-event path never sees them).
     if (event.kind == services::companion::CompanionEvent::Kind::ReplyCompleted) {
-        self->settle_outstanding_token(event.token, true);
+        self->settle_outstanding_token(event.token, true, event.not_admitted);
     }
     self->fire_core(event);
     return G_SOURCE_REMOVE;
@@ -1666,7 +1668,7 @@ void CompanionController::bridge_worker_loop() {
                             ::unlink(path.c_str());
                         }
                         marshal_core_event(services::companion::CompanionEvent::reply_completed(
-                            command.text, command.core_token, true));
+                            command.text, command.core_token, true, true));
                         break;
                     }
                     std::string api_text;
@@ -1706,7 +1708,7 @@ void CompanionController::bridge_worker_loop() {
                     }
                     if (!outcome.ok) {
                         marshal_core_event(services::companion::CompanionEvent::reply_completed(
-                            command.text, command.core_token, true));
+                            command.text, command.core_token, true, true));
                     } else {
                         if (!outcome.settled_during_submit) {
                             admissions[command.core_token] = outcome.admission_id;

@@ -75,6 +75,11 @@ void test_secret_categories() {
     require(capture_text_has_secret("501800000000007"), "secret: Maestro 15-digit");
     require(!capture_text_has_secret("40000000000000006"), "clean: Visa-17 shape not a scheme");
     require(!capture_text_has_secret("55000000000000004"), "clean: Mastercard-17 shape not a scheme");
+    require(capture_text_has_secret("60110000000000001"), "secret: Discover 17-digit");
+    require(capture_text_has_secret("601100000000000004"), "secret: Discover 18-digit");
+    require(capture_text_has_secret("65000000000000003"), "secret: Discover 65xx 17-digit");
+    require(capture_text_has_secret("644000000000000005"), "secret: Discover 644x 18-digit");
+    require(capture_text_has_secret("501800000009"), "secret: Maestro 12-digit");
     require(capture_text_has_secret("3000000000000000007"), "secret: Diners 19-digit");
     require(capture_text_has_secret("3530111333300000001"), "secret: JCB 19-digit");
     require(capture_text_has_secret("3095000000000000"), "secret: Discover Global Network 16-digit");

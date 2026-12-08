@@ -127,7 +127,7 @@ private:
                                std::uint64_t generation);
     void clear_override();
     void pump_hidden_queue();
-    void settle_outstanding_token(const std::string& token, bool failed);
+    void settle_outstanding_token(const std::string& token, bool failed, bool not_admitted = false);
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
     // nullopt = probe failed (caller fails closed to blocked).
