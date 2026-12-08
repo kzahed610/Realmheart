@@ -263,10 +263,10 @@ void activate_companion_widget(GtkApplication* app, gpointer data) {
 
     attach_escape_controller(controller->companion->window(), app);
     controller->companion->show();
-    if (g_getenv("REALMHEART_COMPANION_DEMO") != nullptr) {
+    if (g_strcmp0(g_getenv("REALMHEART_COMPANION_DEMO"), "1") == 0) {
         controller->companion->present_demo_inbox_card();
     }
-    if (g_getenv("REALMHEART_COMPANION_DEMO_PANEL") != nullptr) {
+    if (g_strcmp0(g_getenv("REALMHEART_COMPANION_DEMO_PANEL"), "1") == 0) {
         controller->companion->show_demo_panel();
     }
 }

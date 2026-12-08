@@ -5,6 +5,7 @@
 #include <gtk/gtk.h>
 
 #include <string>
+#include <vector>
 
 namespace realmheart::ui::companion {
 
@@ -35,10 +36,11 @@ private:
                      const std::vector<services::companion::PanelRun>& runs);
     GtkWidget* make_image_widget(const services::companion::PanelImage& image);
     GtkWidget* make_table_widget(const services::companion::PanelBlock& block);
-    GtkTextTag* link_tag(const std::string& url);
 
     static gboolean on_activate_link(GtkTextView* view, GtkTextIter* iter, gpointer data);
     static void on_close_clicked(GtkButton* /*button*/, gpointer data);
+    static gboolean on_close_request(GtkWidget* /*window*/, gpointer data);
+    static void on_destroy(GtkWidget* /*window*/, gpointer data);
     static gboolean on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,
                                    guint /*keycode*/, GdkModifierType /*state*/, gpointer data);
 
@@ -48,6 +50,7 @@ private:
     GtkWidget* title_label_ = nullptr;
     GtkTextView* text_view_ = nullptr;
     GtkTextTagTable* tag_table_ = nullptr;
+    std::vector<GtkTextTag*> link_tags_; // tracked for removal on re-render
 };
 
 } // namespace realmheart::ui::companion

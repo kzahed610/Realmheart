@@ -5,6 +5,9 @@
 #include <gdk/gdk.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
+#include <algorithm>
+#include <cstring>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -16,6 +19,7 @@ using services::companion::PanelBlockKind;
 using services::companion::PanelDocument;
 using services::companion::PanelImage;
 using services::companion::PanelRun;
+using services::companion::panel_link_url_allowed;
 
 GtkTextTag* ensure_tag(GtkTextTagTable* table, const char* name) {
     if (GtkTextTag* tag = gtk_text_tag_table_lookup(table, name)) {
@@ -52,6 +56,271 @@ void tag_string(GtkTextTag* tag, const char* property, const char* value) {
     g_value_set_string(&v, value);
     set_tag_property(tag, property, &v);
     g_value_unset(&v);
+}
+
+GtkTextTag* make_link_tag(GtkTextTagTable* table, const std::string& url, bool& created) {
+    const std::string name = "link:" + url;
+    if (GtkTextTag* existing = gtk_text_tag_table_lookup(table, name.c_str())) {
+        created = false;
+        return existing;
+    }
+    GtkTextTag* tag = gtk_text_tag_new(name.c_str());
+    tag_int(tag, "underline", PANGO_UNDERLINE_SINGLE);
+    tag_string(tag, "foreground", "#8ab4f8");
+    gtk_text_tag_table_add(table, tag);
+    created = true;
+    return tag;
+}
+
+// Shared run inserter for the panel buffer and per-cell table buffers.
+// Link tags are created only for policy-allowed URLs (sink re-validation);
+// when owned_link_tags is non-null, newly created tags are tracked there
+// so the panel can remove them on the next render instead of leaking.
+void insert_runs_into(GtkTextBuffer* buffer, GtkTextIter* iter, GtkTextTagTable* table,
+                      const std::vector<PanelRun>& runs, std::vector<GtkTextTag*>* owned_link_tags) {
+    GtkTextTag* bold = ensure_tag(table, "panel-bold");
+    tag_int(bold, "weight", PANGO_WEIGHT_BOLD);
+    GtkTextTag* italic = ensure_tag(table, "panel-italic");
+    tag_int(italic, "style", PANGO_STYLE_ITALIC);
+    GtkTextTag* code = ensure_tag(table, "panel-code");
+    tag_string(code, "font", "monospace");
+    GtkTextTag* underline = ensure_tag(table, "panel-underline");
+    tag_int(underline, "underline", PANGO_UNDERLINE_SINGLE);
+    for (const PanelRun& run : runs) {
+        if (run.text.empty()) {
+            continue;
+        }
+        GtkTextIter start = *iter;
+        gtk_text_buffer_insert(buffer, iter, run.text.data(), static_cast<int>(run.text.size()));
+        GtkTextIter end = *iter;
+        if (run.bold) {
+            gtk_text_buffer_apply_tag(buffer, bold, &start, &end);
+        }
+        if (run.italic) {
+            gtk_text_buffer_apply_tag(buffer, italic, &start, &end);
+        }
+        if (run.code) {
+            gtk_text_buffer_apply_tag(buffer, code, &start, &end);
+        }
+        if (run.underline) {
+            gtk_text_buffer_apply_tag(buffer, underline, &start, &end);
+        }
+        if (!run.link_url.empty() && panel_link_url_allowed(run.link_url)) {
+            bool created = false;
+            GtkTextTag* tag = make_link_tag(table, run.link_url, created);
+            gtk_text_buffer_apply_tag(buffer, tag, &start, &end);
+            if (created && owned_link_tags != nullptr) {
+                owned_link_tags->push_back(tag);
+            }
+        }
+    }
+}
+
+bool raster_format_allowed(const char* name) {
+    if (name == nullptr) {
+        return false;
+    }
+    static constexpr const char* kRaster[] = {"png", "jpeg", "gif", "webp", "bmp", "ico", "ani"};
+    for (const char* allowed : kRaster) {
+        if (std::strcmp(name, allowed) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr std::size_t kMaxImageDimension = 8192;
+constexpr long long kMaxImagePixels = 16LL * 1024 * 1024;
+constexpr std::size_t kMaxImageFileBytes = 16 * 1024 * 1024;
+
+struct ImageDims {
+    int width = 0;
+    int height = 0;
+};
+
+// Header-only dimension probe (no decode): returns 0x0 when the format is
+// unknown to the probe, in which case the byte caps are the only bound.
+ImageDims probe_image_dimensions(const std::vector<std::uint8_t>& b) {
+    const auto be32 = [&b](std::size_t at) -> unsigned int {
+        return (static_cast<unsigned int>(b[at]) << 24) | (static_cast<unsigned int>(b[at + 1]) << 16) |
+               (static_cast<unsigned int>(b[at + 2]) << 8) | b[at + 3];
+    };
+    const auto le16 = [&b](std::size_t at) -> unsigned int {
+        return static_cast<unsigned int>(b[at]) | (static_cast<unsigned int>(b[at + 1]) << 8);
+    };
+    const auto le32 = [&b](std::size_t at) -> unsigned int {
+        return static_cast<unsigned int>(b[at]) | (static_cast<unsigned int>(b[at + 1]) << 8) |
+               (static_cast<unsigned int>(b[at + 2]) << 16) |
+               (static_cast<unsigned int>(b[at + 3]) << 24);
+    };
+    // PNG: IHDR width/height are the first two BE32 fields after the chunk header.
+    static constexpr std::uint8_t kPngSig[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (b.size() >= 24 && std::memcmp(b.data(), kPngSig, sizeof(kPngSig)) == 0) {
+        return {static_cast<int>(be32(16)), static_cast<int>(be32(20))};
+    }
+    // GIF logical screen size.
+    if (b.size() >= 10 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') {
+        return {static_cast<int>(le16(6)), static_cast<int>(le16(8))};
+    }
+    // BMP DIB header dimensions.
+    if (b.size() >= 26 && b[0] == 'B' && b[1] == 'M') {
+        const int width = static_cast<int>(le32(18));
+        int height = static_cast<int>(le32(22));
+        if (height < 0) {
+            height = -height;
+        }
+        return {width, height};
+    }
+    // WebP: VP8X canvas size, or VP8L packed size.
+    if (b.size() >= 30 && b[0] == 'W' && b[1] == 'E' && b[2] == 'B' && b[3] == 'P' && b[8] == 'V' &&
+        b[9] == 'P' && b[10] == '8') {
+        if (b[11] == 'X') {
+            const unsigned int width =
+                (b[24] | (b[25] << 8) | (b[26] << 16)) + 1;
+            const unsigned int height =
+                (b[27] | (b[28] << 8) | (b[29] << 16)) + 1;
+            return {static_cast<int>(width), static_cast<int>(height)};
+        }
+        if (b[11] == 'L' && b.size() >= 25) {
+            const unsigned int bits = le32(21);
+            return {static_cast<int>((bits & 0x3FFF) + 1),
+                    static_cast<int>(((bits >> 14) & 0x3FFF) + 1)};
+        }
+    }
+    // JPEG: scan segments for a start-of-frame marker.
+    if (b.size() >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+        std::size_t p = 2;
+        while (p + 4 <= b.size()) {
+            if (b[p] != 0xFF) {
+                ++p;
+                continue;
+            }
+            while (p < b.size() && b[p] == 0xFF) {
+                ++p;
+            }
+            if (p >= b.size()) {
+                break;
+            }
+            const std::uint8_t marker = b[p++];
+            if (marker == 0xD9 || marker == 0xDA) {
+                break;
+            }
+            if (p + 2 > b.size()) {
+                break;
+            }
+            const std::size_t seg_len = (static_cast<std::size_t>(b[p]) << 8) | b[p + 1];
+            const bool is_sof = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 &&
+                                marker != 0xC8 && marker != 0xCC;
+            if (is_sof && p + 7 <= b.size()) {
+                const int height = (b[p + 3] << 8) | b[p + 4];
+                const int width = (b[p + 5] << 8) | b[p + 6];
+                return {width, height};
+            }
+            if (seg_len < 2) {
+                break;
+            }
+            p += seg_len;
+        }
+    }
+    return {};
+}
+
+// Decode with format allowlist + dimension gates BEFORE full rasterization:
+// the pixbuf loader is fed in chunks and format/size are rejected as soon
+// as the header is known, so a decompression bomb cannot allocate first.
+GdkTexture* load_gated_texture(const std::vector<std::uint8_t>& bytes) {
+    const ImageDims dims = probe_image_dimensions(bytes);
+    if (dims.width > 0 && dims.height > 0 &&
+        (static_cast<std::size_t>(dims.width) > kMaxImageDimension ||
+         static_cast<std::size_t>(dims.height) > kMaxImageDimension ||
+         static_cast<long long>(dims.width) * dims.height > kMaxImagePixels)) {
+        g_warning("companion-panel: image dimensions %dx%d exceed panel limits", dims.width, dims.height);
+        return nullptr;
+    }
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+    bool rejected = false;
+    bool format_checked = false;
+    std::size_t offset = 0;
+    while (offset < bytes.size() && !rejected) {
+        const std::size_t n = std::min<std::size_t>(8192, bytes.size() - offset);
+        GError* error = nullptr;
+        if (gdk_pixbuf_loader_write(loader, bytes.data() + offset, n, &error) == FALSE) {
+            if (error != nullptr) {
+                g_error_free(error);
+            }
+            rejected = true;
+            break;
+        }
+        offset += n;
+        if (!format_checked) {
+            if (GdkPixbufFormat* format = gdk_pixbuf_loader_get_format(loader)) {
+                format_checked = true;
+                if (!raster_format_allowed(gdk_pixbuf_format_get_name(format))) {
+                    rejected = true;
+                }
+            }
+        }
+    }
+    GdkTexture* texture = nullptr;
+    if (!rejected && gdk_pixbuf_loader_close(loader, nullptr) != FALSE) {
+        if (GdkPixbuf* pixbuf = gdk_pixbuf_loader_get_pixbuf(loader)) {
+            gchar* png = nullptr;
+            gsize png_len = 0;
+            if (gdk_pixbuf_save_to_buffer(pixbuf, &png, &png_len, "png", nullptr, nullptr) != FALSE) {
+                GBytes* png_bytes = g_bytes_new(png, png_len);
+                g_free(png);
+                GError* error = nullptr;
+                texture = gdk_texture_new_from_bytes(png_bytes, &error);
+                g_bytes_unref(png_bytes);
+                if (texture == nullptr && error != nullptr) {
+                    g_warning("companion-panel: image decode failed: %s", error->message);
+                    g_error_free(error);
+                }
+            }
+        }
+    }
+    g_object_unref(loader);
+    return texture;
+}
+
+std::optional<std::vector<std::uint8_t>> read_capped_file(const std::string& path) {
+    GFile* file = g_file_new_for_path(path.c_str());
+    GError* error = nullptr;
+    GFileInputStream* stream = g_file_read(file, nullptr, &error);
+    g_object_unref(file);
+    if (stream == nullptr) {
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        return std::nullopt;
+    }
+    std::vector<std::uint8_t> out;
+    std::uint8_t chunk[8192];
+    bool overflow = false;
+    bool failed = false;
+    while (!overflow && !failed) {
+        const gssize n = g_input_stream_read(G_INPUT_STREAM(stream), chunk, sizeof(chunk), nullptr, &error);
+        if (n < 0) {
+            failed = true;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (out.size() + static_cast<std::size_t>(n) > kMaxImageFileBytes) {
+            overflow = true;
+            break;
+        }
+        out.insert(out.end(), chunk, chunk + n);
+    }
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    g_object_unref(stream);
+    if (overflow || failed) {
+        return std::nullopt;
+    }
+    return out;
 }
 
 } // namespace
@@ -129,6 +398,9 @@ void CompanionPanel::build_window() {
     gtk_box_append(GTK_BOX(column), outer);
     gtk_window_set_child(GTK_WINDOW(window_), column);
 
+    g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
+    g_signal_connect(window_, "destroy", G_CALLBACK(on_destroy), this);
+
     auto* keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), this);
@@ -156,59 +428,12 @@ void CompanionPanel::show_document(const PanelDocument& document, const std::str
     gtk_window_present(GTK_WINDOW(window_));
 }
 
-GtkTextTag* CompanionPanel::link_tag(const std::string& url) {
-    GtkTextBuffer* buffer = gtk_text_view_get_buffer(text_view_);
-    if (tag_table_ == nullptr) {
-        tag_table_ = gtk_text_buffer_get_tag_table(buffer);
-    }
-    const std::string name = "link:" + url;
-    if (GtkTextTag* existing = gtk_text_tag_table_lookup(tag_table_, name.c_str())) {
-        return existing;
-    }
-    GtkTextTag* tag = gtk_text_tag_new(name.c_str());
-    tag_int(tag, "underline", PANGO_UNDERLINE_SINGLE);
-    tag_string(tag, "foreground", "#8ab4f8");
-    gtk_text_tag_table_add(tag_table_, tag);
-    return tag;
-}
-
 void CompanionPanel::insert_runs(GtkTextBuffer* buffer, GtkTextIter* iter,
                                  const std::vector<PanelRun>& runs) {
     if (tag_table_ == nullptr) {
         tag_table_ = gtk_text_buffer_get_tag_table(buffer);
     }
-    GtkTextTag* bold = ensure_tag(tag_table_, "panel-bold");
-    tag_int(bold, "weight", PANGO_WEIGHT_BOLD);
-    GtkTextTag* italic = ensure_tag(tag_table_, "panel-italic");
-    tag_int(italic, "style", PANGO_STYLE_ITALIC);
-    GtkTextTag* code = ensure_tag(tag_table_, "panel-code");
-    tag_string(code, "font", "monospace");
-    GtkTextTag* underline = ensure_tag(tag_table_, "panel-underline");
-    tag_int(underline, "underline", PANGO_UNDERLINE_SINGLE);
-
-    for (const PanelRun& run : runs) {
-        if (run.text.empty()) {
-            continue;
-        }
-        GtkTextIter start = *iter;
-        gtk_text_buffer_insert(buffer, iter, run.text.data(), static_cast<int>(run.text.size()));
-        GtkTextIter end = *iter;
-        if (run.bold) {
-            gtk_text_buffer_apply_tag(buffer, bold, &start, &end);
-        }
-        if (run.italic) {
-            gtk_text_buffer_apply_tag(buffer, italic, &start, &end);
-        }
-        if (run.code) {
-            gtk_text_buffer_apply_tag(buffer, code, &start, &end);
-        }
-        if (run.underline) {
-            gtk_text_buffer_apply_tag(buffer, underline, &start, &end);
-        }
-        if (!run.link_url.empty()) {
-            gtk_text_buffer_apply_tag(buffer, link_tag(run.link_url), &start, &end);
-        }
-    }
+    insert_runs_into(buffer, iter, tag_table_, runs, &link_tags_);
 }
 
 GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
@@ -219,23 +444,18 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
     gtk_picture_set_can_shrink(picture, TRUE);
     gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
     bool loaded = false;
-    if (!image.bytes.empty()) {
-        GBytes* bytes = g_bytes_new(image.bytes.data(), image.bytes.size());
-        GError* error = nullptr;
-        GdkTexture* texture = gdk_texture_new_from_bytes(bytes, &error);
-        g_bytes_unref(bytes);
-        if (texture != nullptr) {
+    std::vector<std::uint8_t> bytes = image.bytes;
+    if (bytes.empty() && !image.path.empty()) {
+        if (auto file_bytes = read_capped_file(image.path)) {
+            bytes = std::move(*file_bytes);
+        }
+    }
+    if (!bytes.empty()) {
+        if (GdkTexture* texture = load_gated_texture(bytes)) {
             gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
             g_object_unref(texture);
             loaded = true;
         }
-        if (error != nullptr) {
-            g_warning("companion-panel: image decode failed: %s", error->message);
-            g_error_free(error);
-        }
-    } else if (!image.path.empty()) {
-        gtk_picture_set_filename(picture, image.path.c_str());
-        loaded = true; // paintable may arrive asynchronously; broken file shows placeholder
     }
     gtk_widget_set_size_request(GTK_WIDGET(picture), 480, 320);
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(picture));
@@ -264,19 +484,23 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
     for (const auto& row : block.rows) {
         int col_index = 0;
         for (const auto& cell : row) {
-            auto* label = gtk_label_new("");
-            gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
-            gtk_label_set_wrap(GTK_LABEL(label), TRUE);
-            gtk_widget_set_hexpand(label, TRUE);
-            std::string text;
-            for (const PanelRun& run : cell) {
-                text += run.text;
-            }
-            gtk_label_set_text(GTK_LABEL(label), text.c_str());
+            // Per-cell TextView so runs keep formatting and links stay live.
+            auto* cell_view = GTK_TEXT_VIEW(gtk_text_view_new());
+            gtk_text_view_set_editable(cell_view, FALSE);
+            gtk_text_view_set_cursor_visible(cell_view, FALSE);
+            gtk_text_view_set_wrap_mode(cell_view, GTK_WRAP_WORD_CHAR);
+            gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-text");
+            gtk_widget_set_hexpand(GTK_WIDGET(cell_view), TRUE);
+            GtkTextBuffer* cell_buffer = gtk_text_view_get_buffer(cell_view);
+            GtkTextTagTable* cell_table = gtk_text_buffer_get_tag_table(cell_buffer);
+            GtkTextIter cell_iter;
+            gtk_text_buffer_get_end_iter(cell_buffer, &cell_iter);
+            insert_runs_into(cell_buffer, &cell_iter, cell_table, cell, nullptr);
+            g_signal_connect(cell_view, "activate-link", G_CALLBACK(on_activate_link), this);
             if (row_index == 0) {
-                gtk_widget_add_css_class(label, "realmheart-companion-panel-table-head");
+                gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-head");
             }
-            gtk_grid_attach(GTK_GRID(grid), label, col_index, row_index, 1, 1);
+            gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(cell_view), col_index, row_index, 1, 1);
             ++col_index;
         }
         ++row_index;
@@ -288,6 +512,12 @@ void CompanionPanel::render(const PanelDocument& document) {
     GtkTextBuffer* buffer = gtk_text_view_get_buffer(text_view_);
     tag_table_ = gtk_text_buffer_get_tag_table(buffer);
     gtk_text_buffer_set_text(buffer, "", 0);
+    // Drop last render's per-URL link tags: the table must not grow forever.
+    for (GtkTextTag* tag : link_tags_) {
+        gtk_text_tag_table_remove(tag_table_, tag);
+        g_object_unref(tag);
+    }
+    link_tags_.clear();
 
     GtkTextTag* h1 = ensure_tag(tag_table_, "panel-h1");
     tag_double(h1, "scale", 1.6);
@@ -370,10 +600,14 @@ gboolean CompanionPanel::on_activate_link(GtkTextView* /*view*/, GtkTextIter* it
         g_object_get(tag, "name", &name, nullptr);
         if (name != nullptr && std::string(name).starts_with("link:")) {
             const std::string url = std::string(name).substr(5);
-            GError* error = nullptr;
-            if (!g_app_info_launch_default_for_uri(url.c_str(), nullptr, &error) && error != nullptr) {
-                g_warning("companion-panel: could not open link: %s", error->message);
-                g_error_free(error);
+            if (!panel_link_url_allowed(url)) {
+                g_warning("companion-panel: blocked disallowed link target");
+            } else {
+                GError* error = nullptr;
+                if (!g_app_info_launch_default_for_uri(url.c_str(), nullptr, &error) && error != nullptr) {
+                    g_warning("companion-panel: could not open link: %s", error->message);
+                    g_error_free(error);
+                }
             }
         }
         g_free(name);
@@ -384,6 +618,20 @@ gboolean CompanionPanel::on_activate_link(GtkTextView* /*view*/, GtkTextIter* it
 
 void CompanionPanel::on_close_clicked(GtkButton* /*button*/, gpointer data) {
     static_cast<CompanionPanel*>(data)->hide();
+}
+
+gboolean CompanionPanel::on_close_request(GtkWidget* /*window*/, gpointer data) {
+    static_cast<CompanionPanel*>(data)->hide();
+    return TRUE; // intercepted: surface stays reusable instead of dangling
+}
+
+void CompanionPanel::on_destroy(GtkWidget* /*window*/, gpointer data) {
+    auto* self = static_cast<CompanionPanel*>(data);
+    self->window_ = nullptr;
+    self->title_label_ = nullptr;
+    self->text_view_ = nullptr;
+    self->tag_table_ = nullptr;
+    self->link_tags_.clear();
 }
 
 gboolean CompanionPanel::on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -71,8 +72,15 @@ std::string decode_entities(const std::string& s) {
             out += s[i++];
             continue;
         }
-        const std::size_t semi = s.find(';', i + 1);
-        if (semi == std::string::npos || semi - i > 12) {
+        // Bounded scan: entities are short; never search past 12 bytes.
+        std::size_t semi = std::string::npos;
+        for (std::size_t k = i + 1; k < s.size() && k <= i + 12; ++k) {
+            if (s[k] == ';') {
+                semi = k;
+                break;
+            }
+        }
+        if (semi == std::string::npos) {
             out += s[i++];
             continue;
         }
@@ -94,7 +102,7 @@ std::string decode_entities(const std::string& s) {
             unsigned int cp = 0;
             bool ok = ent.size() > 1;
             if (ok && (ent[1] == 'x' || ent[1] == 'X')) {
-                if (ent.size() == 2) {
+                if (ent.size() <= 2 || ent.size() - 2 > 6) {
                     ok = false;
                 }
                 cp = 0;
@@ -112,6 +120,9 @@ std::string decode_entities(const std::string& s) {
                     }
                 }
             } else {
+                if (ent.size() - 1 > 7) {
+                    ok = false;
+                }
                 cp = 0;
                 for (std::size_t k = 1; ok && k < ent.size(); ++k) {
                     if (std::isdigit(static_cast<unsigned char>(ent[k])) == 0) {
@@ -121,7 +132,7 @@ std::string decode_entities(const std::string& s) {
                     }
                 }
             }
-            if (ok && cp != 0) {
+            if (ok && cp > 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
                 append_utf8(out, cp);
             } else {
                 decoded = false;
@@ -279,6 +290,53 @@ bool valid_link_url(const std::string& url) {
     return true;
 }
 
+constexpr std::size_t kMaxPanelInputBytes = 1024 * 1024; // parser entry cap (§5.4 hardening)
+constexpr std::size_t kMaxDataUriBytes = 2 * 1024 * 1024; // decoded data-URI cap
+
+bool data_uri_mime_allowed(const std::string& mime) {
+    // Raster formats only: SVG (image/svg+xml) never reaches an XML loader.
+    static constexpr const char* kRaster[] = {"image/png", "image/jpeg", "image/gif", "image/webp",
+                                              "image/bmp", "image/x-icon", "image/vnd.microsoft.icon",
+                                              "image/avif"};
+    for (const char* allowed : kRaster) {
+        if (mime == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool local_image_path_allowed(const std::string& decoded) {
+    if (decoded.empty() || decoded.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::size_t begin = 0;
+    while (begin <= decoded.size()) {
+        const std::size_t slash = decoded.find('/', begin);
+        const std::string segment =
+            decoded.substr(begin, slash == std::string::npos ? std::string::npos : slash - begin);
+        if (segment == "..") {
+            return false;
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        begin = slash + 1;
+    }
+    return true;
+}
+
+std::string resolve_local_image_path(const std::string& decoded) {
+    // Relative paths resolve against the user's home, never the process cwd.
+    if (!decoded.empty() && decoded[0] == '/') {
+        return decoded;
+    }
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        return std::string(home) + "/" + decoded;
+    }
+    return decoded;
+}
+
 std::optional<PanelImage> classify_image_src(const std::string& raw_src, const std::string& alt) {
     const std::string src = trim_copy(raw_src);
     if (src.empty()) {
@@ -296,11 +354,11 @@ std::optional<PanelImage> classify_image_src(const std::string& raw_src, const s
             return std::nullopt; // percent-encoded data URIs are not decoded (v1)
         }
         const std::string mime = trim_copy(header.substr(0, header.find(';')));
-        if (!starts_with_icase(mime, "image/") || mime.size() <= 6) {
-            return std::nullopt;
+        if (!data_uri_mime_allowed(mime)) {
+            return std::nullopt; // raster allowlist; SVG/unknown degrade to alt text
         }
         auto bytes = base64_decode(src.substr(comma + 1));
-        if (!bytes.has_value() || bytes->empty()) {
+        if (!bytes.has_value() || bytes->empty() || bytes->size() > kMaxDataUriBytes) {
             return std::nullopt;
         }
         image.bytes = std::move(*bytes);
@@ -323,17 +381,19 @@ std::optional<PanelImage> classify_image_src(const std::string& raw_src, const s
                 rest = rest.substr(slash); // drop hostname segment (localhost etc.)
             }
         }
-        image.path = percent_decode(rest);
-        if (image.path.empty()) {
+        const std::string decoded = percent_decode(rest);
+        if (!local_image_path_allowed(decoded)) {
             return std::nullopt;
         }
+        image.path = resolve_local_image_path(decoded);
         return image;
     }
     // No scheme: a local (possibly relative) path.
-    image.path = percent_decode(src);
-    if (image.path.empty()) {
+    const std::string decoded = percent_decode(src);
+    if (!local_image_path_allowed(decoded)) {
         return std::nullopt;
     }
+    image.path = resolve_local_image_path(decoded);
     return image;
 }
 
@@ -398,11 +458,12 @@ public:
     }
 
     void trim_edges() {
-        while (!runs.empty()) {
-            std::string& front = runs.front().text;
+        std::size_t first_run = 0;
+        while (first_run < runs.size()) {
+            std::string& front = runs[first_run].text;
             const std::size_t first = front.find_first_not_of(" \t\r\n");
             if (first == std::string::npos) {
-                runs.erase(runs.begin());
+                ++first_run;
                 continue;
             }
             if (first > 0) {
@@ -410,17 +471,22 @@ public:
             }
             break;
         }
-        while (!runs.empty()) {
-            std::string& back = runs.back().text;
+        std::size_t last_run = runs.size();
+        while (last_run > first_run) {
+            std::string& back = runs[last_run - 1].text;
             const std::size_t last = back.find_last_not_of(" \t\r\n");
             if (last == std::string::npos) {
-                runs.pop_back();
+                --last_run;
                 continue;
             }
             if (last + 1 < back.size()) {
                 back.erase(last + 1);
             }
             break;
+        }
+        if (first_run > 0 || last_run < runs.size()) {
+            runs.erase(runs.begin() + static_cast<long>(first_run),
+                       runs.begin() + static_cast<long>(last_run));
         }
         last_was_space_ = false;
     }
@@ -562,15 +628,17 @@ std::optional<std::pair<HtmlTag, std::size_t>> parse_html_tag(const std::string&
                 }
                 value = html.substr(value_begin, k - value_begin);
                 if (k < content_end) {
-                    ++k;
+                    ++k; // closing quote
                 }
             } else {
                 const std::size_t value_begin = k;
-                while (k < content_end &&
-                       std::isspace(static_cast<unsigned char>(html[k])) == 0 && html[k] != '/') {
+                while (k < content_end && std::isspace(static_cast<unsigned char>(html[k])) == 0) {
                     ++k;
                 }
                 value = html.substr(value_begin, k - value_begin);
+                if (k >= content_end && tag.self_closing && !value.empty() && value.back() == '/') {
+                    value.pop_back(); // trailing self-closing slash, not part of the value
+                }
             }
         }
         if (tag.attrs.find(attr_name) == tag.attrs.end()) {
@@ -1061,6 +1129,15 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
     }
     std::size_t i = begin;
     std::string literal;
+    // Memoized "no closer remains in [i, end)" flags: a failed find proves
+    // every later find of the same marker fails too, so unterminated-marker
+    // scans stay O(n) instead of O(n^2).
+    bool dead_strong_star = false;
+    bool dead_strong_under = false;
+    bool dead_em_star = false;
+    bool dead_em_under = false;
+    bool dead_code = false;
+    bool dead_bracket = false;
     const auto flush_literal = [&]() {
         if (!literal.empty()) {
             out.append(literal, base);
@@ -1077,34 +1154,45 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         }
         // Strong: **x** / __x__
         if ((c == '*' || c == '_') && i + 1 < end && s[i + 1] == c) {
-            const std::string marker(2, c);
-            const std::size_t close = s.find(marker, i + 2);
-            if (close != std::string::npos && close + 2 <= end && close > i + 2) {
-                flush_literal();
-                InlineStyle next = base;
-                next.bold = true;
-                parse_md_inline_range(s, i + 2, close, next, out, depth + 1);
-                i = close + 2;
-                continue;
+            bool& dead = c == '*' ? dead_strong_star : dead_strong_under;
+            if (!dead) {
+                const std::string marker(2, c);
+                const std::size_t close = s.find(marker, i + 2);
+                if (close == std::string::npos) {
+                    dead = true;
+                } else if (close + 2 <= end && close > i + 2) {
+                    flush_literal();
+                    InlineStyle next = base;
+                    next.bold = true;
+                    parse_md_inline_range(s, i + 2, close, next, out, depth + 1);
+                    i = close + 2;
+                    continue;
+                }
             }
         }
         // Emphasis: *x* / _x_
         if (c == '*' || c == '_') {
-            const std::size_t close = s.find(c, i + 1);
-            if (close != std::string::npos && close < end && close > i + 1 &&
-                s[i + 1] != ' ' && s[close - 1] != ' ') {
-                flush_literal();
-                InlineStyle next = base;
-                next.italic = true;
-                parse_md_inline_range(s, i + 1, close, next, out, depth + 1);
-                i = close + 1;
-                continue;
+            bool& dead = c == '*' ? dead_em_star : dead_em_under;
+            if (!dead) {
+                const std::size_t close = s.find(c, i + 1);
+                if (close == std::string::npos) {
+                    dead = true;
+                } else if (close < end && close > i + 1 && s[i + 1] != ' ' && s[close - 1] != ' ') {
+                    flush_literal();
+                    InlineStyle next = base;
+                    next.italic = true;
+                    parse_md_inline_range(s, i + 1, close, next, out, depth + 1);
+                    i = close + 1;
+                    continue;
+                }
             }
         }
         // Code span: `x`
-        if (c == '`') {
+        if (c == '`' && !dead_code) {
             const std::size_t close = s.find('`', i + 1);
-            if (close != std::string::npos && close < end) {
+            if (close == std::string::npos) {
+                dead_code = true;
+            } else if (close < end) {
                 flush_literal();
                 InlineStyle next = base;
                 next.code = true;
@@ -1115,9 +1203,11 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
         }
         // Image (inline): only alt text surfaces here; block extraction
         // happens before inline parsing at paragraph level.
-        if (c == '!' && i + 1 < end && s[i + 1] == '[') {
+        if (c == '!' && i + 1 < end && s[i + 1] == '[' && !dead_bracket) {
             const std::size_t label_end = s.find(']', i + 2);
-            if (label_end != std::string::npos && label_end + 1 < end && s[label_end + 1] == '(') {
+            if (label_end == std::string::npos) {
+                dead_bracket = true;
+            } else if (label_end + 1 < end && s[label_end + 1] == '(') {
                 const std::size_t url_end = s.find(')', label_end + 2);
                 if (url_end != std::string::npos && url_end <= end) {
                     literal += s.substr(i + 2, label_end - i - 2);
@@ -1127,9 +1217,11 @@ void parse_md_inline_range(const std::string& s, std::size_t begin, std::size_t 
             }
         }
         // Link: [text](url)
-        if (c == '[') {
+        if (c == '[' && !dead_bracket) {
             const std::size_t label_end = s.find(']', i + 1);
-            if (label_end != std::string::npos && label_end + 1 < end && s[label_end + 1] == '(') {
+            if (label_end == std::string::npos) {
+                dead_bracket = true;
+            } else if (label_end + 1 < end && s[label_end + 1] == '(') {
                 const std::size_t url_end = s.find(')', label_end + 2);
                 if (url_end != std::string::npos && url_end <= end) {
                     const std::string url = trim_copy(
@@ -1274,12 +1366,20 @@ std::optional<PanelImage> md_whole_paragraph_image(const std::string& trimmed) {
 
 PanelDocument parse_panel_html(const std::string& html) {
     HtmlParser parser;
-    return parser.parse(html);
+    const std::string capped =
+        html.size() > kMaxPanelInputBytes ? html.substr(0, kMaxPanelInputBytes) : html;
+    return parser.parse(capped);
+}
+
+bool panel_link_url_allowed(const std::string& url) {
+    return valid_link_url(url);
 }
 
 PanelDocument parse_panel_markdown(const std::string& markdown) {
     PanelDocument document;
-    const std::vector<std::string> lines = split_lines(markdown);
+    const std::vector<std::string> lines =
+        split_lines(markdown.size() > kMaxPanelInputBytes ? markdown.substr(0, kMaxPanelInputBytes)
+                                                          : markdown);
 
     std::string paragraph;
     bool paragraph_open = false;

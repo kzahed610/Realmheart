@@ -66,4 +66,8 @@ PanelDocument parse_panel_html(const std::string& html);
 // ![images](local or data-URI only). Anything else is plain text.
 PanelDocument parse_panel_markdown(const std::string& markdown);
 
+// Link policy sink check (http/https/mailto only), shared with the panel
+// surface so hand-built runs are re-validated before any launch.
+bool panel_link_url_allowed(const std::string& url);
+
 } // namespace realmheart::services::companion

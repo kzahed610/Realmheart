@@ -221,6 +221,83 @@ void test_bad_data_uri_dropped() {
     require(empty.empty(), "data uri: script-only document is empty");
 }
 
+void test_unquoted_attributes() {
+    const auto doc = parse_panel_html(
+        "<p><a href=https://example.com/x>u</a></p>"
+        "<img src=/tmp/x.png alt=y>"
+        "<img src=/tmp/z.png/>");
+    require(doc.blocks.size() == 3, "unquoted: para + 2 images");
+    bool saw_link = false;
+    for (const PanelRun& run : doc.blocks[0].runs) {
+        if (run.text == "u") {
+            saw_link = run.link_url == "https://example.com/x";
+        }
+    }
+    require(saw_link, "unquoted: href with slashes kept whole");
+    require(doc.blocks[1].kind == PanelBlockKind::Image && doc.blocks[1].image.path == "/tmp/x.png",
+            "unquoted: absolute src kept");
+    require(doc.blocks[2].kind == PanelBlockKind::Image && doc.blocks[2].image.path == "/tmp/z.png",
+            "unquoted: self-closing slash stripped from value");
+}
+
+void test_image_policy_hardening() {
+    // SVG data URI: PHN2Zy8+ is base64 for "<svg/>".
+    const auto svg = parse_panel_html("<img src=\"data:image/svg+xml;base64,PHN2Zy8+\" alt=\"svgalt\">");
+    require(svg.blocks.size() == 1 && svg.blocks[0].kind == PanelBlockKind::Paragraph &&
+                runs_text(svg.blocks[0].runs) == "svgalt",
+            "hardening: SVG data URI rejected to alt text");
+    // Oversize decoded payload (>2 MiB) rejected. (The 1 MiB input cap
+    // truncates first on this path; either way no oversize image survives.)
+    const std::string big(3 * 1024 * 1024, 'A');
+    const auto oversize = parse_panel_html("<img src=\"data:image/png;base64," + big + "\" alt=\"bigalt\">");
+    bool oversize_invariant = true;
+    for (const PanelBlock& block : oversize.blocks) {
+        if (block.kind == PanelBlockKind::Image && block.image.bytes.size() > 2 * 1024 * 1024) {
+            oversize_invariant = false;
+        }
+    }
+    require(oversize_invariant, "hardening: oversize data URI never yields an oversize image");
+    // Traversal, encoded traversal, and NUL all rejected.
+    for (const char* src : {"../../etc/secret.png", "%2e%2e%2fsecret.png", "/tmp/a%00b.png"}) {
+        const auto doc = parse_panel_html(std::string("<img src=\"") + src + "\" alt=\"alt\">");
+        require(doc.blocks.size() == 1 && doc.blocks[0].kind == PanelBlockKind::Paragraph,
+                std::string("hardening: path rejected: ") + src);
+    }
+    // Relative path resolves under $HOME, not cwd.
+    const auto rel = parse_panel_html("<img src=\"pics/one.png\" alt=\"rel\">");
+    require(rel.blocks.size() == 1 && rel.blocks[0].kind == PanelBlockKind::Image &&
+                rel.blocks[0].image.path.size() > 11 &&
+                rel.blocks[0].image.path.ends_with("/pics/one.png"),
+            "hardening: relative path home-resolved");
+}
+
+void test_numeric_entities_hardened() {
+    const auto doc = parse_panel_html("<p>&#65; &#x42; &#xD800; &#x110000; &#99999999;</p>");
+    require(doc.blocks.size() == 1, "entities: one para");
+    const std::string text = runs_text(doc.blocks[0].runs);
+    require(text.find('A') != std::string::npos && text.find('B') != std::string::npos,
+            "entities: valid numeric entities decoded");
+    require(text.find("&#xD800;") != std::string::npos, "entities: surrogate kept literal");
+    require(text.find("&#x110000;") != std::string::npos, "entities: out-of-range kept literal");
+    require(text.find("&#99999999;") != std::string::npos, "entities: overlong decimal kept literal");
+}
+
+void test_input_cap_and_link_validator() {
+    std::string big;
+    big.reserve(1600000);
+    for (int i = 0; i < 200000; ++i) {
+        big += "<p>x</p>";
+    }
+    const auto doc = parse_panel_html(big);
+    require(doc.blocks.size() > 100000 && doc.blocks.size() < 140000,
+            "input cap: only the first 1 MiB is parsed");
+    require(panel_link_url_allowed("https://example.com"), "validator: https allowed");
+    require(panel_link_url_allowed("mailto:a@b.test"), "validator: mailto allowed");
+    require(!panel_link_url_allowed("javascript:alert(1)"), "validator: javascript rejected");
+    require(!panel_link_url_allowed("file:///etc/passwd"), "validator: file rejected");
+    require(!panel_link_url_allowed(""), "validator: empty rejected");
+}
+
 } // namespace
 
 int main() {
@@ -233,6 +310,10 @@ int main() {
     test_markdown_fence_and_table();
     test_markdown_images_and_bad_links();
     test_bad_data_uri_dropped();
+    test_unquoted_attributes();
+    test_image_policy_hardening();
+    test_numeric_entities_hardened();
+    test_input_cap_and_link_validator();
     std::cout << "PanelDocument tests passed (" << g_checks << " checks)\n";
     return 0;
 }
