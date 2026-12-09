@@ -1,38 +1,57 @@
 #pragma once
 
-#include "services/companion/CaptureGate.hpp"
 #include "screenshot/SelectionGeometry.hpp"
 
+#include <cctype>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace realmheart::services::companion {
 
-// Capture pipeline (Architecture §6.1): Wayland screencopy (full frame in
-// memory) -> bounded OCR over full frame + crop -> §6.2 gate -> PNG files
-// for exactly the images the verdict clears. Runs synchronously on the
-// caller's thread; the widget drives it from a worker thread. Fails
-// closed: capture/OCR failures deny.
+// Capture pipeline: one Wayland screencopy -> one PNG (the user's drawn
+// crop, or the full frame for an explicit fullscreen capture). There is
+// deliberately NO OCR pass and NO content gate: captures are only ever
+// initiated by an explicit user gesture (mark-area drag or the
+// Fullscreen button) and are sent exactly as taken. Proactive/agent
+// runs have no capture capability at all (Proactivity amendments
+// 2026-12-09 A2). The single remaining context guard is for
+// agent-initiated annotation: see window_class_is_browser below.
 struct CaptureServiceRequest {
     std::string connector; // output connector for screencopy
-    realmheart::screenshot::PixelRect crop; // frame pixels
-    CaptureInitiator initiator = CaptureInitiator::User;
-    bool blocked_context = false;
+    realmheart::screenshot::PixelRect crop; // frame pixels (ignored when fullscreen)
+    bool fullscreen = false;
 };
 
 struct CaptureServiceOutcome {
-    bool captured = false; // screencopy + OCR both ran (write failures clear this)
-    CaptureGateDecision decision;
-    std::vector<std::string> image_paths; // cleared PNGs, send order (full, crop)
-    // User-override path (§6.2): set when the verdict denied but the user
-    // may explicitly approve sending the marked crop anyway. The crop PNG
-    // is written for this decision (never for blocked-context agent
-    // captures); the widget deletes it if the user declines.
-    bool override_available = false;
-    std::string override_crop_path;
-    std::string error; // capture/OCR/write failure detail (distinct from gate denial)
+    bool ok = false;
+    std::string image_path; // single PNG written on success (0600, cache dir)
+    std::string error;      // capture/storage failure detail
 };
 
-CaptureServiceOutcome run_capture_gate(const CaptureServiceRequest& request);
+CaptureServiceOutcome run_capture(const CaptureServiceRequest& request);
+
+// Blunt browser-focus predicate for agent-initiated annotation: the
+// agent never points into a browser window on its own initiative
+// (payments/API/personal pages live there). Case-insensitive substring
+// match over the Hyprland window class; deliberately no title
+// heuristics — if the user wants a web page seen, they mark or
+// fullscreen it themselves.
+[[nodiscard]] inline bool window_class_is_browser(std::string_view window_class) {
+    static constexpr std::string_view kBrowsers[] = {
+        "firefox", "librewolf", "waterfox", "zen",     "chromium",
+        "chrome",  "brave",     "edge",     "vivaldi", "opera",
+        "arc",     "tor",       "falkon",   "epiphany",
+    };
+    std::string lowered(window_class);
+    for (char& c : lowered) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    for (const std::string_view needle : kBrowsers) {
+        if (lowered.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace realmheart::services::companion

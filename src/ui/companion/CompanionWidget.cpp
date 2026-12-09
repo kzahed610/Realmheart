@@ -427,11 +427,10 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(mark_button, "realmheart-companion-mark");
     g_signal_connect(mark_button, "clicked", G_CALLBACK(on_mark_clicked), this);
     gtk_box_append(GTK_BOX(footer_row), mark_button);
-    override_button_ = gtk_button_new_with_label("Send anyway");
-    gtk_widget_add_css_class(override_button_, "realmheart-companion-override");
-    g_signal_connect(override_button_, "clicked", G_CALLBACK(on_override_clicked), this);
-    gtk_widget_set_visible(override_button_, FALSE);
-    gtk_box_append(GTK_BOX(footer_row), override_button_);
+    auto* fullscreen_button = gtk_button_new_with_label("Fullscreen");
+    gtk_widget_add_css_class(fullscreen_button, "realmheart-companion-fullscreen");
+    g_signal_connect(fullscreen_button, "clicked", G_CALLBACK(on_fullscreen_clicked), this);
+    gtk_box_append(GTK_BOX(footer_row), fullscreen_button);
     gtk_box_append(GTK_BOX(content), footer_row);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), content);
@@ -721,7 +720,6 @@ void CompanionController::set_revealed(bool revealed) {
             gtk_widget_set_can_focus(entry_, FALSE);
         }
         gtk_window_set_focus(GTK_WINDOW(window_), nullptr);
-        clear_override();
     }
     update_input_region(gtk_widget_get_width(reveal_), gtk_widget_get_height(reveal_));
 }
@@ -951,76 +949,28 @@ int CompanionController::monitor_scale_factor() const {
     return scale;
 }
 
-std::optional<bool> CompanionController::active_window_blocked(
-    const realmheart::screenshot::PixelRect& logical_crop) const {
-    using services::companion::JsonValue;
-    const auto read_json = [](const char* command) -> std::optional<JsonValue> {
-        gchar* output = nullptr;
-        GError* error = nullptr;
-        if (!g_spawn_command_line_sync(command, &output, nullptr, nullptr, &error)) {
-            if (error != nullptr) {
-                g_error_free(error);
-            }
-            return std::nullopt;
+std::optional<std::string> CompanionController::focused_window_class() const {
+    gchar* output = nullptr;
+    GError* error = nullptr;
+    if (!g_spawn_command_line_sync("hyprctl activewindow -j", &output, nullptr, nullptr, &error)) {
+        if (error != nullptr) {
+            g_error_free(error);
         }
-        auto parsed = JsonValue::parse(output != nullptr ? output : "");
-        g_free(output);
-        return parsed;
-    };
-    const auto blocked_of = [](const JsonValue& window) {
-        const JsonValue* title = window.find("title");
-        const JsonValue* klass = window.find("class");
-        return services::companion::capture_context_is_blocked(
-            title != nullptr && title->is_string() ? title->as_string() : std::string{},
-            klass != nullptr && klass->is_string() ? klass->as_string() : std::string{});
-    };
-    const double cx0 = logical_crop.x;
-    const double cy0 = logical_crop.y;
-    const double cx1 = cx0 + logical_crop.width;
-    const double cy1 = cy0 + logical_crop.height;
-    if (const auto clients = read_json("hyprctl clients -j");
-        clients.has_value() && clients->is_array()) {
-        for (const JsonValue& window : *clients->as_array()) {
-            if (!window.is_object()) {
-                return true; // malformed client entry: fail closed
-            }
-            const JsonValue* at = window.find("at");
-            const JsonValue* size = window.find("size");
-            const bool geometry_ok = at != nullptr && size != nullptr && at->is_array() &&
-                                     size->is_array() && at->as_array()->size() >= 2 &&
-                                     size->as_array()->size() >= 2 &&
-                                     (*at->as_array())[0].is_number() &&
-                                     (*at->as_array())[1].is_number() &&
-                                     (*size->as_array())[0].is_number() &&
-                                     (*size->as_array())[1].is_number();
-            if (!geometry_ok) {
-                return true; // malformed geometry on a listed window: fail closed
-            }
-            const double wx = (*at->as_array())[0].as_number();
-            const double wy = (*at->as_array())[1].as_number();
-            const double ww = (*size->as_array())[0].as_number();
-            const double wh = (*size->as_array())[1].as_number();
-            if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(ww) ||
-                !std::isfinite(wh)) {
-                return true; // non-finite geometry: fail closed
-            }
-            const bool intersects =
-                wx < cx1 && cx0 < wx + ww && wy < cy1 && cy0 < wy + wh;
-            if (intersects && blocked_of(window)) {
-                return true; // ANY intersecting blocked window blocks
-            }
-        }
-        return false; // no blocked window intersects the crop
+        return std::nullopt;
     }
-    if (const auto active = read_json("hyprctl activewindow -j");
-        active.has_value() && active->is_object()) {
-        return blocked_of(*active);
+    auto parsed = services::companion::JsonValue::parse(output != nullptr ? output : "");
+    g_free(output);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return std::nullopt;
     }
-    return std::nullopt; // probe failed: caller fails closed
+    const auto* klass = parsed->find("class");
+    if (klass == nullptr || !klass->is_string()) {
+        return std::nullopt;
+    }
+    return klass->as_string();
 }
 
 void CompanionController::begin_manual_capture() {
-    clear_override();
     const std::uint64_t generation = ++annotation_gen_;
     auto started = services::companion::CompanionEvent::annotation_mark_started();
     started.generation = generation;
@@ -1038,13 +988,9 @@ void CompanionController::begin_manual_capture() {
             request.connector = monitor_connector();
             request.crop = realmheart::screenshot::PixelRect{
                 x * scale, y * scale, std::max(1, width * scale), std::max(1, height * scale)};
-            request.initiator = services::companion::CaptureInitiator::User;
-            const auto blocked_probe = active_window_blocked(
-                realmheart::screenshot::PixelRect{x, y, width, height});
-            request.blocked_context = !blocked_probe.has_value() || *blocked_probe;
             auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
             std::thread([flight, request]() mutable {
-                auto outcome = services::companion::run_capture_gate(request);
+                auto outcome = services::companion::run_capture(request);
                 flight->outcome =
                     new services::companion::CaptureServiceOutcome(std::move(outcome));
                 g_idle_add(on_capture_flight_done, flight);
@@ -1052,59 +998,43 @@ void CompanionController::begin_manual_capture() {
         });
 }
 
+void CompanionController::begin_fullscreen_capture() {
+    const std::uint64_t generation = ++annotation_gen_;
+    auto started = services::companion::CompanionEvent::annotation_mark_started();
+    started.generation = generation;
+    fire_core(started);
+    services::companion::CaptureServiceRequest request;
+    request.connector = monitor_connector();
+    request.fullscreen = true;
+    auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
+    std::thread([flight, request]() mutable {
+        auto outcome = services::companion::run_capture(request);
+        flight->outcome =
+            new services::companion::CaptureServiceOutcome(std::move(outcome));
+        g_idle_add(on_capture_flight_done, flight);
+    }).detach();
+}
+
 void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
                                                 std::uint64_t generation) {
     if (generation != annotation_gen_) {
         // Stale flight (widget closed / re-marked since): drop + unlink.
-        for (const std::string& path : outcome.image_paths) {
-            ::unlink(path.c_str());
-        }
-        if (!outcome.override_crop_path.empty()) {
-            ::unlink(outcome.override_crop_path.c_str());
+        if (!outcome.image_path.empty()) {
+            ::unlink(outcome.image_path.c_str());
         }
         return;
     }
-    const auto fire_cancelled = [this, generation]() {
-        auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
-        cancelled.generation = generation;
-        fire_core(cancelled);
-    };
-    if (!outcome.captured) {
-        set_subtitle("Capture failed: " + outcome.error);
-        fire_cancelled();
-        return;
-    }
-    if (outcome.decision.verdict != services::companion::CaptureVerdict::Deny &&
-        !outcome.image_paths.empty()) {
-        auto completed =
-            services::companion::CompanionEvent::annotation_completed_batch(outcome.image_paths);
+    if (outcome.ok && !outcome.image_path.empty()) {
+        auto completed = services::companion::CompanionEvent::annotation_completed_batch(
+            {outcome.image_path});
         completed.generation = generation;
         fire_core(completed);
         return;
     }
-    if (outcome.override_available && !outcome.override_crop_path.empty()) {
-        clear_override(); // unlink any superseded pending crop first
-        pending_override_paths_ = {outcome.override_crop_path};
-        pending_override_gen_ = generation;
-        if (override_button_ != nullptr) {
-            gtk_widget_set_visible(override_button_, TRUE);
-        }
-        set_subtitle("Capture blocked: " + outcome.decision.reason);
-        return; // hold stays armed until the user decides
-    }
-    set_subtitle("Capture denied: " + outcome.decision.reason);
-    fire_cancelled();
-}
-
-void CompanionController::clear_override() {
-    for (const std::string& path : pending_override_paths_) {
-        ::unlink(path.c_str());
-    }
-    pending_override_paths_.clear();
-    pending_override_gen_ = 0;
-    if (override_button_ != nullptr) {
-        gtk_widget_set_visible(override_button_, FALSE);
-    }
+    set_subtitle("Capture failed: " + outcome.error);
+    auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
+    cancelled.generation = generation;
+    fire_core(cancelled);
 }
 
 void CompanionController::pump_hidden_queue() {
@@ -1206,20 +1136,8 @@ void CompanionController::settle_outstanding_token(const std::string& token, boo
     pump_hidden_queue();
 }
 
-void CompanionController::on_override_clicked(GtkButton* /*button*/, gpointer data) {
-    auto* self = static_cast<CompanionController*>(data);
-    if (self->override_button_ != nullptr) {
-        gtk_widget_set_visible(self->override_button_, FALSE);
-    }
-    if (self->pending_override_paths_.empty()) {
-        return;
-    }
-    auto completed = services::companion::CompanionEvent::annotation_completed_batch(
-        self->pending_override_paths_);
-    completed.generation = self->pending_override_gen_;
-    self->pending_override_paths_.clear();
-    self->pending_override_gen_ = 0;
-    self->fire_core(completed);
+void CompanionController::on_fullscreen_clicked(GtkButton* /*button*/, gpointer data) {
+    static_cast<CompanionController*>(data)->begin_fullscreen_capture();
 }
 
 void CompanionController::start_panel_listener() {
@@ -2335,6 +2253,16 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         }
         const double x = x_value->as_number();
         const double y = y_value->as_number();
+        // Agent-initiated annotation never points into a browser window
+        // (payments/API/personal pages). User-initiated mark/fullscreen
+        // captures are unaffected — those are the user's own gesture.
+        const auto focused_class = focused_window_class();
+        if (!focused_class.has_value()) {
+            return "Error: point_at blocked (could not verify the focused window)";
+        }
+        if (services::companion::window_class_is_browser(*focused_class)) {
+            return "Error: point_at is not available while a browser window is focused";
+        }
         const std::string shape_name = str_field("shape");
         AnnotationShape shape;
         shape.label = str_field("label");

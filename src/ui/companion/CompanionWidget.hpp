@@ -127,16 +127,16 @@ private:
     void dismiss_inbox_card(const std::string& notice_id);
     CompanionAnnotation& ensure_annotation();
     void begin_manual_capture();
+    void begin_fullscreen_capture();
     void finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
                                std::uint64_t generation);
-    void clear_override();
     void pump_hidden_queue();
     void settle_outstanding_token(const std::string& token, bool failed, bool not_admitted = false);
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
-    // nullopt = probe failed (caller fails closed to blocked).
-    [[nodiscard]] std::optional<bool> active_window_blocked(
-        const realmheart::screenshot::PixelRect& logical_crop) const;
+    // Focused window class via hyprctl (point_at browser guard);
+    // nullopt = probe failed (caller fails closed).
+    [[nodiscard]] std::optional<std::string> focused_window_class() const;
     void set_subtitle(const std::string& text);
     void submit_entry_text();
     // Runs one core event, applies its effects, and returns them so callers
@@ -149,7 +149,7 @@ private:
     static void on_hotspot_clicked(GtkButton* /*button*/, gpointer data);
     static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
     static void on_mark_clicked(GtkButton* /*button*/, gpointer data);
-    static void on_override_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_fullscreen_clicked(GtkButton* /*button*/, gpointer data);
     static void on_inbox_dismiss_clicked(GtkButton* button, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
     static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
@@ -184,9 +184,6 @@ private:
     std::unique_ptr<CompanionAnnotation> annotation_;
     std::shared_ptr<std::atomic_bool> alive_ = std::make_shared<std::atomic_bool>(true);
     std::uint64_t annotation_gen_ = 0;
-    GtkWidget* override_button_ = nullptr;
-    std::vector<std::string> pending_override_paths_;
-    std::uint64_t pending_override_gen_ = 0;
     struct OutstandingInfo {
         gint64 deadline_us = 0;
         bool external = false; // ext-hidden-* tokens only (TTL applies)

@@ -71,12 +71,12 @@
   font-size: 12px;
 }
 
-.realmheart-companion-override {
-  background-color: @rh_primary;
-  color: @rh_background;
+.realmheart-companion-fullscreen {
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid @rh_outline;
   border-radius: 10px;
-  padding: 4px 12px;
-  font-weight: 700;
+  padding: 4px 10px;
   font-size: 12px;
 }
 

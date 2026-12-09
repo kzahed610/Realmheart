@@ -325,7 +325,6 @@ add_library(realmheart_ui STATIC
     src/services/LauncherService.cpp
     src/services/NotesService.cpp
     src/services/companion/BehaviourCore.cpp
-    src/services/companion/CaptureGate.cpp
     src/services/companion/CaptureService.cpp
     src/services/companion/ReflexMatcher.cpp
     src/services/companion/GatewayProtocol.cpp
@@ -1732,10 +1731,9 @@ if(BUILD_TESTING)
     target_link_libraries(realmheart_panel_document_tests PRIVATE PkgConfig::GIO)
     realmheart_register_test(realmheart_panel_document_tests)
 
-    add_executable(realmheart_capture_gate_tests
-        tests/CaptureGateTests.cpp
-        src/services/companion/CaptureGate.cpp)
-    realmheart_register_test(realmheart_capture_gate_tests)
+    add_executable(realmheart_capture_context_tests
+        tests/CaptureContextTests.cpp)
+    realmheart_register_test(realmheart_capture_context_tests)
 
     add_executable(realmheart_voice_config_tests
         tests/VoiceConfigTests.cpp
