@@ -748,6 +748,116 @@ std::optional<std::string> extract_stt_text(const std::string& json) {
     return std::nullopt;
 }
 
+std::vector<std::string> voice_speak_chunks(const std::string& text) {
+    constexpr std::size_t kMaxChunk = 200;
+    // Light markdown strip: **bold**, `code`, links keep their label.
+    std::string cleaned;
+    cleaned.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (text.compare(i, 2, "**") == 0 || text.compare(i, 2, "__") == 0) {
+            i += 2;
+            continue;
+        }
+        if (text[i] == '`' || text[i] == '*') {
+            ++i;
+            continue;
+        }
+        if (text[i] == '[') {
+            const std::size_t close = text.find(']', i);
+            if (close != std::string::npos && close + 1 < text.size() &&
+                text[close + 1] == '(') {
+                const std::size_t end = text.find(')', close);
+                if (end != std::string::npos) {
+                    cleaned.append(text, i + 1, close - i - 1);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        cleaned += text[i];
+        ++i;
+    }
+
+    std::vector<std::string> chunks;
+    std::string current;
+    const auto push_current = [&]() {
+        std::string trimmed = core::trim(current);
+        if (!trimmed.empty()) {
+            chunks.push_back(std::move(trimmed));
+        }
+        current.clear();
+    };
+    const auto append_piece = [&](const std::string& piece) {
+        if (current.empty()) {
+            current = piece;
+            return;
+        }
+        if (current.size() + 1 + piece.size() > kMaxChunk) {
+            push_current();
+            current = piece;
+            return;
+        }
+        current += ' ';
+        current += piece;
+    };
+
+    std::size_t pos = 0;
+    while (pos < cleaned.size()) {
+        // Find the next sentence/clause boundary.
+        std::size_t boundary = std::string::npos;
+        bool hard = false;
+        for (std::size_t i = pos; i < cleaned.size(); ++i) {
+            const char ch = cleaned[i];
+            if (ch == '\n') {
+                boundary = i;
+                hard = true;
+                break;
+            }
+            if (ch == '.' || ch == '!' || ch == '?') {
+                std::size_t next = i + 1;
+                while (next < cleaned.size() && cleaned[next] == ' ') {
+                    ++next;
+                }
+                if (next >= cleaned.size() ||
+                    std::isupper(static_cast<unsigned char>(cleaned[next])) ||
+                    std::isdigit(static_cast<unsigned char>(cleaned[next])) ||
+                    cleaned[next] == '"' || cleaned[next] == '(') {
+                    boundary = i + 1;
+                    hard = true;
+                    break;
+                }
+            }
+            if ((ch == ',' || ch == ';' || ch == ':') && i > pos) {
+                boundary = i + 1;
+                break;
+            }
+            if (i - pos >= kMaxChunk) {
+                boundary = i;
+                break;
+            }
+        }
+        if (boundary == std::string::npos) {
+            boundary = cleaned.size();
+        }
+        const std::string piece = core::trim(cleaned.substr(pos, boundary - pos));
+        if (!piece.empty()) {
+            if (hard) {
+                append_piece(piece);
+                push_current();
+            } else {
+                append_piece(piece);
+            }
+        }
+        pos = boundary;
+        while (pos < cleaned.size() &&
+               (cleaned[pos] == ' ' || cleaned[pos] == '\n' || cleaned[pos] == '\r')) {
+            ++pos;
+        }
+    }
+    push_current();
+    return chunks;
+}
+
 std::unique_ptr<ISttEngine> make_stt_engine(const VoiceEngineConfig& config,
                                             CommandRunner runner, HttpPoster poster) {
     if (config.backend == VoiceBackend::Cloud) {

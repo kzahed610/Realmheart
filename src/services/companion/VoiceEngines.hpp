@@ -64,6 +64,11 @@ using HttpPoster = std::function<std::optional<std::string>(
                                               const std::string& voice);
 [[nodiscard]] std::optional<std::string> extract_stt_text(const std::string& json);
 
+// Pure text shaping for playback: split a reply into speakable sentence
+// chunks (<= 200 chars, clause fallback), strip light markdown. The
+// chunker feeds the startup-buffer playback loop; subtitles show chunks.
+[[nodiscard]] std::vector<std::string> voice_speak_chunks(const std::string& text);
+
 [[nodiscard]] std::unique_ptr<ISttEngine> make_stt_engine(const VoiceEngineConfig& config,
                                                           CommandRunner runner = {},
                                                           HttpPoster poster = {});

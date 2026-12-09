@@ -144,6 +144,7 @@ VoiceConfig VoiceConfig::suggested_defaults() {
     config.stt.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
     config.tts.local_command = "{adapter} --input {text_file} --output {wav_out} --voice {voice}";
+    config.tts.local_model_path = "~/.local/share/linnet-tts/hermes_adapter.py";
     config.tts.voice = "linnet-en-f1";
     return config;
 }

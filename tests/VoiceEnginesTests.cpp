@@ -224,6 +224,31 @@ int main() {
         require(!result.ok && result.error.find("not configured") != std::string::npos,
                 "cloud stt unconfigured endpoint errors");
     }
+    // Speak chunker.
+    {
+        const auto chunks = voice_speak_chunks("Hello world. How are you? Fine, thanks!");
+        require(chunks.size() == 3, "chunker splits sentences");
+        require(!chunks.empty() && chunks[0] == "Hello world.", "chunker first sentence");
+        require(voice_speak_chunks("").empty(), "chunker empty input");
+        require(voice_speak_chunks("no punctuation at all").size() == 1,
+                "chunker single fragment");
+        const auto md = voice_speak_chunks("**bold** and [link](http://x). Next one.");
+        require(md.size() == 2 && md[0] == "bold and link.", "chunker strips light markdown");
+        std::string long_text;
+        for (int i = 0; i < 40; ++i) {
+            long_text += "word" + std::to_string(i) + ", ";
+        }
+        long_text += "end.";
+        const auto long_chunks = voice_speak_chunks(long_text);
+        bool all_capped = !long_chunks.empty();
+        for (const auto& chunk : long_chunks) {
+            if (chunk.size() > 200) {
+                all_capped = false;
+            }
+        }
+        require(all_capped, "chunker caps long sentences at 200 chars");
+        require(long_chunks.size() >= 2, "chunker splits long text");
+    }
 
     std::cout << "VoiceEngines tests passed (" << checks << " checks)\n";
     return failures == 0 ? 0 : 1;

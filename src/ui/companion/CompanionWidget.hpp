@@ -4,7 +4,10 @@
 #include "services/companion/CaptureService.hpp"
 #include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
+#include "services/companion/VoiceCapture.hpp"
 #include "services/companion/VoiceConfig.hpp"
+#include "services/companion/VoiceVad.hpp"
+#include "services/companion/WakeSpotter.hpp"
 #include "ui/companion/CompanionAnnotation.hpp"
 #include "ui/companion/CompanionPanel.hpp"
 
@@ -166,6 +169,15 @@ private:
     GtkWidget* subtitle_label_ = nullptr;
     GtkWidget* status_label_ = nullptr;
     GtkWidget* entry_ = nullptr;
+    GtkWidget* overlay_ = nullptr;
+    GtkWidget* input_row_ = nullptr;
+    GtkWidget* footer_row_ = nullptr;
+    bool voice_strip_ = false;
+    bool voice_expanded_ = false;
+    void set_voice_strip(bool strip);
+    void expand_voice_strip();
+    static void on_strip_button_pressed(GtkGestureClick* gesture, int n_press, double x,
+                                        double y, gpointer data);
     GtkWidget* inbox_box_ = nullptr;
     std::map<std::string, GtkWidget*> inbox_cards_;
     std::unique_ptr<CompanionPanel> panel_;
@@ -191,6 +203,69 @@ private:
     std::string last_voice_setup_;
     std::string voice_config_load_error_;
     services::companion::VoiceConfig& voice_config();
+    void start_voice_spotting();
+    void stop_voice();
+    void on_voice_frame(const std::int16_t* samples, std::size_t count);
+    void on_wake_spotted();
+    void enqueue_stt_job(std::vector<std::int16_t> pcm, bool final_job, bool barge);
+    void pump_stt_queue();
+public:
+    struct VoiceResult {
+        enum class Kind { SttDone, TtsSynthDone } kind = Kind::SttDone;
+        bool ok = false;
+        std::string text;
+        bool final_job = false;
+        bool barge = false;
+        std::size_t chunk_index = 0;
+        std::string wav_path;
+        std::uint64_t generation = 0;
+    };
+    struct MarshaledVoiceCall {
+        guint source_id = 0;
+        VoiceResult* data = nullptr;
+    };
+    struct VoiceMarshalContext {
+        std::mutex mutex;
+        std::atomic<bool> dead{false};
+        std::vector<MarshaledVoiceCall> calls;
+    };
+    std::shared_ptr<VoiceMarshalContext> voice_ctx_ = std::make_shared<VoiceMarshalContext>();
+
+private:
+    static void marshal_voice_result(const std::shared_ptr<VoiceMarshalContext>& ctx,
+                                     CompanionController* self, VoiceResult result);
+    static gboolean on_marshaled_voice_result(gpointer data);
+    void handle_voice_result(VoiceResult&& result);
+    void start_tts_playback(const std::string& text);
+    void stop_tts_playback();
+    void tts_try_play_next();
+public:
+    void tts_chunk_played(std::uint64_t generation);
+
+private:
+    void tts_cleanup_files();
+    struct TtsSession;
+    std::shared_ptr<TtsSession> tts_session_;
+    GSubprocess* tts_player_ = nullptr;
+    std::size_t tts_play_index_ = 0;
+    bool tts_playing_ = false;
+    bool tts_canned_ = false;
+    std::uint64_t tts_generation_ = 0;
+    enum class VoicePhase { Idle, Spotting, Listening, Thinking, Speaking };
+    VoicePhase voice_phase_ = VoicePhase::Idle;
+    services::companion::VoiceCapture voice_capture_;
+    services::companion::WakeSpotter wake_spotter_;
+    services::companion::VadSegmenter vad_;
+    std::string utterance_text_;
+    bool utterance_finalizing_ = false;
+    struct SttJob {
+        std::vector<std::int16_t> pcm;
+        bool final_job = false;
+        bool barge = false;
+    };
+    std::deque<SttJob> stt_queue_;
+    bool stt_busy_ = false;
+    std::string pending_context_trace_;
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;
     std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)

@@ -103,7 +103,77 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     cairo_stroke(cr);
 }
 
+// --- Voice session helpers (slice 2) ---
+
+[[nodiscard]] bool write_wav16k(const std::string& path,
+                                const std::vector<std::int16_t>& samples) {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) {
+        return false;
+    }
+    const std::uint32_t data_bytes =
+        static_cast<std::uint32_t>(samples.size() * sizeof(std::int16_t));
+    auto put_u32 = [&](std::uint32_t value) {
+        const std::uint8_t bytes[4] = {static_cast<std::uint8_t>(value),
+                                       static_cast<std::uint8_t>(value >> 8),
+                                       static_cast<std::uint8_t>(value >> 16),
+                                       static_cast<std::uint8_t>(value >> 24)};
+        std::fwrite(bytes, 1, 4, file);
+    };
+    auto put_u16 = [&](std::uint16_t value) {
+        const std::uint8_t bytes[2] = {static_cast<std::uint8_t>(value),
+                                       static_cast<std::uint8_t>(value >> 8)};
+        std::fwrite(bytes, 1, 2, file);
+    };
+    std::fwrite("RIFF", 1, 4, file);
+    put_u32(36 + data_bytes);
+    std::fwrite("WAVEfmt ", 1, 8, file);
+    put_u32(16);
+    put_u16(1); // PCM
+    put_u16(1); // mono
+    put_u32(16000);
+    put_u32(32000);
+    put_u16(2);
+    put_u16(16);
+    std::fwrite("data", 1, 4, file);
+    put_u32(data_bytes);
+    if (!samples.empty()) {
+        std::fwrite(samples.data(), sizeof(std::int16_t), samples.size(), file);
+    }
+    const bool ok = std::fflush(file) == 0;
+    std::fclose(file);
+    return ok;
+}
+
+[[nodiscard]] std::string voice_temp_wav_path(const char* kind) {
+    static std::atomic<std::uint64_t> counter{0};
+    const std::uint64_t n = counter.fetch_add(1);
+    return std::string(g_get_tmp_dir()) + "/realmheart-companion-" + kind + "-" +
+           std::to_string(static_cast<long long>(::getpid())) + "-" +
+           std::to_string(n) + ".wav";
+}
+
+[[nodiscard]] std::string canned_voice_text(const std::string& key) {
+    if (key == "new-session-ack") {
+        return "On it, making a new session.";
+    }
+    if (key == "new-session-done") {
+        return "Made a new session.";
+    }
+    if (key == "new-session-failed") {
+        return "Couldn't make a new session.";
+    }
+    return {};
+}
+
 } // namespace
+
+struct CompanionController::TtsSession {
+    std::atomic<bool> cancelled{false};
+    std::vector<std::string> chunks;
+    std::mutex mutex;
+    std::vector<std::optional<std::string>> wavs; // per-chunk synth output
+};
 
 CompanionController::CompanionController(GtkApplication* application, int monitor_index)
     : application_(application), monitor_index_(monitor_index) {
@@ -113,6 +183,12 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     // The bridge worker drives real gateway reachability from here.
     start_bridge_worker();
     start_panel_listener();
+    start_voice_spotting();
+    if (std::getenv("REALMHEART_COMPANION_DEMO_STRIP") != nullptr) {
+        voice_phase_ = VoicePhase::Listening;
+        set_voice_strip(true);
+        set_revealed(true);
+    }
 }
 
 CompanionController::~CompanionController() {
@@ -132,6 +208,16 @@ CompanionController::~CompanionController() {
             call.destroy(call.data);
         }
         marshaled_calls_.clear();
+    }
+    stop_voice();
+    {
+        std::lock_guard<std::mutex> lock(voice_ctx_->mutex);
+        voice_ctx_->dead.store(true);
+        for (auto& call : voice_ctx_->calls) {
+            g_source_remove(call.source_id);
+            delete call.data;
+        }
+        voice_ctx_->calls.clear();
     }
     if (hidden_hold_source_id_ != 0) {
         g_source_remove(hidden_hold_source_id_);
@@ -218,6 +304,7 @@ void CompanionController::build_window() {
                      this);
 
     auto* overlay = gtk_overlay_new();
+    overlay_ = overlay;
     gtk_widget_set_size_request(overlay, 560, 360);
     gtk_widget_set_halign(overlay, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(overlay, GTK_ALIGN_START);
@@ -280,6 +367,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(content), subtitle_label_);
 
     auto* input_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    input_row_ = input_row;
     entry_ = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message…");
     gtk_widget_add_css_class(entry_, "realmheart-companion-entry");
@@ -293,6 +381,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(content), input_row);
 
     auto* footer_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    footer_row_ = footer_row;
     auto* new_session = gtk_button_new_with_label("New session");
     gtk_widget_add_css_class(new_session, "realmheart-companion-new-session");
     g_signal_connect(new_session, "clicked", G_CALLBACK(on_new_session_clicked), this);
@@ -309,6 +398,12 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(content), footer_row);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), content);
+    {
+        auto* strip_gesture = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(strip_gesture), GDK_BUTTON_PRIMARY);
+        g_signal_connect(strip_gesture, "pressed", G_CALLBACK(on_strip_button_pressed), this);
+        gtk_widget_add_controller(overlay, GTK_EVENT_CONTROLLER(strip_gesture));
+    }
 
     reveal_ = realmheart_vertical_reveal_clip_new(overlay, 480, 340, 18);
     // The reveal clip allocates its child at full allocation, ignoring the
@@ -385,9 +480,20 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
     for (const auto& effect : effects) {
         switch (effect.kind) {
             case EffectKind::ShowWidget:
+                if ((voice_phase_ == VoicePhase::Listening ||
+                     voice_phase_ == VoicePhase::Thinking ||
+                     voice_phase_ == VoicePhase::Speaking) &&
+                    !voice_expanded_) {
+                    set_voice_strip(true);
+                } else if (voice_phase_ == VoicePhase::Idle) {
+                    set_voice_strip(false);
+                    voice_expanded_ = false;
+                }
                 set_revealed(true);
                 break;
             case EffectKind::HideWidget:
+                set_voice_strip(false);
+                voice_expanded_ = false;
                 set_revealed(false);
                 break;
             case EffectKind::ScheduleTimeout: {
@@ -452,7 +558,12 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // flushes): the core emits SendPrompt only when it sends.
                 // Dropped submits (e.g. while Thinking) never reach here.
                 append_transcript(effect.text, true);
-                BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, effect.text, false};
+                std::string prompt_text = effect.text;
+                if (!pending_context_trace_.empty()) {
+                    prompt_text = pending_context_trace_ + "\n" + prompt_text;
+                    pending_context_trace_.clear();
+                }
+                BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, prompt_text, false};
                 submit_command.attachments = effect.attachments;
                 outstanding_tokens_[effect.token] =
                     OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
@@ -478,12 +589,61 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::StartNewSession:
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", false});
                 break;
-            case EffectKind::SpeakText:
-            case EffectKind::SpeakCanned:
-            case EffectKind::StopTts:
             case EffectKind::StartListening:
+                if (voice_phase_ != VoicePhase::Listening) {
+                    voice_phase_ = VoicePhase::Listening;
+                    vad_.reset();
+                    utterance_text_.clear();
+                    utterance_finalizing_ = false;
+                    stt_queue_.clear();
+                }
+                if (!voice_expanded_) {
+                    set_voice_strip(true);
+                }
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
             case EffectKind::StopListening:
+                stop_tts_playback();
+                vad_.reset();
+                utterance_text_.clear();
+                utterance_finalizing_ = false;
+                stt_queue_.clear();
+                stt_busy_ = false;
+                voice_phase_ = wake_spotter_.running() ? VoicePhase::Spotting
+                                                        : VoicePhase::Idle;
+                set_voice_strip(false);
+                voice_expanded_ = false;
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
+            case EffectKind::SpeakText:
+                start_tts_playback(effect.text);
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
+            case EffectKind::SpeakCanned: {
+                const std::string canned = canned_voice_text(effect.text);
+                if (!canned.empty()) {
+                    start_tts_playback(canned);
+                    tts_canned_ = true;
+                }
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
+            }
+            case EffectKind::StopTts:
+                stop_tts_playback();
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
             case EffectKind::QueueContextTrace:
+                pending_context_trace_ = effect.text;
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -1269,6 +1429,482 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
         }
     }
     return voice_config_;
+}
+
+// --- Voice session (slice 2): spotter -> capture -> STT -> core -> TTS ---
+
+namespace {
+
+struct VoiceMarshalHolder {
+    std::shared_ptr<CompanionController::VoiceMarshalContext> ctx;
+    CompanionController* self = nullptr;
+    CompanionController::VoiceResult* heap = nullptr;
+};
+
+void destroy_voice_holder(gpointer data) {
+    delete static_cast<VoiceMarshalHolder*>(data);
+}
+
+struct TtsPlayerHolder {
+    CompanionController* self = nullptr;
+    GSubprocess* player = nullptr;
+    std::uint64_t generation = 0;
+};
+
+void on_tts_player_done(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* holder = static_cast<TtsPlayerHolder*>(data);
+    CompanionController* self = holder->self;
+    const std::uint64_t generation = holder->generation;
+    GSubprocess* player = holder->player;
+    delete holder;
+    GError* error = nullptr;
+    (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (player != nullptr) {
+        g_object_unref(player);
+    }
+    if (self != nullptr) {
+        self->tts_chunk_played(generation);
+    }
+}
+
+} // namespace
+
+void CompanionController::start_voice_spotting() {
+    using namespace services::companion;
+    VoiceConfig& config = voice_config();
+    if (config.wake.backend != VoiceBackend::Local) {
+        return; // cloud wake has no spotter in slice 2; status reports it
+    }
+    const std::filesystem::path model_dir =
+        config.wake.local_model_path.empty()
+            ? companion_voice_models_dir(VoiceEngineKind::Wake) /
+                  "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+            : std::filesystem::path(config.wake.local_model_path);
+    if (!wake_model_ready_at(model_dir)) {
+        return; // honest absence: voice_status reports not-ready
+    }
+    voice_phase_ = VoicePhase::Spotting;
+    const bool captured = voice_capture_.start(
+        [this](const std::int16_t* samples, std::size_t count) {
+            on_voice_frame(samples, count);
+        },
+        [this](const std::string& error) {
+            if (voice_phase_ == VoicePhase::Spotting) {
+                voice_phase_ = VoicePhase::Idle;
+                wake_spotter_.stop();
+                set_subtitle("Voice unavailable: " + error);
+            }
+        });
+    if (!captured) {
+        voice_phase_ = VoicePhase::Idle;
+        return;
+    }
+    const bool spotting = wake_spotter_.start(
+        model_dir, config.wake.phrase.empty() ? "Hey Hermes" : config.wake.phrase,
+        [this]() { on_wake_spotted(); }, []() {},
+        [this](const std::string& error) {
+            voice_capture_.stop();
+            if (voice_phase_ == VoicePhase::Spotting) {
+                voice_phase_ = VoicePhase::Idle;
+            }
+            set_subtitle("Wake spotter unavailable: " + error);
+        });
+    if (!spotting) {
+        voice_phase_ = VoicePhase::Idle;
+    }
+}
+
+void CompanionController::stop_voice() {
+    stop_tts_playback();
+    voice_capture_.stop();
+    wake_spotter_.stop();
+    vad_.reset();
+    utterance_text_.clear();
+    utterance_finalizing_ = false;
+    stt_queue_.clear();
+    stt_busy_ = false;
+    voice_phase_ = VoicePhase::Idle;
+}
+
+void CompanionController::on_wake_spotted() {
+    if (voice_phase_ != VoicePhase::Spotting) {
+        return;
+    }
+    voice_phase_ = VoicePhase::Listening;
+    vad_.reset();
+    utterance_text_.clear();
+    utterance_finalizing_ = false;
+    fire_core(services::companion::CompanionEvent::wake_word_detected());
+}
+
+void CompanionController::set_voice_strip(bool strip) {
+    if (voice_strip_ == strip) {
+        return;
+    }
+    voice_strip_ = strip;
+    if (scrolled_ != nullptr) {
+        gtk_widget_set_visible(scrolled_, !strip);
+    }
+    if (input_row_ != nullptr) {
+        gtk_widget_set_visible(input_row_, !strip);
+    }
+    if (footer_row_ != nullptr) {
+        gtk_widget_set_visible(footer_row_, !strip);
+    }
+    if (overlay_ != nullptr) {
+        gtk_widget_set_size_request(overlay_, 560, strip ? 96 : 360);
+    }
+    if (window_ != nullptr) {
+        gtk_window_set_default_size(GTK_WINDOW(window_), 560, strip ? 96 : 360);
+    }
+    if (reveal_ != nullptr) {
+        gtk_widget_queue_resize(reveal_);
+    }
+}
+
+void CompanionController::expand_voice_strip() {
+    if (!voice_strip_) {
+        return;
+    }
+    voice_expanded_ = true;
+    set_voice_strip(false);
+}
+
+void CompanionController::on_strip_button_pressed(GtkGestureClick* /*gesture*/, int /*n_press*/,
+                                                  double /*x*/, double /*y*/, gpointer data) {
+    static_cast<CompanionController*>(data)->expand_voice_strip();
+}
+
+void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_t count) {
+    switch (voice_phase_) {
+        case VoicePhase::Spotting:
+            wake_spotter_.feed(samples, count);
+            return;
+        case VoicePhase::Listening: {
+            auto segments = vad_.feed(samples, count);
+            for (auto& segment : segments) {
+                enqueue_stt_job(std::move(segment.samples), false, false);
+            }
+            if (!utterance_finalizing_ && vad_.has_speech() && !vad_.in_speech() &&
+                vad_.trailing_silence_ms() >= 1000) {
+                utterance_finalizing_ = true;
+                if (auto rest = vad_.flush(); rest.has_value()) {
+                    enqueue_stt_job(std::move(rest->samples), false, false);
+                }
+            }
+            return;
+        }
+        case VoicePhase::Speaking: {
+            // Barge-in watch: segments are transcribed; the core acts only
+            // on reflexes (mute/new-session) during playback.
+            auto segments = vad_.feed(samples, count);
+            for (auto& segment : segments) {
+                enqueue_stt_job(std::move(segment.samples), false, true);
+            }
+            return;
+        }
+        case VoicePhase::Idle:
+        case VoicePhase::Thinking:
+            return;
+    }
+}
+
+void CompanionController::enqueue_stt_job(std::vector<std::int16_t> pcm, bool final_job,
+                                          bool barge) {
+    if (pcm.empty()) {
+        return;
+    }
+    stt_queue_.push_back(SttJob{std::move(pcm), final_job, barge});
+    pump_stt_queue();
+}
+
+void CompanionController::pump_stt_queue() {
+    if (stt_busy_ || stt_queue_.empty()) {
+        return;
+    }
+    SttJob job = std::move(stt_queue_.front());
+    stt_queue_.pop_front();
+    stt_busy_ = true;
+    auto ctx = voice_ctx_;
+    CompanionController* self = this;
+    const services::companion::VoiceEngineConfig config = voice_config().stt;
+    std::thread([ctx, self, config, job = std::move(job)]() mutable {
+        VoiceResult result;
+        result.kind = VoiceResult::Kind::SttDone;
+        result.final_job = job.final_job;
+        result.barge = job.barge;
+        const std::string wav_path = voice_temp_wav_path("stt");
+        if (!write_wav16k(wav_path, job.pcm)) {
+            result.text = "cannot write temp wav for STT";
+        } else {
+            auto engine = services::companion::make_stt_engine(config);
+            const auto transcribed = engine->transcribe(wav_path);
+            result.ok = transcribed.ok;
+            result.text = transcribed.ok ? transcribed.text : transcribed.error;
+            std::remove(wav_path.c_str());
+        }
+        marshal_voice_result(ctx, self, std::move(result));
+    }).detach();
+}
+
+void CompanionController::marshal_voice_result(
+    const std::shared_ptr<VoiceMarshalContext>& ctx, CompanionController* self,
+    VoiceResult result) {
+    auto* heap = new VoiceResult(std::move(result));
+    auto* holder = new VoiceMarshalHolder{ctx, self, heap};
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->dead.load()) {
+        delete holder;
+        delete heap;
+        return;
+    }
+    MarshaledVoiceCall call;
+    call.data = heap;
+    call.source_id = g_idle_add_full(G_PRIORITY_DEFAULT, &on_marshaled_voice_result,
+                                     holder, &destroy_voice_holder);
+    ctx->calls.push_back(call);
+}
+
+gboolean CompanionController::on_marshaled_voice_result(gpointer data) {
+    auto* holder = static_cast<VoiceMarshalHolder*>(data);
+    auto ctx = holder->ctx;
+    CompanionController* self = holder->self;
+    VoiceResult* heap = holder->heap;
+    delete holder;
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        std::erase_if(ctx->calls,
+                      [heap](const MarshaledVoiceCall& call) { return call.data == heap; });
+    }
+    VoiceResult result = std::move(*heap);
+    delete heap;
+    if (!ctx->dead.load() && self != nullptr) {
+        self->handle_voice_result(std::move(result));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::handle_voice_result(VoiceResult&& result) {
+    using namespace services::companion;
+    if (result.kind == VoiceResult::Kind::SttDone) {
+        stt_busy_ = false;
+        if (result.barge) {
+            if (voice_phase_ == VoicePhase::Speaking && result.ok &&
+                !result.text.empty()) {
+                fire_core(CompanionEvent::speech_final(result.text));
+            }
+        } else if (voice_phase_ == VoicePhase::Listening) {
+            if (result.ok) {
+                if (!result.text.empty()) {
+                    if (!utterance_text_.empty()) {
+                        utterance_text_ += ' ';
+                    }
+                    utterance_text_ += result.text;
+                    fire_core(CompanionEvent::speech_interim(utterance_text_));
+                }
+            } else {
+                set_subtitle("Speech recognition failed: " + result.text);
+            }
+        }
+        pump_stt_queue();
+        if (!result.barge && utterance_finalizing_ && !stt_busy_ &&
+            stt_queue_.empty() && voice_phase_ == VoicePhase::Listening) {
+            utterance_finalizing_ = false;
+            const std::string final_text = utterance_text_;
+            utterance_text_.clear();
+            voice_phase_ = VoicePhase::Thinking;
+            fire_core(CompanionEvent::speech_final(final_text));
+        }
+        return;
+    }
+    // TtsSynthDone
+    if (result.generation != tts_generation_ || !tts_session_) {
+        if (!result.wav_path.empty()) {
+            std::remove(result.wav_path.c_str());
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(tts_session_->mutex);
+        if (result.chunk_index < tts_session_->wavs.size()) {
+            if (result.ok) {
+                tts_session_->wavs[result.chunk_index] = result.wav_path;
+            } else {
+                // Empty-string sentinel: synth failed, skip this chunk.
+                tts_session_->wavs[result.chunk_index] = std::string{};
+                set_subtitle("Speech failed: " + result.text);
+            }
+        }
+    }
+    if (!result.ok && !result.wav_path.empty()) {
+        std::remove(result.wav_path.c_str());
+    }
+    tts_try_play_next();
+}
+
+void CompanionController::start_tts_playback(const std::string& text) {
+    using namespace services::companion;
+    stop_tts_playback();
+    std::vector<std::string> chunks = voice_speak_chunks(text);
+    if (chunks.empty()) {
+        chunks.push_back(text);
+    }
+    auto session = std::make_shared<TtsSession>();
+    session->chunks = chunks;
+    session->wavs.assign(chunks.size(), std::nullopt);
+    tts_session_ = session;
+    tts_play_index_ = 0;
+    tts_playing_ = false;
+    voice_phase_ = VoicePhase::Speaking;
+    const std::uint64_t generation = tts_generation_;
+    const VoiceEngineConfig config = voice_config().tts;
+    auto ctx = voice_ctx_;
+    CompanionController* self = this;
+    std::thread([session, ctx, self, generation, config]() mutable {
+        auto engine = make_tts_engine(config);
+        for (std::size_t i = 0; i < session->chunks.size(); ++i) {
+            if (session->cancelled.load()) {
+                break;
+            }
+            const std::string wav_path = voice_temp_wav_path("tts");
+            const EngineResult synthesized =
+                engine->synthesize(session->chunks[i], wav_path);
+            VoiceResult result;
+            result.kind = VoiceResult::Kind::TtsSynthDone;
+            result.ok = synthesized.ok;
+            result.text = synthesized.error;
+            result.chunk_index = i;
+            result.wav_path = wav_path;
+            result.generation = generation;
+            marshal_voice_result(ctx, self, std::move(result));
+            if (session->cancelled.load()) {
+                break;
+            }
+        }
+    }).detach();
+    tts_try_play_next();
+}
+
+void CompanionController::stop_tts_playback() {
+    ++tts_generation_;
+    if (tts_session_) {
+        tts_session_->cancelled.store(true);
+        tts_session_.reset();
+    }
+    if (tts_player_ != nullptr) {
+        g_subprocess_force_exit(tts_player_);
+        // The wait callback owns the final unref; drop our reference here
+        // is unsafe while pending, so leave it to on_tts_player_done.
+        tts_player_ = nullptr;
+    }
+    tts_playing_ = false;
+    tts_play_index_ = 0;
+}
+
+void CompanionController::tts_cleanup_files() {
+    if (!tts_session_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(tts_session_->mutex);
+    for (auto& wav : tts_session_->wavs) {
+        if (wav.has_value()) {
+            std::remove(wav->c_str());
+            wav = std::nullopt;
+        }
+    }
+}
+
+void CompanionController::tts_try_play_next() {
+    if (!tts_session_ || tts_playing_) {
+        return;
+    }
+    while (tts_session_ && tts_play_index_ < tts_session_->chunks.size()) {
+        std::optional<std::string> wav;
+        {
+            std::lock_guard<std::mutex> lock(tts_session_->mutex);
+            wav = tts_session_->wavs[tts_play_index_];
+        }
+        if (!wav.has_value()) {
+            return; // synth still pending
+        }
+        if (wav->empty()) {
+            ++tts_play_index_; // synth failed for this chunk; skip it
+            continue;
+        }
+        gchar* player_bin = g_find_program_in_path("paplay");
+        if (player_bin == nullptr) {
+            player_bin = g_find_program_in_path("pw-play");
+        }
+        if (player_bin == nullptr) {
+            set_subtitle("No audio player found (paplay/pw-play)");
+            tts_cleanup_files();
+            tts_session_.reset();
+            fire_core(services::companion::CompanionEvent::tts_playback_finished());
+            return;
+        }
+        const std::string wav_copy = *wav;
+        GError* error = nullptr;
+        GSubprocess* player = g_subprocess_new(
+            static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                           G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+            &error, player_bin, wav_copy.c_str(), nullptr);
+        g_free(player_bin);
+        if (player == nullptr) {
+            const std::string message =
+                error != nullptr ? error->message : "player spawn failed";
+            if (error != nullptr) {
+                g_error_free(error);
+            }
+            set_subtitle("Audio playback failed: " + message);
+            tts_cleanup_files();
+            tts_session_.reset();
+            fire_core(services::companion::CompanionEvent::tts_playback_finished());
+            return;
+        }
+        tts_player_ = player;
+        tts_playing_ = true;
+        set_subtitle(tts_session_->chunks[tts_play_index_]);
+        auto* holder = new TtsPlayerHolder{this, player, tts_generation_};
+        g_subprocess_wait_async(player, nullptr, &on_tts_player_done, holder);
+        return;
+    }
+    if (tts_session_ && tts_play_index_ >= tts_session_->chunks.size()) {
+        tts_cleanup_files();
+        tts_session_.reset();
+        const bool was_canned = tts_canned_;
+        tts_canned_ = false;
+        fire_core(services::companion::CompanionEvent::tts_playback_finished());
+        if (was_canned) {
+            // Canned clips play inside Listening; the core emits no
+            // StartListening afterwards, so return to Listening here.
+            voice_phase_ = VoicePhase::Listening;
+            vad_.reset();
+        }
+    }
+}
+
+void CompanionController::tts_chunk_played(std::uint64_t generation) {
+    if (generation != tts_generation_) {
+        return;
+    }
+    tts_playing_ = false;
+    tts_player_ = nullptr; // unref'd by the wait callback
+    if (!tts_session_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(tts_session_->mutex);
+        if (tts_play_index_ < tts_session_->wavs.size() &&
+            tts_session_->wavs[tts_play_index_].has_value()) {
+            std::remove(tts_session_->wavs[tts_play_index_]->c_str());
+            tts_session_->wavs[tts_play_index_] = std::nullopt;
+        }
+    }
+    ++tts_play_index_;
+    tts_try_play_next();
 }
 
 std::string CompanionController::dispatch_panel_payload(const std::string& line) {

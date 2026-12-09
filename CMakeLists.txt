@@ -334,6 +334,9 @@ add_library(realmheart_ui STATIC
     src/services/companion/VoiceConfig.cpp
     src/services/companion/VoiceEngines.cpp
     src/services/companion/VoiceSetup.cpp
+    src/services/companion/VoiceVad.cpp
+    src/services/companion/VoiceCapture.cpp
+    src/services/companion/WakeSpotter.cpp
     src/ui/companion/CompanionAnnotation.cpp
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
@@ -1758,6 +1761,11 @@ if(BUILD_TESTING)
         src/core/Command.cpp)
     target_link_libraries(realmheart_voice_setup_tests PRIVATE PkgConfig::GIO Threads::Threads)
     realmheart_register_test(realmheart_voice_setup_tests)
+
+    add_executable(realmheart_voice_vad_tests
+        tests/VoiceVadTests.cpp
+        src/services/companion/VoiceVad.cpp)
+    realmheart_register_test(realmheart_voice_vad_tests)
 
     add_executable(realmheart_notification_tests tests/NotificationsTests.cpp src/services/Notifications.cpp)
     realmheart_register_test(realmheart_notification_tests)
