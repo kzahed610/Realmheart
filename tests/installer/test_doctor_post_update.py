@@ -47,7 +47,7 @@ class PostUpdateTests(unittest.TestCase):
     def test_relevant_packages_map_back_to_components(self) -> None:
         mapping = relevant_packages(self.registry)
         self.assertEqual(mapping["gtk4"], ("realmheart-core",))
-        self.assertEqual(mapping["tesseract"], ("screenshot-ocr",))
+        self.assertEqual(mapping["tesseract"], ("hermes-companion", "screenshot-ocr"))
         self.assertNotIn("some-unrelated-package", mapping)
 
     def test_correlation_is_bounded_to_the_marker_window(self) -> None:
@@ -142,14 +142,14 @@ class PostUpdateTests(unittest.TestCase):
                 self.registry, state, executor=executor, marker_path=marker, log_path=log, now=now,
             )
         self.assertEqual(outcome.mode, "ran")
-        self.assertEqual(outcome.report.affected_components, ("screenshot-ocr",))
+        self.assertEqual(outcome.report.affected_components, ("hermes-companion", "screenshot-ocr"))
         check_ids = executor.execute.call_args.kwargs["check_ids"]
         checked_components = {self.registry.health_checks[item].component_id for item in check_ids}
         # realmheart-core and screenshot are the required upstreams of
-        # screenshot-ocr; its own checks must be re-run too now that it
-        # declares them.
+        # screenshot-ocr; hermes-companion shares the tesseract dep and
+        # depends on realmheart-core; their own checks must be re-run too.
         self.assertEqual(checked_components,
-                         {"realmheart-core", "screenshot", "screenshot-ocr"})
+                         {"realmheart-core", "screenshot", "screenshot-ocr", "hermes-companion"})
         self.assertLess(len(check_ids), len(self.registry.health_checks))
 
     def test_irrelevant_update_records_without_re_checking(self) -> None:

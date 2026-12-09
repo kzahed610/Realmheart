@@ -851,6 +851,19 @@ class LiveMutationBackend:
                 return Path(os.path.abspath(self.paths.home))
         except ValueError:
             pass
+        # The Hermes companion plugin installs into Hermes' own plugin
+        # directory, outside the Realmheart XDG roots. The plugin dir
+        # may not exist yet on a fresh Hermes install, so (like the
+        # ~/.local/bin case above) the safety boundary is HOME and the
+        # transaction kernel creates the intermediate directories;
+        # eligibility is still confined to the exact plugin directory.
+        plugin_dir = Path(os.path.abspath(
+            self.paths.home / ".hermes" / "plugins" / "realmheart-companion"))
+        try:
+            if Path(os.path.commonpath([target_abs, plugin_dir])) == plugin_dir:
+                return Path(os.path.abspath(self.paths.home))
+        except ValueError:
+            pass
         # Fake-prefix tests use an explicitly non-production prefix which is
         # handled as unprivileged system commit only when opted in.
         prefix = Path(self.plan.layout.prefix)

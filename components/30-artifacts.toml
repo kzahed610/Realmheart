@@ -1179,16 +1179,6 @@ ownership = "user"
 managed = true
 source = "plugins/realmheart-companion/plugin.yaml"
 
-[[artifacts]]
-id = "companion.spotter-helper"
-component_id = "hermes-companion"
-path = "$PREFIX/share/realmheart/assets/companion/wake_spotter.py"
-type = "file"
-required = true
-ownership = "release"
-managed = true
-source = "assets/companion/wake_spotter.py"
-
 [[health_checks]]
 id = "check.companion.plugin.init.exists"
 component_id = "hermes-companion"
@@ -1204,16 +1194,6 @@ id = "check.companion.plugin.manifest.exists"
 component_id = "hermes-companion"
 check = "artifact_exists"
 artifact_id = "companion.plugin.manifest"
-cost = "cheap"
-side_effects = "none"
-timeout_ms = 500
-contexts = ["install_verify", "doctor_background", "doctor_manual"]
-
-[[health_checks]]
-id = "check.companion.spotter-helper.exists"
-component_id = "hermes-companion"
-check = "artifact_exists"
-artifact_id = "companion.spotter-helper"
 cost = "cheap"
 side_effects = "none"
 timeout_ms = 500
