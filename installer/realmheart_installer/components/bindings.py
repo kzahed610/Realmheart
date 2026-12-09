@@ -1,9 +1,12 @@
 """Installer-only behavior registry keyed by shared stable component IDs."""
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Callable
 
 from realmheart_maintenance.manifest import ManifestError, ManifestRegistry
@@ -73,6 +76,38 @@ def _phase12_binding(component_id: str) -> InstallerComponentBinding:
     return InstallerComponentBinding(component_id, install, rollback=rollback)
 
 
+def _find_hermes() -> str | None:
+    """Locate the hermes binary with planting resistance.
+
+    `shutil.which` alone trusts the first PATH match; an attacker-
+    writable directory ahead on PATH could plant a fake `hermes`.
+    Accept only an absolute, user/right-owned, non-group/world-
+    writable executable whose parent directory is likewise not
+    group/world-writable. Anything else is treated as absent (the
+    caller records an honest warning instead of executing it).
+    """
+    candidate = shutil.which("hermes")
+    if not candidate:
+        return None
+    path = Path(candidate)
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_absolute() or not resolved.is_file():
+            return None
+        allowed_uids = {os.getuid(), 0}
+        for checked in (resolved, resolved.parent):
+            info = checked.stat()
+            if info.st_uid not in allowed_uids:
+                return None
+            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return None
+        if not os.access(resolved, os.X_OK):
+            return None
+    except OSError:
+        return None
+    return str(resolved)
+
+
 def _run_hermes_plugin_command(hermes: str, verb: str) -> tuple[bool, str]:
     """Bounded best-effort `hermes plugins <verb> realmheart-companion`.
 
@@ -115,7 +150,7 @@ def _companion_binding() -> InstallerComponentBinding:
                 f"installer binding for hermes-companion received context for {context.spec.component.id}"
             )
         result = install_component(context)
-        hermes = shutil.which("hermes")
+        hermes = _find_hermes()
         if hermes is None:
             result.warnings += (
                 "Hermes binary not found: companion plugin files were installed "
@@ -140,10 +175,20 @@ def _companion_binding() -> InstallerComponentBinding:
         from .handlers import ComponentHandlerContext, rollback_component
         if not isinstance(context, ComponentHandlerContext):
             raise TypeError("hermes-companion requires a Phase-12 ComponentHandlerContext")
-        hermes = shutil.which("hermes")
+        hermes = _find_hermes()
+        disable_warning = ""
         if hermes is not None:
-            _run_hermes_plugin_command(hermes, "disable")  # best-effort
-        return rollback_component(context, result)
+            ok, detail = _run_hermes_plugin_command(hermes, "disable")
+            if not ok:
+                disable_warning = (
+                    f"hermes plugins disable failed ({detail}); the plugin "
+                    "registration may be stale — run 'hermes plugins disable "
+                    "realmheart-companion' manually"
+                )
+        step = rollback_component(context, result)
+        if disable_warning:
+            step = replace(step, warnings=step.warnings + (disable_warning,))
+        return step
 
     return InstallerComponentBinding("hermes-companion", install, rollback=rollback)
 
