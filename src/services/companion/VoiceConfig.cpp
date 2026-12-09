@@ -137,7 +137,7 @@ VoiceEngineConfig& VoiceConfig::for_kind(VoiceEngineKind kind) {
 
 VoiceConfig VoiceConfig::suggested_defaults() {
     VoiceConfig config;
-    config.wake.phrase = "Hey Hermes";
+    config.wake.phrase = "Hey Assistant";
     config.wake.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Wake) / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01").string();
     config.stt.local_command = "parakeet-cli transcribe --model {model} --input {wav} --decoder tdt --json";

@@ -240,13 +240,21 @@ private:
     void stop_tts_playback();
     void tts_try_play_next();
 public:
+    struct TtsPlayerContext {
+        std::atomic<bool> dead{false};
+        GSubprocess* player = nullptr;
+    };
+
+private:
+    std::shared_ptr<TtsPlayerContext> tts_player_ctx_;
+    void maybe_finalize_utterance();
+public:
     void tts_chunk_played(std::uint64_t generation);
 
 private:
     void tts_cleanup_files();
     struct TtsSession;
     std::shared_ptr<TtsSession> tts_session_;
-    GSubprocess* tts_player_ = nullptr;
     std::size_t tts_play_index_ = 0;
     bool tts_playing_ = false;
     bool tts_canned_ = false;

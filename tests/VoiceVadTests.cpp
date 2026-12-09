@@ -110,10 +110,21 @@ int main() {
         VadSegmenter vad;
         std::vector<std::int16_t> audio;
         append(audio, silence_ms(200));
-        append(audio, tone_ms(800, 0.01)); // RMS 0.01 < speech 0.02
+        append(audio, tone_ms(800, 0.01)); // RMS 0.01 < speech 0.035
         append(audio, silence_ms(400));
         const auto done = vad.feed(audio.data(), audio.size());
         require(done.empty(), "quiet tone below onset ignored");
+    }
+    // Room noise between phrases (RMS ~0.012) must close segments:
+    // speech at 0.06 with 0.012 pauses segments normally.
+    {
+        VadSegmenter vad;
+        std::vector<std::int16_t> audio;
+        append(audio, tone_ms(300, 0.012)); // room tone
+        append(audio, tone_ms(600, 0.06));  // speech
+        append(audio, tone_ms(800, 0.012)); // pause at room level
+        const auto done = vad.feed(audio.data(), audio.size());
+        require(done.size() == 1, "room-noise pauses close segments");
     }
     // Partial-block feeding (odd frame sizes) still works.
     {

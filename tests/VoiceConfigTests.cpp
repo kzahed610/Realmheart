@@ -30,7 +30,7 @@ int main() {
         require(config.wake.backend == VoiceBackend::Local, "default wake is local");
         require(config.stt.backend == VoiceBackend::Local, "default stt is local");
         require(config.tts.backend == VoiceBackend::Local, "default tts is local");
-        require(config.wake.phrase == "Hey Hermes", "default wake phrase");
+        require(config.wake.phrase == "Hey Assistant", "default wake phrase");
         require(config.stt.local_command.find("parakeet-cli transcribe") != std::string::npos,
                 "default stt command targets parakeet-cli");
         require(config.tts.voice == "linnet-en-f1", "default tts voice is linnet f1");

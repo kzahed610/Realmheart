@@ -89,14 +89,17 @@ def encode_candidates(phrase: str, vocab: set, bpe_model) -> list:
 
 
 def pick(model_dir: Path, stem: str) -> Path:
-    """Prefer the int8 weights; model files carry epoch suffixes."""
-    for pattern in (f"{stem}*.int8.onnx", f"{stem}*.onnx"):
-        matches = sorted(
-            p for p in model_dir.glob(pattern) if ".int8." not in p.name or "int8" in pattern
-        )
-        matches = [p for p in matches if p.is_file()]
-        if matches:
-            return matches[0]
+    """Prefer full-precision weights; int8 quantization dulls KWS
+    sensitivity (Hermes' sherpa engine likewise excludes .int8 files)."""
+    plain = sorted(
+        p for p in model_dir.glob(f"{stem}*.onnx")
+        if ".int8." not in p.name and p.is_file()
+    )
+    if plain:
+        return plain[0]
+    quantized = sorted(p for p in model_dir.glob(f"{stem}*.int8.onnx") if p.is_file())
+    if quantized:
+        return quantized[0]
     raise FileNotFoundError(f"no {stem}*.onnx in {model_dir}")
 
 
@@ -104,8 +107,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--phrase", required=True)
-    parser.add_argument("--boost", type=float, default=1.8)
-    parser.add_argument("--threshold", type=float, default=0.25)
+    parser.add_argument("--boost", type=float, default=2.2)
+    # Mirrors Hermes' sherpa sensitivity mapping (0.05 + 0.4 * 0.45 = 0.23),
+    # nudged lower because our capture path lacks their GUI gain staging.
+    parser.add_argument("--threshold", type=float, default=0.20)
     args = parser.parse_args()
 
     try:
@@ -122,8 +127,9 @@ def main() -> int:
             args.phrase, vocab, bpe_model if bpe_model.is_file() else None
         )
         alias = "_".join(args.phrase.strip().split()) or "wake"
+        score_part = f" :{args.boost}" if args.boost != 1.0 else ""
         keywords_text = "".join(
-            " ".join(tokens) + f" :{args.boost} #{args.threshold} @{alias}\n"
+            " ".join(tokens) + f"{score_part} #{args.threshold} @{alias}\n"
             for tokens in candidates
         )
         with tempfile.NamedTemporaryFile(

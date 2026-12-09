@@ -153,6 +153,11 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
            std::to_string(n) + ".wav";
 }
 
+[[nodiscard]] bool voice_debug_enabled() {
+    static const bool enabled = std::getenv("REALMHEART_COMPANION_VOICE_DEBUG") != nullptr;
+    return enabled;
+}
+
 [[nodiscard]] std::string canned_voice_text(const std::string& key) {
     if (key == "new-session-ack") {
         return "On it, making a new session.";
@@ -1446,26 +1451,30 @@ void destroy_voice_holder(gpointer data) {
 }
 
 struct TtsPlayerHolder {
+    std::shared_ptr<CompanionController::TtsPlayerContext> ctx;
     CompanionController* self = nullptr;
-    GSubprocess* player = nullptr;
     std::uint64_t generation = 0;
 };
 
 void on_tts_player_done(GObject* source, GAsyncResult* result, gpointer data) {
     auto* holder = static_cast<TtsPlayerHolder*>(data);
+    auto ctx = holder->ctx;
     CompanionController* self = holder->self;
     const std::uint64_t generation = holder->generation;
-    GSubprocess* player = holder->player;
     delete holder;
     GError* error = nullptr;
     (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
     if (error != nullptr) {
         g_error_free(error);
     }
-    if (player != nullptr) {
-        g_object_unref(player);
+    if (ctx != nullptr && ctx->player != nullptr) {
+        g_object_unref(ctx->player);
+        ctx->player = nullptr;
     }
-    if (self != nullptr) {
+    // The controller may already be mid-teardown: ctx->dead is set before
+    // the object dies, and this callback runs on the main thread, so a
+    // live check here is race-free.
+    if (ctx != nullptr && !ctx->dead.load() && self != nullptr) {
         self->tts_chunk_played(generation);
     }
 }
@@ -1503,8 +1512,13 @@ void CompanionController::start_voice_spotting() {
         return;
     }
     const bool spotting = wake_spotter_.start(
-        model_dir, config.wake.phrase.empty() ? "Hey Hermes" : config.wake.phrase,
-        [this]() { on_wake_spotted(); }, []() {},
+        model_dir, config.wake.phrase.empty() ? "Hey Assistant" : config.wake.phrase,
+        [this]() { on_wake_spotted(); },
+        []() {
+            if (voice_debug_enabled()) {
+                g_message("voice-debug: spotter READY");
+            }
+        },
         [this](const std::string& error) {
             voice_capture_.stop();
             if (voice_phase_ == VoicePhase::Spotting) {
@@ -1513,6 +1527,7 @@ void CompanionController::start_voice_spotting() {
             set_subtitle("Wake spotter unavailable: " + error);
         });
     if (!spotting) {
+        voice_capture_.stop();
         voice_phase_ = VoicePhase::Idle;
     }
 }
@@ -1530,6 +1545,9 @@ void CompanionController::stop_voice() {
 }
 
 void CompanionController::on_wake_spotted() {
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: WAKE spotted");
+    }
     if (voice_phase_ != VoicePhase::Spotting) {
         return;
     }
@@ -1580,12 +1598,38 @@ void CompanionController::on_strip_button_pressed(GtkGestureClick* /*gesture*/, 
 
 void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_t count) {
     switch (voice_phase_) {
-        case VoicePhase::Spotting:
+        case VoicePhase::Spotting: {
+            if (voice_debug_enabled()) {
+                static thread_local int spot_frames = 0;
+                if (++spot_frames % 50 == 0) {
+                    double sum = 0.0;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const double v = static_cast<double>(samples[i]) / 32768.0;
+                        sum += v * v;
+                    }
+                    g_message("voice-debug: spotting frames=%d rms=%.4f spotter_ready=%d",
+                              spot_frames,
+                              count > 0 ? std::sqrt(sum / static_cast<double>(count)) : 0.0,
+                              wake_spotter_.ready() ? 1 : 0);
+                }
+            }
             wake_spotter_.feed(samples, count);
             return;
+        }
         case VoicePhase::Listening: {
             auto segments = vad_.feed(samples, count);
+            if (voice_debug_enabled()) {
+                static thread_local int debug_frames = 0;
+                if (++debug_frames % 50 == 0) {
+                    g_message("voice-debug: listening rms=%.4f in_speech=%d trailing=%dms segments=%zu",
+                              vad_.last_rms(), vad_.in_speech() ? 1 : 0,
+                              vad_.trailing_silence_ms(), segments.size());
+                }
+            }
             for (auto& segment : segments) {
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: segment %zu samples -> STT", segment.samples.size());
+                }
                 enqueue_stt_job(std::move(segment.samples), false, false);
             }
             if (!utterance_finalizing_ && vad_.has_speech() && !vad_.in_speech() &&
@@ -1594,6 +1638,9 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
                 if (auto rest = vad_.flush(); rest.has_value()) {
                     enqueue_stt_job(std::move(rest->samples), false, false);
                 }
+                // STT may already be drained (fast engine): finalize now
+                // instead of waiting for a result that will never come.
+                maybe_finalize_utterance();
             }
             return;
         }
@@ -1698,6 +1745,9 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
             }
         } else if (voice_phase_ == VoicePhase::Listening) {
             if (result.ok) {
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: STT ok: %s", result.text.c_str());
+                }
                 if (!result.text.empty()) {
                     if (!utterance_text_.empty()) {
                         utterance_text_ += ' ';
@@ -1710,15 +1760,14 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
             }
         }
         pump_stt_queue();
-        if (!result.barge && utterance_finalizing_ && !stt_busy_ &&
-            stt_queue_.empty() && voice_phase_ == VoicePhase::Listening) {
-            utterance_finalizing_ = false;
-            const std::string final_text = utterance_text_;
-            utterance_text_.clear();
-            voice_phase_ = VoicePhase::Thinking;
-            fire_core(CompanionEvent::speech_final(final_text));
-        }
+        maybe_finalize_utterance();
         return;
+    }
+    if (result.kind == VoiceResult::Kind::TtsSynthDone) {
+        if (voice_debug_enabled()) {
+            g_message("voice-debug: TTS synth chunk %zu ok=%d %s", result.chunk_index,
+                      result.ok ? 1 : 0, result.ok ? "" : result.text.c_str());
+        }
     }
     // TtsSynthDone
     if (result.generation != tts_generation_ || !tts_session_) {
@@ -1743,6 +1792,21 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
         std::remove(result.wav_path.c_str());
     }
     tts_try_play_next();
+}
+
+void CompanionController::maybe_finalize_utterance() {
+    if (!utterance_finalizing_ || stt_busy_ || !stt_queue_.empty() ||
+        voice_phase_ != VoicePhase::Listening) {
+        return;
+    }
+    utterance_finalizing_ = false;
+    const std::string final_text = utterance_text_;
+    utterance_text_.clear();
+    voice_phase_ = VoicePhase::Thinking;
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: FINAL -> %s", final_text.c_str());
+    }
+    fire_core(services::companion::CompanionEvent::speech_final(final_text));
 }
 
 void CompanionController::start_tts_playback(const std::string& text) {
@@ -1794,14 +1858,18 @@ void CompanionController::stop_tts_playback() {
         tts_session_->cancelled.store(true);
         tts_session_.reset();
     }
-    if (tts_player_ != nullptr) {
-        g_subprocess_force_exit(tts_player_);
-        // The wait callback owns the final unref; drop our reference here
-        // is unsafe while pending, so leave it to on_tts_player_done.
-        tts_player_ = nullptr;
+    if (tts_player_ctx_) {
+        // Mark dead first: the pending wait callback checks this before
+        // touching the controller. It owns the final player unref.
+        tts_player_ctx_->dead.store(true);
+        if (tts_player_ctx_->player != nullptr) {
+            g_subprocess_force_exit(tts_player_ctx_->player);
+        }
+        tts_player_ctx_.reset();
     }
     tts_playing_ = false;
     tts_play_index_ = 0;
+    tts_canned_ = false;
 }
 
 void CompanionController::tts_cleanup_files() {
@@ -1864,10 +1932,12 @@ void CompanionController::tts_try_play_next() {
             fire_core(services::companion::CompanionEvent::tts_playback_finished());
             return;
         }
-        tts_player_ = player;
+        auto player_ctx = std::make_shared<TtsPlayerContext>();
+        player_ctx->player = player;
+        tts_player_ctx_ = player_ctx;
         tts_playing_ = true;
         set_subtitle(tts_session_->chunks[tts_play_index_]);
-        auto* holder = new TtsPlayerHolder{this, player, tts_generation_};
+        auto* holder = new TtsPlayerHolder{player_ctx, this, tts_generation_};
         g_subprocess_wait_async(player, nullptr, &on_tts_player_done, holder);
         return;
     }
@@ -1891,7 +1961,7 @@ void CompanionController::tts_chunk_played(std::uint64_t generation) {
         return;
     }
     tts_playing_ = false;
-    tts_player_ = nullptr; // unref'd by the wait callback
+    tts_player_ctx_.reset(); // player unref'd by the wait callback
     if (!tts_session_) {
         return;
     }
