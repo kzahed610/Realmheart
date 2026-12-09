@@ -194,6 +194,48 @@ void test_reply_arrives_while_widget_closed() {
     require(has(effects, EffectKind::ShowWidget), "background reply shows widget");
 }
 
+// A text submit while IdleHidden must never be silently dropped: the
+// entry is only typable while shown, so a submit implies the surface
+// is (or should become) visible. Regression test for the live
+// marked-capture loss (2026-12-09).
+void test_hidden_submit_is_implicit_open() {
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::user_closed_widget());
+        require_state(core, CompanionState::IdleHidden, "hidden submit: precondition hidden");
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hello from hidden"));
+        require(has(effects, EffectKind::ShowWidget), "hidden submit: shows widget");
+        require(find_kind(effects, EffectKind::SendPrompt) != nullptr, "hidden submit: sends prompt");
+        require_state(core, CompanionState::Thinking, "hidden submit: thinking after send");
+    }
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::user_closed_widget());
+        auto started = CompanionEvent::annotation_mark_started();
+        started.generation = 3;
+        core.handle(started);
+        auto batch = CompanionEvent::annotation_completed_batch({"/tmp/crop.png"});
+        batch.generation = 3;
+        core.handle(batch);
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("what is this"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 1 &&
+                    send->attachments[0] == "/tmp/crop.png",
+                "hidden marked submit: attachment rides the send");
+        require_state(core, CompanionState::Thinking, "hidden marked submit: thinking");
+    }
+    {
+        BehaviourCore core = visible_core();
+        core.handle(CompanionEvent::user_closed_widget());
+        auto started = CompanionEvent::annotation_mark_started();
+        started.generation = 5;
+        core.handle(started);
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("hold on"));
+        require(has(effects, EffectKind::SendHeldStatus), "hidden active-mark submit: held status");
+        require_state(core, CompanionState::IdleVisible, "hidden active-mark submit: visible held");
+    }
+}
+
 void test_quiet_handshake_no_reply_then_exit_nudge() {
     BehaviourCore core;
     const std::string hidden_token = quiet_held_core(core);
@@ -1026,7 +1068,7 @@ void test_annotation_batch_and_generation() {
     // resurrect discarded marks).
     {
         BehaviourCore core = listening_core();
-        auto started = mark_started();
+        auto started = CompanionEvent::annotation_mark_started();
         started.generation = 5;
         core.handle(started);
         core.handle(CompanionEvent::speech_final("explain this"));
@@ -1039,7 +1081,7 @@ void test_annotation_batch_and_generation() {
     // cancel then flushes with the kept subset.
     {
         BehaviourCore core = listening_core();
-        auto started = mark_started();
+        auto started = CompanionEvent::annotation_mark_started();
         started.generation = 5;
         core.handle(started);
         core.handle(CompanionEvent::speech_final("explain this"));
@@ -1065,7 +1107,7 @@ void test_annotation_batch_and_generation() {
     // Post-hold re-mark completion acknowledges: flushes with the subset.
     {
         BehaviourCore core = listening_core();
-        auto started = mark_started();
+        auto started = CompanionEvent::annotation_mark_started();
         started.generation = 5;
         core.handle(started);
         core.handle(CompanionEvent::speech_final("explain this"));
@@ -1094,7 +1136,7 @@ void test_annotation_batch_and_generation() {
     // Cap drop with no held text: no "Sent" status, no SendPrompt.
     {
         BehaviourCore core = listening_core();
-        auto started = mark_started();
+        auto started = CompanionEvent::annotation_mark_started();
         started.generation = 5;
         core.handle(started);
         std::vector<std::string> many;
@@ -1120,7 +1162,7 @@ void test_annotation_batch_and_generation() {
     // Cap drop ack while Thinking: extras noticed, never "Sent".
     {
         BehaviourCore core = thinking_core();
-        auto started = mark_started();
+        auto started = CompanionEvent::annotation_mark_started();
         started.generation = 5;
         core.handle(started);
         std::vector<std::string> many;
@@ -1165,7 +1207,7 @@ void test_annotation_batch_and_generation() {
     // Completion after close (annotation state cleared) is dropped.
     {
         BehaviourCore core = visible_core();
-        auto started = mark_started();
+        auto started = CompanionEvent::annotation_mark_started();
         started.generation = 3;
         core.handle(started);
         core.handle(CompanionEvent::user_closed_widget());
@@ -1182,6 +1224,7 @@ int main() {
     test_enable_gateway_lifecycle();
     test_open_close_and_text_turn();
     test_reply_arrives_while_widget_closed();
+    test_hidden_submit_is_implicit_open();
     test_quiet_handshake_no_reply_then_exit_nudge();
     test_quiet_handshake_urgent_round1_surfaces_on_exit();
     test_quiet_cancellation_race();

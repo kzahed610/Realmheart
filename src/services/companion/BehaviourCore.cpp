@@ -972,6 +972,30 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 Effect show;
                 show.kind = EffectKind::ShowWidget;
                 effects.push_back(std::move(show));
+            } else if (event.kind == CompanionEvent::Kind::PromptSubmitRequested) {
+                // The entry is only typable while the surface is shown, so
+                // a submit here means surface/core state desynced (e.g.
+                // standalone launch, annotation focus churn). Treat it as
+                // an implicit open instead of silently dropping the user's
+                // text (verified live 2026-12-09: marked captures lost).
+                if (trim_copy(event.text).empty()) {
+                    break;
+                }
+                state_ = CompanionState::IdleVisible;
+                Effect show;
+                show.kind = EffectKind::ShowWidget;
+                effects.push_back(std::move(show));
+                if (annotation_active_) {
+                    held_text_ = event.text;
+                    has_held_text_ = true;
+                    Effect status;
+                    status.kind = EffectKind::SendHeldStatus;
+                    status.text = "Waiting for you to mark before thinking";
+                    effects.push_back(std::move(status));
+                } else {
+                    send_now(effects, event.text);
+                    state_ = CompanionState::Thinking;
+                }
             } else if (event.kind == CompanionEvent::Kind::WakeWordDetected && !quiet_active_) {
                 enter_listening(effects, true);
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {

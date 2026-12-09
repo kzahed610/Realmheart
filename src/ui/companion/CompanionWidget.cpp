@@ -591,8 +591,8 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 break;
             case EffectKind::SendPrompt: {
                 if (voice_debug_enabled()) {
-                    g_message("voice-debug: SendPrompt effect token=%s text=%s",
-                              effect.token.c_str(), effect.text.c_str());
+                    g_message("voice-debug: SendPrompt effect token=%s text=%s attachments=%zu",
+                              effect.token.c_str(), effect.text.c_str(), effect.attachments.size());
                 }
                 // Echo only core-accepted prompts (including annotation-held
                 // flushes): the core emits SendPrompt only when it sends.
@@ -983,6 +983,10 @@ void CompanionController::begin_manual_capture() {
                 fire_core(cancelled);
                 return;
             }
+            if (voice_debug_enabled()) {
+                g_message("voice-debug: manual selection rect %dx%d+%d+%d -> capture",
+                          width, height, x, y);
+            }
             const int scale = monitor_scale_factor();
             services::companion::CaptureServiceRequest request;
             request.connector = monitor_connector();
@@ -1023,6 +1027,12 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
             ::unlink(outcome.image_path.c_str());
         }
         return;
+    }
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: finish capture ok=%d path=%s err=%s gen=%llu cur=%llu",
+                  outcome.ok ? 1 : 0, outcome.image_path.c_str(), outcome.error.c_str(),
+                  static_cast<unsigned long long>(generation),
+                  static_cast<unsigned long long>(annotation_gen_));
     }
     if (outcome.ok && !outcome.image_path.empty()) {
         auto completed = services::companion::CompanionEvent::annotation_completed_batch(
@@ -2323,6 +2333,10 @@ void CompanionController::submit_entry_text() {
         return;
     }
     const bool dormant = core_.state() == services::companion::CompanionState::Dormant;
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: submit_entry state=%d text=%s",
+                  static_cast<int>(core_.state()), text.c_str());
+    }
     gtk_editable_set_text(GTK_EDITABLE(entry_), "");
     const auto effects = fire_core(services::companion::CompanionEvent::prompt_submit_requested(text));
     const bool accepted = std::any_of(effects.begin(), effects.end(), [](const services::companion::Effect& effect) {
