@@ -609,6 +609,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::StartListening:
                 if (voice_phase_ != VoicePhase::Listening) {
                     voice_phase_ = VoicePhase::Listening;
+                    ++stt_generation_;
                     vad_.reset();
                     utterance_text_.clear();
                     utterance_finalizing_ = false;
@@ -627,6 +628,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 break;
             case EffectKind::StopListening:
                 stop_tts_playback();
+                ++stt_generation_; // in-flight STT results are now stale
                 vad_.reset();
                 utterance_text_.clear();
                 utterance_finalizing_ = false;
@@ -1561,6 +1563,7 @@ void CompanionController::on_wake_spotted() {
         return;
     }
     voice_phase_ = VoicePhase::Listening;
+    ++stt_generation_;
     vad_.reset();
     utterance_text_.clear();
     utterance_finalizing_ = false;
@@ -1685,10 +1688,25 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
         }
         case VoicePhase::Speaking: {
             // Barge-in watch: segments are transcribed; the core acts only
-            // on reflexes (mute/new-session) during playback.
+            // on reflexes (mute/new-session) during playback. Forced flush
+            // keeps segments flowing under continuous TTS so an interrupting
+            // "mute" is transcribed within ~1.5s instead of waiting for a
+            // pause in playback.
             auto segments = vad_.feed(samples, count);
             for (auto& segment : segments) {
+                speech_ms_since_flush_ = 0;
                 enqueue_stt_job(std::move(segment.samples), false, true);
+            }
+            if (vad_.in_speech()) {
+                speech_ms_since_flush_ += static_cast<int>(count) / 16;
+                if (speech_ms_since_flush_ >= 1500) {
+                    speech_ms_since_flush_ = 0;
+                    if (auto forced = vad_.flush(); forced.has_value()) {
+                        enqueue_stt_job(std::move(forced->samples), false, true);
+                    }
+                }
+            } else {
+                speech_ms_since_flush_ = 0;
             }
             return;
         }
@@ -1703,7 +1721,7 @@ void CompanionController::enqueue_stt_job(std::vector<std::int16_t> pcm, bool fi
     if (pcm.empty()) {
         return;
     }
-    stt_queue_.push_back(SttJob{std::move(pcm), final_job, barge});
+    stt_queue_.push_back(SttJob{std::move(pcm), final_job, barge, stt_generation_});
     pump_stt_queue();
 }
 
@@ -1722,6 +1740,7 @@ void CompanionController::pump_stt_queue() {
         result.kind = VoiceResult::Kind::SttDone;
         result.final_job = job.final_job;
         result.barge = job.barge;
+        result.stt_generation = job.stt_generation;
         const std::string wav_path = voice_temp_wav_path("stt");
         if (!write_wav16k(wav_path, job.pcm)) {
             result.text = "cannot write temp wav for STT";
@@ -1778,10 +1797,29 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
     using namespace services::companion;
     if (result.kind == VoiceResult::Kind::SttDone) {
         stt_busy_ = false;
+        if (result.stt_generation != stt_generation_) {
+            // Session boundary crossed (mute/wake/stop) while this job was
+            // in flight: drop the transcript entirely, keep the pump fed.
+            if (voice_debug_enabled()) {
+                g_message("voice-debug: STT dropped (stale generation)");
+            }
+            pump_stt_queue();
+            return;
+        }
         if (result.barge) {
-            if (voice_phase_ == VoicePhase::Speaking && result.ok &&
-                !result.text.empty()) {
-                fire_core(CompanionEvent::speech_final(result.text));
+            // Barge-in: act immediately on exact reflex matches. Playback
+            // may have ended while the job was in flight, so Listening is
+            // accepted too — the core ignores finals it cannot use.
+            if ((voice_phase_ == VoicePhase::Speaking ||
+                 voice_phase_ == VoicePhase::Listening) &&
+                result.ok && !result.text.empty()) {
+                const ReflexMatcher matcher(voice_config().wake.phrase);
+                const ReflexAction action = matcher.match(result.text);
+                if (action == ReflexAction::Mute || action == ReflexAction::NewSession) {
+                    ++stt_generation_; // halt STT now; core exits voice too
+                    fire_core(CompanionEvent::speech_final(result.text));
+                    return;
+                }
             }
         } else if (voice_phase_ == VoicePhase::Listening) {
             if (result.ok) {

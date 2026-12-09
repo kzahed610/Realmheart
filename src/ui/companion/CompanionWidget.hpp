@@ -218,7 +218,8 @@ public:
         bool barge = false;
         std::size_t chunk_index = 0;
         std::string wav_path;
-        std::uint64_t generation = 0;
+        std::uint64_t generation = 0;    // TTS chunk generation
+        std::uint64_t stt_generation = 0; // STT session generation
     };
     struct MarshaledVoiceCall {
         guint source_id = 0;
@@ -274,9 +275,14 @@ private:
         std::vector<std::int16_t> pcm;
         bool final_job = false;
         bool barge = false;
+        std::uint64_t stt_generation = 0;
     };
     std::deque<SttJob> stt_queue_;
     bool stt_busy_ = false;
+    // Incremented at every STT session boundary (wake, start/stop
+    // listening): results stamped with an older generation are dropped,
+    // so "mute" halts STT completely, in-flight jobs included.
+    std::uint64_t stt_generation_ = 0;
     std::string pending_context_trace_;
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;
