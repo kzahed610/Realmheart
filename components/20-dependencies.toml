@@ -1130,3 +1130,31 @@ component_id = "session"
 [capabilities.probe]
 kind = "executable"
 executable = "dbus-update-activation-environment"
+
+[[external_dependencies]]
+id = "dep.runtime.hermes"
+name = "Hermes Agent binary"
+reason = "Required by Realmheart capability runtime.hermes"
+
+[[capabilities]]
+id = "runtime.hermes"
+dependency_id = "dep.runtime.hermes"
+display_name = "Hermes Agent binary"
+requirement = "component"
+lifecycle = ["install", "runtime"]
+component_id = "hermes-companion"
+[capabilities.probe]
+kind = "executable"
+executable = "hermes"
+
+[[capabilities]]
+id = "runtime.tesseract.companion"
+dependency_id = "dep.runtime.tesseract"
+display_name = "Tesseract OCR engine (companion capture)"
+requirement = "component"
+lifecycle = ["runtime"]
+component_id = "hermes-companion"
+[capabilities.probe]
+kind = "executable"
+executable = "tesseract"
+version_argv = ["--version"]

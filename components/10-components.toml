@@ -276,3 +276,15 @@ description = "Release/native verification tooling used during install verificat
 [[components.realmheart_dependencies]]
 id = "realmheart-core"
 required = true
+
+[[components]]
+id = "hermes-companion"
+name = "Hermes Companion Widget"
+component_version = "release"
+category = "optional"
+stage = "integration"
+description = "Desktop companion surface for a locally installed Hermes Agent: pinned-session bridge, voice (wake/STT/TTS), capture gate with OCR, proactive cards and panels. Requires the Hermes binary and a running gateway; plugin auto-setup runs at install time when Hermes is present and is skipped honestly when it is not."
+requires_installer_binding = true
+[[components.realmheart_dependencies]]
+id = "realmheart-core"
+required = true
