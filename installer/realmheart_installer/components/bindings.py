@@ -1,6 +1,8 @@
 """Installer-only behavior registry keyed by shared stable component IDs."""
 from __future__ import annotations
 
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -71,6 +73,81 @@ def _phase12_binding(component_id: str) -> InstallerComponentBinding:
     return InstallerComponentBinding(component_id, install, rollback=rollback)
 
 
+def _run_hermes_plugin_command(hermes: str, verb: str) -> tuple[bool, str]:
+    """Bounded best-effort `hermes plugins <verb> realmheart-companion`.
+
+    Returns (ok, detail). Never raises: the companion plugin files are
+    already installed by the generic engine at this point, so an enable
+    failure degrades to a recorded warning, not an install failure.
+    """
+    try:
+        completed = subprocess.run(
+            [hermes, "plugins", verb, "realmheart-companion"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"hermes plugins {verb} could not run: {exc}"
+    output = (completed.stdout or "") + (completed.stderr or "")
+    detail = output.strip()[-512:]
+    if completed.returncode != 0:
+        return False, detail or f"hermes plugins {verb} exited {completed.returncode}"
+    return True, detail
+
+
+def _companion_binding() -> InstallerComponentBinding:
+    """hermes-companion: generic artifact install + plugin enable step.
+
+    The generic Phase-12 engine copies the plugin files into
+    ~/.hermes/plugins/realmheart-companion (OWNED_FILE actions). The
+    enable step then registers the plugin with Hermes when its binary
+    is present; without Hermes the component still installs honestly
+    and records a warning (Phase 7 staged-install exit criterion).
+    No gateway restart is performed here — enable output noting a
+    restart requirement is surfaced as a warning for the user.
+    """
+
+    def install(context: Any) -> ComponentResult:
+        from .handlers import ComponentHandlerContext, install_component
+        if not isinstance(context, ComponentHandlerContext):
+            raise TypeError("hermes-companion requires a Phase-12 ComponentHandlerContext")
+        if context.spec.component.id != "hermes-companion":
+            raise ValueError(
+                f"installer binding for hermes-companion received context for {context.spec.component.id}"
+            )
+        result = install_component(context)
+        hermes = shutil.which("hermes")
+        if hermes is None:
+            result.warnings += (
+                "Hermes binary not found: companion plugin files were installed "
+                "but the plugin was not enabled. Install Hermes, then run "
+                "'hermes plugins enable realmheart-companion'.",
+            )
+            return result
+        ok, detail = _run_hermes_plugin_command(hermes, "enable")
+        if not ok:
+            result.warnings += (
+                f"companion plugin files installed but 'hermes plugins enable' "
+                f"failed: {detail}",
+            )
+        elif "restart" in detail.lower():
+            result.warnings += (
+                "companion plugin enabled; Hermes reports a gateway restart "
+                "may be required before its tools load in new sessions.",
+            )
+        return result
+
+    def rollback(context: Any, result: ComponentResult) -> HandlerStepResult:
+        from .handlers import ComponentHandlerContext, rollback_component
+        if not isinstance(context, ComponentHandlerContext):
+            raise TypeError("hermes-companion requires a Phase-12 ComponentHandlerContext")
+        hermes = shutil.which("hermes")
+        if hermes is not None:
+            _run_hermes_plugin_command(hermes, "disable")  # best-effort
+        return rollback_component(context, result)
+
+    return InstallerComponentBinding("hermes-companion", install, rollback=rollback)
+
+
 def default_installer_bindings() -> InstallerBindingRegistry:
     """Return custom behavior bindings required by the current manifest.
 
@@ -84,4 +161,5 @@ def default_installer_bindings() -> InstallerBindingRegistry:
         _phase12_binding("hypr-integration"),
         _phase12_binding("lockscreen-auth"),
         _phase12_binding("terminal"),
+        _companion_binding(),
     ))

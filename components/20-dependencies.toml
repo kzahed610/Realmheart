@@ -1140,7 +1140,7 @@ reason = "Required by Realmheart capability runtime.hermes"
 id = "runtime.hermes"
 dependency_id = "dep.runtime.hermes"
 display_name = "Hermes Agent binary"
-requirement = "component"
+requirement = "soft"
 lifecycle = ["install", "runtime"]
 component_id = "hermes-companion"
 [capabilities.probe]
