@@ -9,6 +9,7 @@
 #include <gtk4-layer-shell/gtk4-layer-shell.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <fcntl.h>
@@ -151,6 +152,29 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     return std::string(g_get_tmp_dir()) + "/realmheart-companion-" + kind + "-" +
            std::to_string(static_cast<long long>(::getpid())) + "-" +
            std::to_string(n) + ".wav";
+}
+
+[[nodiscard]] bool contains_word(std::string_view text, std::string_view word) {
+    // ASCII case-insensitive whole-word search over alnum-delimited tokens.
+    std::string needle(word);
+    for (char& c : needle) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    std::string token;
+    auto flush_token = [&]() {
+        const bool hit = token == needle;
+        token.clear();
+        return hit;
+    };
+    for (const char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (std::isalnum(c)) {
+            token += static_cast<char>(std::tolower(c));
+        } else if (!token.empty() && flush_token()) {
+            return true;
+        }
+    }
+    return !token.empty() && token == needle;
 }
 
 [[nodiscard]] bool voice_debug_enabled() {
@@ -1699,7 +1723,7 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
             }
             if (vad_.in_speech()) {
                 speech_ms_since_flush_ += static_cast<int>(count) / 16;
-                if (speech_ms_since_flush_ >= 1500) {
+                if (speech_ms_since_flush_ >= 1000) {
                     speech_ms_since_flush_ = 0;
                     if (auto forced = vad_.flush(); forced.has_value()) {
                         enqueue_stt_job(std::move(forced->samples), false, true);
@@ -1807,17 +1831,28 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
             return;
         }
         if (result.barge) {
-            // Barge-in: act immediately on exact reflex matches. Playback
-            // may have ended while the job was in flight, so Listening is
+            // Barge-in: act immediately on reflex matches. Playback may
+            // have ended while the job was in flight, so Listening is
             // accepted too — the core ignores finals it cannot use.
+            // "Mute" uses word-boundary containment here (not whole-
+            // utterance equality): under TTS bleed the transcript is
+            // rarely exactly "mute", and a spoken interrupt must land.
             if ((voice_phase_ == VoicePhase::Speaking ||
                  voice_phase_ == VoicePhase::Listening) &&
                 result.ok && !result.text.empty()) {
                 const ReflexMatcher matcher(voice_config().wake.phrase);
                 const ReflexAction action = matcher.match(result.text);
-                if (action == ReflexAction::Mute || action == ReflexAction::NewSession) {
+                const bool mute_word = contains_word(result.text, "mute");
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: barge text=%s action=%d mute_word=%d",
+                              result.text.c_str(), static_cast<int>(action),
+                              mute_word ? 1 : 0);
+                }
+                if (mute_word || action == ReflexAction::Mute ||
+                    action == ReflexAction::NewSession) {
                     ++stt_generation_; // halt STT now; core exits voice too
-                    fire_core(CompanionEvent::speech_final(result.text));
+                    fire_core(CompanionEvent::speech_final(
+                        action == ReflexAction::None ? std::string("mute") : result.text));
                     return;
                 }
             }
