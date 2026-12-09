@@ -502,8 +502,9 @@ void test_submit_stream_and_complete() {
 
     const auto submit = rig.gateway->find("prompt.submit");
     require(submit.has_value() && submit->params.find("submission_id") != nullptr &&
-                submit->params.find("submission_id")->as_string() == "turn-1",
-            "core token sent as submission_id");
+                submit->params.find("submission_id")->as_string().starts_with("turn-1#") &&
+                submit->params.find("submission_id")->as_string().size() > 8,
+            "core token sent as submission_id with per-instance suffix");
     require(submit.has_value() && submit->params.find("session_id") != nullptr &&
                 submit->params.find("session_id")->as_string() == "local-fake-session-1",
             "submit targets the bound session");

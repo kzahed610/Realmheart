@@ -9,15 +9,9 @@
 namespace realmheart::services::companion {
 namespace {
 
-constexpr const char* kWakeUrl =
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
-    "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
-constexpr const char* kWakeSha256 =
-    "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a";
-constexpr const char* kWakeDirName = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
-
 // parakeet.cpp v0.5.0 release binaries (mudler/parakeet.cpp) — the runtime
-// paired with the mudler GGUF conversions below.
+// paired with the mudler GGUF conversions below. The same pulled stack
+// serves STT (parakeet-cli) and wake spotting (parakeet-server windows).
 constexpr const char* kSttRuntimeUrlX64 =
     "https://github.com/mudler/parakeet.cpp/releases/download/v0.5.0/"
     "parakeet-v0.5.0-bin-linux-vulkan-x64.tar.gz";
@@ -227,83 +221,23 @@ VoiceExtractor default_voice_extractor(const std::atomic<bool>* cancelled) {
     };
 }
 
-bool wake_model_ready_at(const std::filesystem::path& model_dir) {
-    if (!probe_file(model_dir / "tokens.txt", 16) ||
-        !probe_file(model_dir / "keywords.txt", 16) ||
-        !probe_file(model_dir / "bpe.model", 1024)) {
-        return false;
-    }
-    std::error_code ec;
-    if (!std::filesystem::is_directory(model_dir, ec)) {
-        return false;
-    }
-    bool encoder = false;
-    bool decoder = false;
-    bool joiner = false;
-    for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
-        const std::string name = entry.path().filename().string();
-        const bool onnx = name.size() > 5 && name.compare(name.size() - 5, 5, ".onnx") == 0;
-        if (!onnx) {
-            continue;
-        }
-        if (name.rfind("encoder", 0) == 0 && probe_file(entry.path(), 1024 * 1024)) {
-            encoder = true;
-        } else if (name.rfind("decoder", 0) == 0 && probe_file(entry.path(), 64 * 1024)) {
-            decoder = true;
-        } else if (name.rfind("joiner", 0) == 0 && probe_file(entry.path(), 64 * 1024)) {
-            joiner = true;
+[[nodiscard]] std::string expand_home_path(const std::string& value) {
+    if (value.rfind("~/", 0) == 0) {
+        if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+            return std::string(home) + value.substr(1);
         }
     }
-    return encoder && decoder && joiner;
+    return value;
 }
 
-bool wake_model_ready(const std::filesystem::path& models_dir) {
-    return wake_model_ready_at(models_dir / kWakeDirName);
-}
-
-VoiceSetupResult pull_wake_model(const std::filesystem::path& models_dir,
-                                 VoiceFetcher fetcher, VoiceExtractor extractor,
-                                 const std::atomic<bool>* cancelled) {
-    if (!fetcher) {
-        fetcher = default_voice_fetcher(cancelled);
+std::optional<std::filesystem::path> spotter_server(const VoiceConfig& config) {
+    const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);
+    const std::filesystem::path model(expand_home_path(stt.local_model_path));
+    if (!probe_file(model, 1024 * 1024)) {
+        return std::nullopt;
     }
-    if (!extractor) {
-        extractor = default_voice_extractor(cancelled);
-    }
-    if (wake_model_ready(models_dir)) {
-        return setup_ok("wake", "sherpa-onnx KWS model already present",
-                        models_dir / kWakeDirName);
-    }
-    if (cancelled_now(cancelled)) {
-        return setup_cancelled("wake");
-    }
-    const std::filesystem::path archive = models_dir / "wake-model.tar.bz2";
-    std::string error;
-    if (!fetch_verified(kWakeUrl, archive, kWakeSha256, 64ull * 1024 * 1024, 600, fetcher,
-                        cancelled, error)) {
-        return setup_error("wake", error);
-    }
-    if (cancelled_now(cancelled)) {
-        std::error_code ec;
-        std::filesystem::remove(archive, ec);
-        return setup_cancelled("wake");
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(models_dir, ec);
-    if (ec) {
-        return setup_error("wake", "cannot create wake models dir");
-    }
-    if (!extractor(archive.string(), models_dir.string(), error)) {
-        std::filesystem::remove(archive, ec);
-        return setup_error("wake", error);
-    }
-    std::filesystem::remove(archive, ec);
-    if (!wake_model_ready(models_dir)) {
-        return setup_error("wake",
-                           "extracted archive does not contain the expected KWS model files");
-    }
-    return setup_ok("wake", "sherpa-onnx KWS model installed (16.8 MB, sha256 verified)",
-                    models_dir / kWakeDirName);
+    return find_named_executable(
+        companion_voice_models_dir(VoiceEngineKind::Stt) / "stt-runtime", "parakeet-server");
 }
 
 VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
@@ -414,25 +348,13 @@ VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
                               const std::atomic<bool>* cancelled) {
     switch (kind) {
         case VoiceEngineKind::Wake: {
-            if (!fetcher) {
-                fetcher = default_voice_fetcher(cancelled);
-            }
-            if (!extractor) {
-                extractor = default_voice_extractor(cancelled);
-            }
-            const VoiceEngineConfig& wake = config.for_kind(VoiceEngineKind::Wake);
-            const std::filesystem::path configured(wake.local_model_path);
-            if (!configured.empty() &&
-                configured.filename() == kWakeDirName &&
-                wake_model_ready_at(configured)) {
-                return setup_ok("wake", "sherpa-onnx KWS model already present (configured path)",
-                                configured);
-            }
-            const std::filesystem::path parent =
-                !configured.empty() && configured.filename() == kWakeDirName
-                    ? configured.parent_path()
-                    : companion_voice_models_dir(VoiceEngineKind::Wake);
-            return pull_wake_model(parent, std::move(fetcher), std::move(extractor), cancelled);
+            // The spotter verifies wake phrases with the Parakeet server
+            // from the STT stack; wake setup therefore ensures that stack
+            // (the KWS-model pull was evaluated and rejected on recall).
+            const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);
+            return pull_stt_stack(companion_voice_models_dir(VoiceEngineKind::Stt),
+                                  std::move(fetcher), std::move(extractor), cancelled,
+                                  stt.local_model_path);
         }
         case VoiceEngineKind::Stt: {
             const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);

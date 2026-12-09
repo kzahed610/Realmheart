@@ -15,8 +15,10 @@ extern char** environ;
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <thread>
 #include <utility>
 
@@ -172,7 +174,15 @@ std::string json_string_field(const JsonValue& object, const char* key) {
 } // namespace
 
 SessionBridge::SessionBridge(BridgeConfig config, EventCallback callback)
-    : config_(std::move(config)), callback_(std::move(callback)) {}
+    : config_(std::move(config)), callback_(std::move(callback)) {
+    std::random_device device;
+    std::mt19937_64 rng((static_cast<std::uint64_t>(device()) << 32) ^ device() ^
+                        static_cast<std::uint64_t>(::getpid()));
+    char buffer[17];
+    std::snprintf(buffer, sizeof(buffer), "%016llx",
+                  static_cast<unsigned long long>(rng()));
+    submission_suffix_ = buffer;
+}
 
 SessionBridge::~SessionBridge() { disconnect(); }
 
@@ -953,7 +963,7 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
     params.emplace_back("text", JsonValue(text));
-    params.emplace_back("submission_id", JsonValue(core_token));
+    params.emplace_back("submission_id", JsonValue(core_token + "#" + submission_suffix_));
     if (!api_text.empty()) {
         params.emplace_back("api_text", JsonValue(api_text));
     }

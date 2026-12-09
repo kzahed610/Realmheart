@@ -102,8 +102,12 @@ public:
         std::string error;
     };
 
-    // submission_id sent to the gateway is the BehaviourCore turn token, so
-    // gateway events map back to core turns without a side table.
+    // submission_id sent to the gateway is the BehaviourCore turn token
+    // plus a per-instance suffix: core counters restart per widget
+    // instance, and the gateway dedupes on submission_id — a bare
+    // "turn-1" from a later instance collides with the earlier
+    // instance's admission (4001 admission_conflict, verified live).
+    // Gateway events map back via admission_id, never submission_id.
     SubmitOutcome submit_prompt(const std::string& core_token, const std::string& text,
                                 const std::string& api_text, bool hidden_display,
                                 const std::vector<std::pair<std::string, std::string>>& attachments);
@@ -158,6 +162,7 @@ private:
     bool flushing_events_ = false;
     std::deque<BridgeEvent> pending_events_;
     std::string session_id_;
+    std::string submission_suffix_;
     long long session_revision_ = 0;
     long long session_generation_ = 0;
     std::string outstanding_token_;

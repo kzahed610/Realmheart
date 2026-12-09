@@ -29,7 +29,8 @@ public:
     // exe-relative installed/dev layouts. Empty when not found.
     [[nodiscard]] static std::filesystem::path resolve_helper_path();
 
-    [[nodiscard]] bool start(const std::filesystem::path& model_dir,
+    [[nodiscard]] bool start(const std::filesystem::path& stt_model_path,
+                             const std::filesystem::path& server_bin,
                              const std::string& phrase, WakeCallback on_wake,
                              ReadyCallback on_ready, ErrorCallback on_error,
                              const std::filesystem::path& helper_override = {});

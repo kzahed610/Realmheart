@@ -56,38 +56,32 @@ int main() {
     std::error_code ec;
     fs::remove_all(root, ec);
 
-    // Wake: already-installed model short-circuits.
+    // Wake spotter readiness: STT model file + executable parakeet-server
+    // under the (env-remapped) XDG STT models dir.
     {
-        const fs::path models = root / "wake";
-        const fs::path dir =
-            models / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
-        touch(dir / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-              std::string(2 * 1024 * 1024, 'e'));
-        touch(dir / "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-              std::string(128 * 1024, 'd'));
-        touch(dir / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-              std::string(128 * 1024, 'j'));
-        touch(dir / "bpe.model", std::string(4096, 'b'));
-        touch(dir / "tokens.txt", "tokens-list-here");
-        touch(dir / "keywords.txt", "keywords-list");
-        require(wake_model_ready(models), "wake ready probe true");
-        const auto result = pull_wake_model(models, writing_fetcher("unused"), {});
-        require(result.ok, "wake pull short-circuits when present");
+        VoiceConfig config;
+        const fs::path xdg = root / "xdg";
+        const fs::path stt_dir = xdg / "realmheart/companion/voice-models/stt";
+        const fs::path gguf = stt_dir / "tdt_ctc-110m-q8_0.gguf";
+        touch(gguf, std::string(2 * 1024 * 1024, 'g'));
+        config.stt.local_model_path = gguf.string();
+        ::setenv("XDG_STATE_HOME", xdg.c_str(), 1);
+        require(!spotter_server(config).has_value(), "spotter missing without server binary");
+        const fs::path server = stt_dir / "stt-runtime/bin/parakeet-server";
+        touch(server, "not executable yet");
+        require(!spotter_server(config).has_value(), "spotter missing without exec bit");
+        touch_executable(server);
+        require(spotter_server(config).has_value(), "spotter ready with server + model");
+        ::unsetenv("XDG_STATE_HOME");
     }
-    // Wake: fetcher failure is a structured error, no partial archive kept.
+    // Wake setup delegates to the STT stack pull; fetch failure is structured.
     {
         const fs::path models = root / "wake-fail";
-        const auto result = pull_wake_model(models, writing_fetcher("", false), {});
+        const auto result = pull_stt_stack(models, writing_fetcher("", false), {});
         require(!result.ok && result.error.find("network unreachable") != std::string::npos,
-                "wake fetch failure structured");
-        require(!fs::exists(models / "wake-model.tar.bz2.part"), "wake failure cleans part file");
-    }
-    // Wake: digest mismatch rejected.
-    {
-        const fs::path models = root / "wake-bad";
-        const auto result = pull_wake_model(models, writing_fetcher("garbage-bytes"), {});
-        require(!result.ok && result.error.find("sha256 mismatch") != std::string::npos,
-                "wake digest mismatch rejected: " + result.error);
+                "wake/stt fetch failure structured");
+        require(!fs::exists(models / "stt-runtime.tar.gz.part"),
+                "fetch failure cleans part file");
     }
     // STT: unverified runtime bytes are rejected (digest pinning).
     {

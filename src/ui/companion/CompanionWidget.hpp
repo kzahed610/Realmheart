@@ -222,7 +222,7 @@ public:
     };
     struct MarshaledVoiceCall {
         guint source_id = 0;
-        VoiceResult* data = nullptr;
+        void* data = nullptr; // VoiceMarshalHolder*
     };
     struct VoiceMarshalContext {
         std::mutex mutex;
@@ -266,6 +266,10 @@ private:
     services::companion::VadSegmenter vad_;
     std::string utterance_text_;
     bool utterance_finalizing_ = false;
+    int speech_ms_since_flush_ = 0;
+    int listening_ms_ = 0;
+    int last_loud_ms_ = 0;
+    int last_interim_ms_ = 0;
     struct SttJob {
         std::vector<std::int16_t> pcm;
         bool final_job = false;

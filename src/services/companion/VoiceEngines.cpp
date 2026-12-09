@@ -109,8 +109,10 @@ public:
         }
         const std::string trimmed = core::trim(result.output);
         EngineResult ok;
-        if (!trimmed.empty() && trimmed.front() == '{') {
-            const std::optional<std::string> text = extract_stt_text(trimmed);
+        const std::size_t json_start = trimmed.find('{');
+        if (json_start != std::string::npos) {
+            const std::optional<std::string> text =
+                extract_stt_text(trimmed.substr(json_start));
             if (!text.has_value()) {
                 return engine_error("stt: local engine JSON output has no transcript text");
             }
@@ -651,6 +653,7 @@ CommandRunner default_command_runner(int deadline_ms) {
         core::CommandOptions options;
         options.deadline = std::chrono::milliseconds(deadline_ms);
         options.max_output_bytes = 1024u * 1024u;
+        options.separate_stderr = true; // engine banners must not pollute stdout transcripts
         return core::run_capture(argv, options);
     };
 }

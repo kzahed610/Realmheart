@@ -179,7 +179,8 @@ std::filesystem::path WakeSpotter::resolve_helper_path() {
     return {};
 }
 
-bool WakeSpotter::start(const std::filesystem::path& model_dir, const std::string& phrase,
+bool WakeSpotter::start(const std::filesystem::path& stt_model_path,
+                        const std::filesystem::path& server_bin, const std::string& phrase,
                         WakeCallback on_wake, ReadyCallback on_ready, ErrorCallback on_error,
                         const std::filesystem::path& helper_override) {
     stop();
@@ -204,15 +205,16 @@ bool WakeSpotter::start(const std::filesystem::path& model_dir, const std::strin
         }
         return false;
     }
-    const std::string model_arg = model_dir.string();
+    const std::string model_arg = stt_model_path.string();
+    const std::string server_arg = server_bin.string();
     const std::string helper_arg = helper.string();
     GError* error = nullptr;
     GSubprocess* process = g_subprocess_new(
         static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
                                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                       G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-        &error, python, helper_arg.c_str(), "--model-dir", model_arg.c_str(), "--phrase",
-        phrase.c_str(), nullptr);
+        &error, python, helper_arg.c_str(), "--server-bin", server_arg.c_str(),
+        "--stt-model", model_arg.c_str(), "--phrase", phrase.c_str(), nullptr);
     g_free(python);
     if (process == nullptr) {
         const std::string message =
@@ -241,7 +243,9 @@ void WakeSpotter::feed(const std::int16_t* samples, std::size_t count) {
         return;
     }
     // Bound the queue: spotter input is lossy-tolerant, memory is not.
-    if (state_->write_queue.size() > 64) {
+    // Generous bound: the helper drains on a reader thread, so backlog
+    // here only absorbs transcribe stalls without tearing phrases.
+    if (state_->write_queue.size() > 512) {
         g_bytes_unref(state_->write_queue.front());
         state_->write_queue.pop_front();
     }

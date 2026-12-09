@@ -1,188 +1,247 @@
 #!/usr/bin/env python3
-"""Sherpa-ONNX keyword spotter helper for the Realmheart companion widget.
+"""Wake-phrase spotter helper for the Realmheart companion widget.
+
+Design note (2026-12-09): the sherpa zipformer-gigaspeech KWS model was
+evaluated first and rejected — on the target user's recorded attempts it
+caught at most 1 of 3-4 utterances at ANY boost/threshold (float or
+int8), while Parakeet ASR decoded every attempt accurately. This helper
+therefore verifies the wake phrase with sliding-window Parakeet
+transcription against the locally pulled parakeet-server (already part
+of the STT stack), trading a little CPU (~0.2s transcribe per 1s hop)
+for reliable recall.
 
 Protocol (all on stdout, line-buffered; stderr unused):
-  -> prints "READY" once the model is loaded
-  -> prints "WAKE" each time the configured phrase is spotted
-  -> prints "ERROR <message>" and exits 2 on setup failure
+  -> prints "READY" once the transcription server answers
+  -> prints "WAKE" when a window's transcript matches the phrase
+  -> prints "ERROR <message>" and exits 2 on failure
 
 Input: raw little-endian s16 PCM, 16000 Hz mono, on stdin, continuous.
-The parent (widget) owns the microphone; this helper only spots.
-
-The wake phrase is arbitrary text ("Hey Hermes"): it is encoded against
-the model's tokens.txt vocabulary by greedy longest-match, so no
-retraining or re-download is needed when the phrase changes.
+The parent (widget) owns the microphone; this helper only spots. It
+spawns parakeet-server as a child on 127.0.0.1 and terminates it on exit.
 """
 
 import argparse
 import array
+import io
+import json
+import re
+import subprocess
 import sys
-import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+import wave as wavlib
+from collections import deque
 from pathlib import Path
 
-
-def load_vocab(tokens_path: Path) -> set:
-    vocab = set()
-    for line in tokens_path.read_text(encoding="utf-8").splitlines():
-        parts = line.rsplit(None, 1)
-        if len(parts) == 2 and parts[0]:
-            vocab.add(parts[0])
-    return vocab
+SAMPLE_RATE = 16000
+WINDOW_S = 2.5
+HOP_S = 1.0
+COOLDOWN_S = 2.0
+SERVER_PORT = 18741
+SERVER_THREADS = "2"
 
 
-def encode_greedy(word: str, vocab: set, longest: bool = True) -> list:
-    text = "▁" + word
-    max_len = max((len(t) for t in vocab), default=1)
-    tokens = []
-    pos = 0
-    while pos < len(text):
-        hit = None
-        rng = (range(min(len(text), pos + max_len), pos, -1) if longest
-               else range(pos + 1, min(len(text), pos + max_len) + 1))
-        for end in rng:
-            candidate = text[pos:end]
-            if candidate in vocab:
-                hit = candidate
-                break
-        if hit is None:
-            raise ValueError(f"cannot tokenize {text[pos:]!r} with this vocabulary")
-        tokens.append(hit)
-        pos += len(hit)
-    return tokens
+def phrase_matchers(phrase: str):
+    """Return (target_tokens, greeting_tokens) matcher sets for a phrase.
 
-
-def encode_candidates(phrase: str, vocab: set, bpe_model) -> list:
-    """Candidate tokenizations for the phrase; any may fire the spotter.
-
-    Preference order: the model's own SentencePiece BPE (exact training
-    tokenization), greedy longest-match, greedy shortest-match. Word
-    boundaries (▁) are never merged across.
+    The last word is the distinctive target ("assistant"); earlier words are
+    greetings ("hey"). ASR variants of the target observed in practice
+    (hellum/halluman/luman) are included for the known default phrase.
     """
-    words = phrase.upper().split()
-    candidates = []
-    if bpe_model is not None:
-        try:
-            import sentencepiece as spm  # noqa: PLC0415
-
-            proc = spm.SentencePieceProcessor(model_file=str(bpe_model))
-            pieces = []
-            for word in words:
-                pieces.extend(proc.encode("▁" + word, out_type=str))
-            if pieces and all(p in vocab for p in pieces):
-                candidates.append(pieces)
-        except Exception:
-            pass
-    for longest in (True, False):
-        try:
-            tokens = []
-            for word in words:
-                tokens.extend(encode_greedy(word, vocab, longest))
-            if tokens and tokens not in candidates:
-                candidates.append(tokens)
-        except ValueError:
-            continue
-    if not candidates:
-        raise ValueError(
-            f"cannot tokenize phrase {phrase!r} with this model vocabulary"
-        )
-    return candidates
+    words = re.findall(r"[a-z]+", phrase.lower())
+    if not words:
+        return set(), set()
+    target = words[-1]
+    greetings = set(words[:-1]) | {"hello", "hi"}
+    targets = {target}
+    if target == "assistant":
+        targets |= {"hellum", "halluman", "luman"}
+    return targets, greetings
 
 
-def pick(model_dir: Path, stem: str) -> Path:
-    """Prefer full-precision weights; int8 quantization dulls KWS
-    sensitivity (Hermes' sherpa engine likewise excludes .int8 files)."""
-    plain = sorted(
-        p for p in model_dir.glob(f"{stem}*.onnx")
-        if ".int8." not in p.name and p.is_file()
+def window_matches(text: str, targets: set, greetings: set) -> bool:
+    toks = re.findall(r"[a-z]+", text.lower())
+    if not toks:
+        return False
+    has_target = any(t in targets for t in toks)
+    has_greeting = any(t in greetings for t in toks)
+    stem = next((w for w in targets if len(w) >= 4), "")
+    lumish = bool(stem) and any(t.startswith(stem[:3]) for t in toks)
+    return has_target and (has_greeting or toks[0] in targets) or (has_greeting and lumish)
+
+
+def wav_bytes(samples: array.array) -> bytes:
+    buf = io.BytesIO()
+    handle = wavlib.open(buf, "wb")
+    handle.setnchannels(1)
+    handle.setsampwidth(2)
+    handle.setframerate(SAMPLE_RATE)
+    handle.writeframes(samples.tobytes())
+    handle.close()
+    return buf.getvalue()
+
+
+def transcribe(server_port: int, samples: array.array) -> str:
+    body = wav_bytes(samples)
+    boundary = "----wake" + uuid.uuid4().hex
+    payload = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="window.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode() + body + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{server_port}/v1/audio/transcriptions",
+        data=payload,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
     )
-    if plain:
-        return plain[0]
-    quantized = sorted(p for p in model_dir.glob(f"{stem}*.int8.onnx") if p.is_file())
-    if quantized:
-        return quantized[0]
-    raise FileNotFoundError(f"no {stem}*.onnx in {model_dir}")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode()).get("text", "")
+
+
+def spawn_server(server_bin: str, model_path: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [server_bin, "--model", model_path, "--host", "127.0.0.1",
+         "--port", str(SERVER_PORT), "--threads", SERVER_THREADS],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def wait_ready(server: subprocess.Popen, deadline_s: float = 60.0) -> bool:
+    until = time.time() + deadline_s
+    while time.time() < until:
+        if server.poll() is not None:
+            return False
+        try:
+            transcribe(SERVER_PORT, array.array("h", [0] * 1600))
+            return True
+        except Exception:
+            time.sleep(0.4)
+    return False
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-dir", required=True, type=Path)
+    parser.add_argument("--server-bin", required=True)
+    parser.add_argument("--stt-model", required=True)
     parser.add_argument("--phrase", required=True)
-    parser.add_argument("--boost", type=float, default=2.2)
-    # Mirrors Hermes' sherpa sensitivity mapping (0.05 + 0.4 * 0.45 = 0.23),
-    # nudged lower because our capture path lacks their GUI gain staging.
-    parser.add_argument("--threshold", type=float, default=0.20)
     args = parser.parse_args()
 
-    try:
-        import sherpa_onnx  # noqa: PLC0415 - optional runtime dep, probed here
-    except ImportError as exc:
-        print(f"ERROR sherpa_onnx python module unavailable: {exc}", flush=True)
+    if not Path(args.server_bin).is_file():
+        print(f"ERROR parakeet-server not found: {args.server_bin}", flush=True)
+        return 2
+    if not Path(args.stt_model).is_file():
+        print(f"ERROR STT model not found: {args.stt_model}", flush=True)
         return 2
 
-    model_dir: Path = args.model_dir
-    try:
-        vocab = load_vocab(model_dir / "tokens.txt")
-        bpe_model = model_dir / "bpe.model"
-        candidates = encode_candidates(
-            args.phrase, vocab, bpe_model if bpe_model.is_file() else None
-        )
-        alias = "_".join(args.phrase.strip().split()) or "wake"
-        score_part = f" :{args.boost}" if args.boost != 1.0 else ""
-        keywords_text = "".join(
-            " ".join(tokens) + f"{score_part} #{args.threshold} @{alias}\n"
-            for tokens in candidates
-        )
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".txt", delete=False, encoding="utf-8"
-        ) as handle:
-            handle.write(keywords_text)
-            keywords_file = handle.name
-        spotter = sherpa_onnx.KeywordSpotter(
-            tokens=str(model_dir / "tokens.txt"),
-            encoder=str(pick(model_dir, "encoder")),
-            decoder=str(pick(model_dir, "decoder")),
-            joiner=str(pick(model_dir, "joiner")),
-            keywords_file=keywords_file,
-            num_threads=1,
-            keywords_score=args.boost,
-            keywords_threshold=args.threshold,
-        )
-    except Exception as exc:  # setup failures are reported, never raised silently
-        print(f"ERROR {exc}", flush=True)
+    targets, greetings = phrase_matchers(args.phrase)
+    if not targets:
+        print(f"ERROR unusable wake phrase: {args.phrase!r}", flush=True)
         return 2
 
-    print("READY", flush=True)
-    stream = spotter.create_stream()
-    stdin = sys.stdin.buffer
+    server = spawn_server(args.server_bin, args.stt_model)
     try:
-        while True:
-            chunk = stdin.read(6400 * 2)  # 0.4 s of s16 mono
-            if not chunk:
-                return 0
-            if len(chunk) % 2:
-                chunk = chunk[:-1]
-            samples = array.array("h")
-            samples.frombytes(chunk)
-            floats = array.array("f", (value / 32768.0 for value in samples))
-            stream.accept_waveform(16000, floats)
-            # NOTE: results must be polled after EVERY decode step in
-            # sherpa-onnx 1.13 — draining first and checking afterwards
-            # loses hits (verified against the model test wavs).
-            while spotter.is_ready(stream):
-                spotter.decode_stream(stream)
-                result = spotter.get_result(stream)
-                keyword = ""
-                if isinstance(result, str):
-                    keyword = result
-                elif result is not None:
-                    keyword = getattr(result, "keyword", "") or ""
-                if keyword:
-                    print("WAKE", flush=True)
-                    stream = spotter.create_stream()
+        if not wait_ready(server):
+            print("ERROR parakeet-server did not become ready", flush=True)
+            return 2
+        print("READY", flush=True)
+
+        # Reader thread keeps stdin draining into a sample ring while the
+        # main loop transcribes — otherwise transcribe latency backs up
+        # the pipe and the widget-side queue drops audio spans, tearing
+        # wake phrases apart (verified live 2026-12-09). Windows are
+        # scheduled by absolute sample index and the ring only evicts
+        # audio the main loop has already processed, so fast (file)
+        # input cannot skip windows either.
+        stdin = sys.stdin.buffer
+        ring: deque = deque()
+        ring_lock = threading.Lock()
+        state = {"total": 0, "eof": False, "processed_until": 0}
+        window_samples = int(WINDOW_S * SAMPLE_RATE)
+        hop_samples = int(HOP_S * SAMPLE_RATE)
+
+        def reader() -> None:
+            skipped = 0  # samples evicted from the ring front
+            while True:
+                chunk = stdin.read(3200 * 2)  # 0.2 s of s16 mono
+                if not chunk:
                     break
-    except Exception as exc:
-        print(f"ERROR spotter stream failed: {exc}", flush=True)
-        return 2
+                if len(chunk) % 2:
+                    chunk = chunk[:-1]
+                block = array.array("h")
+                block.frombytes(chunk)
+                with ring_lock:
+                    ring.append(block)
+                    state["total"] += len(block)
+                    frontier = max(0, state["processed_until"] - window_samples)
+                    while ring and skipped + len(ring[0]) <= frontier:
+                        skipped += len(ring.popleft())
+            state["eof"] = True
+
+        threading.Thread(target=reader, daemon=True).start()
+        next_window_end = hop_samples
+        cooldown_until_sample = 0
+
+        def ring_slice(start_idx: int, end_idx: int):
+            """Copy samples [start_idx, end_idx) out of the ring, or None."""
+            with ring_lock:
+                skipped = state["total"] - sum(len(b) for b in ring)
+                if start_idx < skipped:
+                    return None  # already evicted (should not happen)
+                out = array.array("h")
+                pos = skipped
+                for part in ring:
+                    part_end = pos + len(part)
+                    lo = max(start_idx, pos)
+                    hi = min(end_idx, part_end)
+                    if lo < hi:
+                        out.extend(part[lo - pos:hi - pos])
+                    pos = part_end
+                    if pos >= end_idx:
+                        break
+                return out if len(out) == end_idx - start_idx else None
+
+        while True:
+            with ring_lock:
+                total = state["total"]
+                eof = state["eof"]
+            if total < next_window_end:
+                if eof:
+                    return 0
+                time.sleep(0.05)
+                continue
+            window_end = next_window_end
+            next_window_end += hop_samples
+            if window_end < cooldown_until_sample:
+                with ring_lock:
+                    state["processed_until"] = window_end
+                continue
+            if server.poll() is not None:
+                print("ERROR parakeet-server exited unexpectedly", flush=True)
+                return 2
+            window = ring_slice(window_end - window_samples, window_end)
+            with ring_lock:
+                state["processed_until"] = window_end
+            if window is None:
+                continue
+            try:
+                text = transcribe(SERVER_PORT, window)
+            except Exception as exc:
+                print(f"ERROR transcription request failed: {exc}", flush=True)
+                return 2
+            if window_matches(text, targets, greetings):
+                print("WAKE", flush=True)
+                cooldown_until_sample = window_end + int(COOLDOWN_S * SAMPLE_RATE)
+    except BrokenPipeError:
+        return 0
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
 
 
 if __name__ == "__main__":

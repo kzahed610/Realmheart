@@ -171,6 +171,12 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     return {};
 }
 
+struct VoiceMarshalHolder {
+    std::shared_ptr<CompanionController::VoiceMarshalContext> ctx;
+    CompanionController* self = nullptr;
+    CompanionController::VoiceResult* heap = nullptr;
+};
+
 } // namespace
 
 struct CompanionController::TtsSession {
@@ -220,7 +226,9 @@ CompanionController::~CompanionController() {
         voice_ctx_->dead.store(true);
         for (auto& call : voice_ctx_->calls) {
             g_source_remove(call.source_id);
-            delete call.data;
+            auto* holder = static_cast<VoiceMarshalHolder*>(call.data);
+            delete holder->heap;
+            delete holder;
         }
         voice_ctx_->calls.clear();
     }
@@ -559,6 +567,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             case EffectKind::SendPrompt: {
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: SendPrompt effect token=%s text=%s",
+                              effect.token.c_str(), effect.text.c_str());
+                }
                 // Echo only core-accepted prompts (including annotation-held
                 // flushes): the core emits SendPrompt only when it sends.
                 // Dropped submits (e.g. while Thinking) never reach here.
@@ -600,6 +612,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     vad_.reset();
                     utterance_text_.clear();
                     utterance_finalizing_ = false;
+                    speech_ms_since_flush_ = 0;
+                    listening_ms_ = 0;
+                    last_loud_ms_ = 0;
+                    last_interim_ms_ = 0;
                     stt_queue_.clear();
                 }
                 if (!voice_expanded_) {
@@ -1440,16 +1456,6 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
 
 namespace {
 
-struct VoiceMarshalHolder {
-    std::shared_ptr<CompanionController::VoiceMarshalContext> ctx;
-    CompanionController* self = nullptr;
-    CompanionController::VoiceResult* heap = nullptr;
-};
-
-void destroy_voice_holder(gpointer data) {
-    delete static_cast<VoiceMarshalHolder*>(data);
-}
-
 struct TtsPlayerHolder {
     std::shared_ptr<CompanionController::TtsPlayerContext> ctx;
     CompanionController* self = nullptr;
@@ -1487,13 +1493,15 @@ void CompanionController::start_voice_spotting() {
     if (config.wake.backend != VoiceBackend::Local) {
         return; // cloud wake has no spotter in slice 2; status reports it
     }
-    const std::filesystem::path model_dir =
-        config.wake.local_model_path.empty()
-            ? companion_voice_models_dir(VoiceEngineKind::Wake) /
-                  "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-            : std::filesystem::path(config.wake.local_model_path);
-    if (!wake_model_ready_at(model_dir)) {
+    const auto server_bin = spotter_server(config);
+    if (!server_bin.has_value()) {
         return; // honest absence: voice_status reports not-ready
+    }
+    std::string stt_model = config.stt.local_model_path;
+    if (stt_model.rfind("~/", 0) == 0) {
+        if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+            stt_model = std::string(home) + stt_model.substr(1);
+        }
     }
     voice_phase_ = VoicePhase::Spotting;
     const bool captured = voice_capture_.start(
@@ -1512,7 +1520,8 @@ void CompanionController::start_voice_spotting() {
         return;
     }
     const bool spotting = wake_spotter_.start(
-        model_dir, config.wake.phrase.empty() ? "Hey Assistant" : config.wake.phrase,
+        std::filesystem::path(stt_model), *server_bin,
+        config.wake.phrase.empty() ? "Hey Assistant" : config.wake.phrase,
         [this]() { on_wake_spotted(); },
         []() {
             if (voice_debug_enabled()) {
@@ -1555,6 +1564,10 @@ void CompanionController::on_wake_spotted() {
     vad_.reset();
     utterance_text_.clear();
     utterance_finalizing_ = false;
+    speech_ms_since_flush_ = 0;
+    listening_ms_ = 0;
+    last_loud_ms_ = 0;
+    last_interim_ms_ = 0;
     fire_core(services::companion::CompanionEvent::wake_word_detected());
 }
 
@@ -1627,19 +1640,45 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
                 }
             }
             for (auto& segment : segments) {
+                speech_ms_since_flush_ = 0;
                 if (voice_debug_enabled()) {
                     g_message("voice-debug: segment %zu samples -> STT", segment.samples.size());
                 }
                 enqueue_stt_job(std::move(segment.samples), false, false);
             }
-            if (!utterance_finalizing_ && vad_.has_speech() && !vad_.in_speech() &&
-                vad_.trailing_silence_ms() >= 1000) {
+            // Forced interim flush: continuous speech may never dip through
+            // the hangover; flushing every ~2.5s keeps interims flowing
+            // (which re-arm the core listen timer) and bounds latency.
+            if (vad_.in_speech()) {
+                speech_ms_since_flush_ += static_cast<int>(count) / 16;
+                if (speech_ms_since_flush_ >= 2500) {
+                    speech_ms_since_flush_ = 0;
+                    if (auto forced = vad_.flush(); forced.has_value()) {
+                        if (voice_debug_enabled()) {
+                            g_message("voice-debug: forced flush %zu samples -> STT",
+                                      forced->samples.size());
+                        }
+                        enqueue_stt_job(std::move(forced->samples), false, false);
+                    }
+                }
+            } else {
+                speech_ms_since_flush_ = 0;
+            }
+            // Level-based endpoint: 1s below clear-speech level after the
+            // last loud frame, or 2.5s after the last non-empty interim —
+            // independent of VAD segment state (room noise re-triggering
+            // onset must not strand a finished utterance).
+            listening_ms_ += static_cast<int>(count) / 16;
+            if (vad_.last_rms() >= 0.07) {
+                last_loud_ms_ = listening_ms_;
+            }
+            if (!utterance_finalizing_ && !utterance_text_.empty() &&
+                (listening_ms_ - last_loud_ms_ >= 1000 ||
+                 listening_ms_ - last_interim_ms_ >= 2500)) {
                 utterance_finalizing_ = true;
                 if (auto rest = vad_.flush(); rest.has_value()) {
                     enqueue_stt_job(std::move(rest->samples), false, false);
                 }
-                // STT may already be drained (fast engine): finalize now
-                // instead of waiting for a result that will never come.
                 maybe_finalize_utterance();
             }
             return;
@@ -1708,10 +1747,11 @@ void CompanionController::marshal_voice_result(
         delete heap;
         return;
     }
+    // Plain g_idle_add (house pattern): the callback owns holder+heap;
+    // the destructor path removes the source and deletes both manually.
     MarshaledVoiceCall call;
-    call.data = heap;
-    call.source_id = g_idle_add_full(G_PRIORITY_DEFAULT, &on_marshaled_voice_result,
-                                     holder, &destroy_voice_holder);
+    call.data = holder;
+    call.source_id = g_idle_add(&on_marshaled_voice_result, holder);
     ctx->calls.push_back(call);
 }
 
@@ -1720,12 +1760,12 @@ gboolean CompanionController::on_marshaled_voice_result(gpointer data) {
     auto ctx = holder->ctx;
     CompanionController* self = holder->self;
     VoiceResult* heap = holder->heap;
-    delete holder;
     {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         std::erase_if(ctx->calls,
-                      [heap](const MarshaledVoiceCall& call) { return call.data == heap; });
+                      [holder](const MarshaledVoiceCall& call) { return call.data == holder; });
     }
+    delete holder;
     VoiceResult result = std::move(*heap);
     delete heap;
     if (!ctx->dead.load() && self != nullptr) {
@@ -1753,6 +1793,7 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                         utterance_text_ += ' ';
                     }
                     utterance_text_ += result.text;
+                    last_interim_ms_ = listening_ms_;
                     fire_core(CompanionEvent::speech_interim(utterance_text_));
                 }
             } else {
@@ -1811,6 +1852,9 @@ void CompanionController::maybe_finalize_utterance() {
 
 void CompanionController::start_tts_playback(const std::string& text) {
     using namespace services::companion;
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: SpeakText start: %s", text.c_str());
+    }
     stop_tts_playback();
     std::vector<std::string> chunks = voice_speak_chunks(text);
     if (chunks.empty()) {
@@ -2075,13 +2119,9 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
             if (config.wake.backend == VoiceBackend::Cloud) {
                 cloud_ready(config.wake, ready, detail);
             } else {
-                const std::filesystem::path model_dir =
-                    config.wake.local_model_path.empty()
-                        ? companion_voice_models_dir(VoiceEngineKind::Wake) /
-                              "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-                        : std::filesystem::path(config.wake.local_model_path);
-                ready = wake_model_ready_at(model_dir);
-                detail = ready ? "wake model present" : "wake model not installed";
+                ready = spotter_server(config).has_value();
+                detail = ready ? "parakeet window spotter ready"
+                               : "spotter runtime/model missing — run voice setup";
             }
             root.emplace_back("wake", engine_json(config.wake, ready, detail));
         }
@@ -2641,6 +2681,11 @@ void CompanionController::bridge_worker_loop() {
                     }
                     const auto outcome = bridge.submit_prompt(
                         command.core_token, command.text, api_text, command.hidden, attachment_pairs);
+                    if (voice_debug_enabled()) {
+                        g_message("voice-debug: bridge submit ok=%d settled=%d err=%s",
+                                  outcome.ok ? 1 : 0, outcome.settled_during_submit ? 1 : 0,
+                                  outcome.error.c_str());
+                    }
                     if (outcome.ok) {
                         if (outcome.settled_during_submit) {
                             // Terminal callback already ran during the RPC:

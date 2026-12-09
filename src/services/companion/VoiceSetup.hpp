@@ -6,6 +6,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace realmheart::services::companion {
@@ -29,15 +30,6 @@ using VoiceExtractor = std::function<bool(const std::string& archive_path,
 [[nodiscard]] VoiceExtractor default_voice_extractor(
     const std::atomic<bool>* cancelled = nullptr);
 
-// Pull the suggested local wake model (Sherpa-ONNX KWS gigaspeech) into
-// models_dir and verify the expected files landed. Idempotent: a complete
-// existing install short-circuits without downloading. `cancelled`, when
-// set, aborts between steps (and inside the default fetcher/extractor).
-[[nodiscard]] VoiceSetupResult pull_wake_model(const std::filesystem::path& models_dir,
-                                                VoiceFetcher fetcher = {},
-                                                VoiceExtractor extractor = {},
-                                                const std::atomic<bool>* cancelled = nullptr);
-
 // Pull the STT runtime (parakeet.cpp) and Parakeet 110M GGUF; both
 // SHA-256 pinned. `model_dest_override`, when non-empty, is where the GGUF
 // lands instead of the default name inside models_dir. Returns the
@@ -58,10 +50,10 @@ using VoiceExtractor = std::function<bool(const std::string& archive_path,
                                             const std::atomic<bool>* cancelled = nullptr);
 
 // Presence probes for status reporting (no network, no execution).
-// Wake: exact expected files in the configured model dir (or the default
-// models dir when the configured path does not hold them).
-[[nodiscard]] bool wake_model_ready(const std::filesystem::path& models_dir);
-[[nodiscard]] bool wake_model_ready_at(const std::filesystem::path& model_dir);
+// The wake spotter is a sliding-window Parakeet verifier served by
+// parakeet-server from the STT runtime; readiness = server binary
+// (executable) + configured STT model present.
+[[nodiscard]] std::optional<std::filesystem::path> spotter_server(const VoiceConfig& config);
 [[nodiscard]] bool stt_binary_ready(const std::string& command_template);
 [[nodiscard]] std::optional<std::filesystem::path> find_stt_binary(
     const std::filesystem::path& models_dir);

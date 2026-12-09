@@ -12,11 +12,11 @@ namespace realmheart::services::companion {
 // all timing derives from samples fed, which keeps it unit-testable.
 struct VadConfig {
     // Thresholds tuned against the target laptop mic (measured live:
-    // room noise floor ~0.01 RMS, normal speech 0.03-0.25).
+    // room noise floor ~0.002-0.015 RMS, normal speech 0.03-0.25).
     double speech_rms = 0.035; // onset threshold (normalized RMS)
-    double silence_rms = 0.018; // offset threshold (hysteresis below onset)
+    double silence_rms = 0.022; // offset threshold (hysteresis below onset)
     int onset_blocks = 2; // consecutive loud 10ms blocks to enter speech
-    int hangover_ms = 300; // trailing quiet tolerated inside a segment
+    int hangover_ms = 200; // trailing quiet tolerated inside a segment
     int preroll_ms = 200; // audio kept from just before onset
     int max_segment_ms = 20000; // hard cap per segment
     int min_segment_ms = 200; // shorter bursts are treated as noise
