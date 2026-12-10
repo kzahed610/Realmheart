@@ -262,9 +262,12 @@ int main() {
                     "dot: rect is dot-sized");
             require(!intersects(evader.current_rect(), EvadeRect{0, 0, 1800, 1080}),
                     "dot: fits in the remaining gap");
-            // Space frees up -> grow back to full size.
+            // Space frees up -> grow back to full size (past min dot
+            // dwell, sustained refuge over two updates).
             evader.set_avoid_rect(std::nullopt);
-            const auto regrown = evader.update(100, 1000, 2000);
+            (void)evader.update(100, 1000, 2100); // too soon: still dot
+            require(evader.is_dot(), "dot: holds through min dwell after freeing");
+            const auto regrown = evader.update(100, 1000, 2300);
             require(regrown.has_value() && !evader.is_dot() &&
                         evader.current_rect().width == 560,
                     "dot: regrows when space frees");

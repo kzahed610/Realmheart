@@ -29,6 +29,7 @@ constexpr int kComfortClearancePx = 180;
 // is only for when NO refuge exists, sustained over several updates.
 constexpr int kMinRefugeClearancePx = 120;
 constexpr int kDotEntryStreak = 3;
+constexpr int kDotExitStreak = 2;
 constexpr std::int64_t kDotMinDwellMs = 600;
 constexpr int kDotStayPx = 48;
 
@@ -73,6 +74,7 @@ void CursorEvader::go_home() {
     last_move_ms_ = 0;
     dot_mode_ = false;
     dot_entry_streak_ = 0;
+    dot_exit_streak_ = 0;
     dot_since_valid_ = false;
 }
 
@@ -118,6 +120,10 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
                             clear_pred < kThreatMarginPx;
     if (!threatened) {
         dot_entry_streak_ = 0;
+        if (dot_mode_ && now_ms > 0 && dot_since_valid_ &&
+            now_ms - dot_since_ms_ < kDotMinDwellMs) {
+            return std::nullopt; // too soon to regrow: hold dot (anti-blink)
+        }
         if (dot_mode_) {
             // Space freed up: grow back to full size at the clamped spot.
             dot_mode_ = false;
@@ -249,8 +255,13 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
         dot_entry_streak_ = 0;
         if (dot_mode_ && now_ms > 0 && dot_since_valid_ &&
             now_ms - dot_since_ms_ < kDotMinDwellMs) {
+            dot_exit_streak_ = 0;
             return std::nullopt; // min dot dwell before regrowing (anti-blink)
         }
+        if (dot_mode_ && ++dot_exit_streak_ < kDotExitStreak) {
+            return std::nullopt; // refuge must persist before regrowing
+        }
+        dot_exit_streak_ = 0;
         const auto pick = pick_near_best(refuge);
         if (pick.has_value() && pick->score >= current_score + hysteresis) {
             return apply_move(pick->rect, false);
@@ -266,22 +277,33 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
     }
 
     // --- no full-size refuge: dot shrink (sustained cramp only) -------
-    if (++dot_entry_streak_ < kDotEntryStreak) {
-        // Brief cramp (one big motion sweep) must not dot-blink the
-        // widget; move to the least-bad full rect instead if it helps.
-        const auto pick = pick_near_best(full);
-        if (pick.has_value() && pick->score >= current_score + hysteresis) {
-            return apply_move(pick->rect, false);
+    if (dot_mode_) {
+        // Already a dot: only reposition when the dot itself is
+        // threatened (cursor close/inside or drag box engulfing it).
+        const bool dot_ok = clear_pred >= kThreatMarginPx && !avoid_threat;
+        if (dot_ok) {
+            return std::nullopt; // stable dot: stay put
         }
+        const auto dot = pick_near_best(collect(kDotSize, kDotSize, false));
+        if (!dot.has_value()) {
+            return std::nullopt;
+        }
+        if (std::abs(dot->rect.x - current_.x) <= kDotStayPx &&
+            std::abs(dot->rect.y - current_.y) <= kDotStayPx) {
+            return std::nullopt; // near enough: stay (no jitter)
+        }
+        return apply_move(dot->rect, true);
+    }
+    if (!inside && ++dot_entry_streak_ < kDotEntryStreak) {
+        // Brief cramp (one big motion sweep) must not dot-blink the
+        // widget: hold position until the cramp proves sustained.
+        // (Cursor inside the rect escapes straight to dot below.)
         return std::nullopt;
     }
+    dot_entry_streak_ = 0;
     const auto dot = pick_near_best(collect(kDotSize, kDotSize, false));
     if (!dot.has_value()) {
         return std::nullopt;
-    }
-    if (dot_mode_ && std::abs(dot->rect.x - current_.x) <= kDotStayPx &&
-        std::abs(dot->rect.y - current_.y) <= kDotStayPx) {
-        return std::nullopt; // dot already sits in a good enough spot: stay
     }
     return apply_move(dot->rect, true);
 }
