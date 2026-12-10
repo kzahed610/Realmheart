@@ -49,12 +49,17 @@ GdkPixbuf* pixbuf_from_frame(const FrozenFrame& frame, const PixelRect& rect) {
 }
 
 std::string capture_dir() {
-    const std::string dir =
-        std::string(g_get_user_cache_dir()) + "/realmheart/companion/captures";
-    g_mkdir_with_parents(dir.c_str(), 0700);
-    if (::chmod(dir.c_str(), 0700) != 0) {
-        return ""; // fail closed: cannot tighten a pre-existing wider dir
-    }
+    // The gateway only admits attachment files staged directly inside
+    // the Hermes profile image cache (admit_attachments: parent dir
+    // must equal get_image_cache_dir()) — PNGs anywhere else are
+    // rejected invalid_params at submit. Stage there; the directory
+    // is Hermes-owned, so never chmod it, and sweep only our own
+    // capture-*.png files.
+    const char* hermes_home = g_getenv("HERMES_HOME");
+    const std::string dir = (hermes_home != nullptr && hermes_home[0] != '\0')
+                                ? std::string(hermes_home) + "/cache/images"
+                                : std::string(g_get_home_dir()) + "/.hermes/cache/images";
+    g_mkdir_with_parents(dir.c_str(), 0755);
     // Sweep stale captures (older than 24h) so PNGs do not accumulate.
     // In-flight/referenced files are far younger: the widget unlinks on
     // consume after bridge submit.
