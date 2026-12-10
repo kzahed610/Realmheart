@@ -78,6 +78,13 @@ class AgendaTests(unittest.TestCase):
             items = agenda._read_array(root / "state" / "agenda.json")
             self.assertEqual(items[0]["status"], "done")
 
+    def test_wake_template_carries_doctrine(self) -> None:
+        t = gate.ESCALATE_WAKE_TEMPLATE
+        for fragment in ("COPY of the original", "Never expose user data",
+                         "silence is success", "Never infer or resurrect",
+                         "agenda.py add", "CONSULT"):
+            self.assertIn(fragment, t)
+
     def test_hash_matches_gate_formula(self) -> None:
         self.assertEqual(
             agenda.content_hash("backup-sync", "Backup FAILED", "rsync  exit   23"),

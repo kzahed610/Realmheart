@@ -396,6 +396,16 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
 
 
 
+# Canonical escalate wake prompt (registered on the Hermes
+# `proactivity-escalate` route; update route + this together).
+ESCALATE_WAKE_TEMPLATE = """[PROACTIVITY ESCALATE — autonomous investigation]
+An event was escalated by the proactivity gate. Investigate it now without asking the user.
+Event: {title} :: {body}
+Context: {context}
+Rules: diagnosis first, read-only. Make only changes that are reversible and clearly safe; anything destructive, external, or paid STOPs and becomes a card for the user instead. Autonomous work happens on a COPY of the original work: verify the copy works, then propose the fix to the user and only apply it to the original after they accept. Never expose user data externally (no uploads, posts, or sends) during investigation. When done, send ONE concise card via companion_inbox_card: what you found, what you did (if anything), what still needs the user. If it turns out to be noise, the card can simply say so.
+When your investigation surfaces follow-up work worth tracking, append it with the agenda tool (~/.config/realmheart/proactivity/scripts/gate/agenda.py add), one item per distinct follow-up, terse title. Safety classes: AUTO only if reversible, local, and non-invasive; otherwise CONSULT. When in doubt, CONSULT. Never guess-drop a needed item. Never infer or resurrect agenda items from old chat context — only from this investigation. Never re-add an item the user has rejected (the tool refuses; do not work around it). If nothing is worth tracking, write nothing: silence is success.
+Recent proactivity cards are recorded in ~/.config/realmheart/proactivity/state/pending-approvals.json and ~/.config/realmheart/proactivity/logs/audit.jsonl — read them if asked about earlier notices."""
+
 ESCALATE_ROUTE = "proactivity-escalate"
 ESCALATE_URL = "http://localhost:8644/webhooks/proactivity-escalate"
 
