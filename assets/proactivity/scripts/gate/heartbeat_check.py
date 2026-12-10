@@ -107,7 +107,7 @@ def _heartbeat_enabled(root: Path) -> bool:
     return False
 
 
-def collect_signals(root: Path, state: dict, now_ts: int) -> tuple[list[str], dict]:
+def collect_signals(root: Path, state: dict) -> tuple[list[str], dict]:
     pending = _read_json(root / "state" / "pending-approvals.json", [])
     pending_count = len(pending) if isinstance(pending, list) else 0
     agenda = _read_json(root / "state" / "agenda.json", [])
@@ -125,7 +125,6 @@ def collect_signals(root: Path, state: dict, now_ts: int) -> tuple[list[str], di
         except OSError:
             pass
     context = _read_json(root / "state" / "context.json", {})
-    heartbeat_state = _read_json(root / "state" / "heartbeat-state.json", {})
     collector_ts = 0
     if isinstance(context, dict):
         try:
@@ -248,7 +247,7 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
                 pass
 
     idle_s = ts - last_activity if last_activity else None
-    signals, snapshot = collect_signals(root, state, ts)
+    signals, snapshot = collect_signals(root, state)
     first_check = last_activity > 0 and int(state.get("last_wake_activity_ts", 0)) != last_activity
     due = force or (idle_s is not None and idle_s >= interval_s)
     result["idle_s"] = idle_s
