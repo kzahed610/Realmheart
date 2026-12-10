@@ -1,0 +1,15 @@
+# Gate rules (Phase 8 slice 3, rules tier — mechanical, no model calls).
+# Runtime copy: ~/.config/realmheart/proactivity/config/gate-rules.yaml
+# (user-owned after init; copy-if-absent).
+#
+# Verdict flow per payload: paused? -> duplicate? -> drop pattern?
+# -> PASS (inbox card + pending-approvals record).
+dedupe_hours: 12
+drop_patterns:
+  - "health.?check.*(ok|pass|passed|healthy)"
+  - "backup.*(completed successfully|completed ok|success)"
+  - "nothing to do"
+  - "ping.*pong"
+# Routes listed here skip drop-pattern matching (still deduped
+# and still subject to the pause sentinel).
+pass_routes: []
