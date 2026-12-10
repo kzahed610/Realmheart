@@ -250,7 +250,12 @@ int main() {
             evader.set_seed(9);
             evader.reset(1920, 1080, 560, 360);
             evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
-            const auto moved = evader.update(960, 540, 1000);
+            // Sustained cramp (spaced past dwell) is required before dotting:
+            // a single sweep across a huge drag must not blink the widget small.
+            (void)evader.update(960, 540, 1000);
+            require(!evader.is_dot(), "dot: single cramped update does not dot yet");
+            (void)evader.update(960, 540, 1300);
+            const auto moved = evader.update(960, 540, 1600);
             require(moved.has_value(), "dot: cramped screen still answers");
             require(evader.is_dot(), "dot: enters dot mode when no full refuge exists");
             require(evader.current_rect().width == 28 && evader.current_rect().height == 28,
@@ -264,6 +269,24 @@ int main() {
                         evader.current_rect().width == 560,
                     "dot: regrows when space frees");
         }
+    }
+
+    // --- v2.2: dot flicker resistance -----------------------------------
+    {
+        CursorEvader evader;
+        evader.set_seed(4);
+        evader.reset(1920, 1080, 560, 360);
+        bool ever_dot = false;
+        for (int i = 0; i < 8; ++i) {
+            if (i % 2 == 0) {
+                evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
+            } else {
+                evader.set_avoid_rect(std::nullopt);
+            }
+            (void)evader.update(960, 540, 1000 + i * 300);
+            ever_dot = ever_dot || evader.is_dot();
+        }
+        require(!ever_dot, "flicker: alternating cramp never enters dot mode");
     }
 
     if (failures == 0) {

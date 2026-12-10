@@ -89,6 +89,9 @@ private:
     bool has_dir_ = false;
     std::int64_t last_move_ms_ = 0;
     bool dot_mode_ = false;
+    int dot_entry_streak_ = 0;
+    bool dot_since_valid_ = false;
+    std::int64_t dot_since_ms_ = 0;
     static constexpr int kDotSize = 28;
 };
 

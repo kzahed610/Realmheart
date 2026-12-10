@@ -24,6 +24,13 @@ constexpr double kLeadUpdates = 6.0;
 constexpr int kNearBestBand = 120;
 // Soft floor preference: clearance below this is penalized extra.
 constexpr int kComfortClearancePx = 180;
+// A full-size rect clearing the predicted cursor by at least this
+// much (and clear of the avoid region) counts as a refuge; dot mode
+// is only for when NO refuge exists, sustained over several updates.
+constexpr int kMinRefugeClearancePx = 120;
+constexpr int kDotEntryStreak = 3;
+constexpr std::int64_t kDotMinDwellMs = 600;
+constexpr int kDotStayPx = 48;
 
 bool intersects(const EvadeRect& a, const EvadeRect& b) {
     return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height &&
@@ -65,6 +72,8 @@ void CursorEvader::go_home() {
     has_dir_ = false;
     last_move_ms_ = 0;
     dot_mode_ = false;
+    dot_entry_streak_ = 0;
+    dot_since_valid_ = false;
 }
 
 int CursorEvader::distance_to_rect(int px, int py, const EvadeRect& rect) {
@@ -101,9 +110,6 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
     const int pred_y = static_cast<int>(std::round(cursor_y + vel_y_ * kLeadUpdates));
 
     // --- threat assessment -------------------------------------------
-    // The avoid region (growing drag selection) is itself a threat:
-    // sitting inside tomorrow's crop box is wrong even with the
-    // cursor far away.
     const int clear_now = distance_to_rect(cursor_x, cursor_y, current_);
     const int clear_pred = distance_to_rect(pred_x, pred_y, current_);
     const bool inside = clear_now == 0;
@@ -111,6 +117,7 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
     const bool threatened = inside || avoid_threat || clear_now < kEmergencyClearancePx ||
                             clear_pred < kThreatMarginPx;
     if (!threatened) {
+        dot_entry_streak_ = 0;
         if (dot_mode_) {
             // Space freed up: grow back to full size at the clamped spot.
             dot_mode_ = false;
@@ -122,9 +129,8 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
         }
         return std::nullopt;
     }
-    if (!inside && !avoid_threat && now_ms > 0 && last_move_ms_ > 0 &&
-        now_ms - last_move_ms_ < kDwellMs) {
-        return std::nullopt; // dwell: just dodged, don't jitter (escapes exempt)
+    if (!inside && now_ms > 0 && last_move_ms_ > 0 && now_ms - last_move_ms_ < kDwellMs) {
+        return std::nullopt; // dwell: just dodged, don't jitter (inside exempt)
     }
 
     // --- scoring ------------------------------------------------------
@@ -160,7 +166,7 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
         }
         return Scored{rect, score, clearance, hits};
     };
-    const auto collect = [&](int cw, int ch) {
+    const auto collect = [&](int cw, int ch, bool jitter) {
         std::vector<Scored> out;
         const int max_x = std::max(0, screen_width_ - cw);
         const int max_y = std::max(0, screen_height_ - ch);
@@ -173,8 +179,8 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
             for (int j = 0; j < kFractions; ++j) {
                 const int base_x = (max_x * i) / (kFractions - 1);
                 const int base_y = (max_y * j) / (kFractions - 1);
-                EvadeRect rect{std::clamp(base_x + jitter_x(rng_), 0, max_x),
-                               std::clamp(base_y + jitter_y(rng_), 0, max_y), cw, ch};
+                EvadeRect rect{std::clamp(base_x + (jitter ? jitter_x(rng_) : 0), 0, max_x),
+                               std::clamp(base_y + (jitter ? jitter_y(rng_) : 0), 0, max_y), cw, ch};
                 if (rect.x == current_.x && rect.y == current_.y &&
                     rect.width == current_.width) {
                     continue;
@@ -201,44 +207,83 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
         std::uniform_int_distribution<std::size_t> pick(0, near_best.size() - 1);
         return near_best[pick(rng_)];
     };
+    const auto apply_move = [&](const EvadeRect& rect, bool dot) {
+        dir_x_ = static_cast<double>(rect.x - current_.x);
+        dir_y_ = static_cast<double>(rect.y - current_.y);
+        has_dir_ = dir_x_ != 0.0 || dir_y_ != 0.0;
+        if (now_ms > 0) {
+            last_move_ms_ = now_ms;
+        }
+        dot_mode_ = dot;
+        if (dot && !dot_since_valid_) {
+            dot_since_ms_ = now_ms;
+            dot_since_valid_ = true;
+        }
+        if (!dot) {
+            dot_since_valid_ = false;
+        }
+        current_ = rect;
+        return std::optional<EvadeRect>(current_);
+    };
 
     const int w = std::min(widget_width_, screen_width_);
     const int h = std::min(widget_height_, screen_height_);
     const int current_score = score_of(current_).score;
-    // Tiered hysteresis: imminent contact or being inside the avoid
+    // Tiered hysteresis: imminent contact or occupying the avoid
     // region escapes on ANY improvement; mild threats keep the margin.
     const int hysteresis =
         (inside || avoid_threat || clear_pred < kEmergencyClearancePx) ? 0 : kHysteresisScore;
 
-    // Full-size refuge first.
-    if (const auto full = pick_near_best(collect(w, h));
-        full.has_value() && full->score >= current_score + hysteresis &&
-        full->clearance >= kComfortClearancePx && !full->hits_avoid) {
-        dir_x_ = static_cast<double>(full->rect.x - current_.x);
-        dir_y_ = static_cast<double>(full->rect.y - current_.y);
-        has_dir_ = dir_x_ != 0.0 || dir_y_ != 0.0;
-        if (now_ms > 0) {
-            last_move_ms_ = now_ms;
+    // --- full-size refuge first ---------------------------------------
+    // A refuge is any full-size rect clearing the predicted cursor by
+    // >= kMinRefugeClearance without intersecting the avoid region.
+    // Dot mode is strictly a last resort when no refuge exists.
+    const std::vector<Scored> full = collect(w, h, true);
+    std::vector<Scored> refuge;
+    for (const Scored& c : full) {
+        if (c.clearance >= kMinRefugeClearancePx && !c.hits_avoid) {
+            refuge.push_back(c);
         }
-        dot_mode_ = false;
-        current_ = full->rect;
-        return current_;
+    }
+    if (!refuge.empty()) {
+        dot_entry_streak_ = 0;
+        if (dot_mode_ && now_ms > 0 && dot_since_valid_ &&
+            now_ms - dot_since_ms_ < kDotMinDwellMs) {
+            return std::nullopt; // min dot dwell before regrowing (anti-blink)
+        }
+        const auto pick = pick_near_best(refuge);
+        if (pick.has_value() && pick->score >= current_score + hysteresis) {
+            return apply_move(pick->rect, false);
+        }
+        if (dot_mode_) {
+            // Refuge exists but scores below the dot's — grow back anyway
+            // once dwell passed (refuge existence beats dot score talks).
+            if (pick.has_value()) {
+                return apply_move(pick->rect, false);
+            }
+        }
+        return std::nullopt;
     }
 
-    // No full-size refuge: shrink to a dot that fits the gaps.
-    if (const auto dot = pick_near_best(collect(kDotSize, kDotSize));
-        dot.has_value() && (dot_mode_ || dot->score >= current_score + hysteresis)) {
-        dir_x_ = static_cast<double>(dot->rect.x - current_.x);
-        dir_y_ = static_cast<double>(dot->rect.y - current_.y);
-        has_dir_ = dir_x_ != 0.0 || dir_y_ != 0.0;
-        if (now_ms > 0) {
-            last_move_ms_ = now_ms;
+    // --- no full-size refuge: dot shrink (sustained cramp only) -------
+    if (++dot_entry_streak_ < kDotEntryStreak) {
+        // Brief cramp (one big motion sweep) must not dot-blink the
+        // widget; move to the least-bad full rect instead if it helps.
+        const auto pick = pick_near_best(full);
+        if (pick.has_value() && pick->score >= current_score + hysteresis) {
+            return apply_move(pick->rect, false);
         }
-        dot_mode_ = true;
-        current_ = dot->rect;
-        return current_;
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto dot = pick_near_best(collect(kDotSize, kDotSize, false));
+    if (!dot.has_value()) {
+        return std::nullopt;
+    }
+    if (dot_mode_ && std::abs(dot->rect.x - current_.x) <= kDotStayPx &&
+        std::abs(dot->rect.y - current_.y) <= kDotStayPx) {
+        return std::nullopt; // dot already sits in a good enough spot: stay
+    }
+    return apply_move(dot->rect, true);
 }
 
 } // namespace realmheart::services::companion
