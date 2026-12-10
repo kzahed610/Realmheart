@@ -10,15 +10,18 @@ namespace realmheart::services::companion {
 //
 // Pure layout logic, deliberately mode-agnostic: any future mode that
 // needs the widget out of the cursor's way drives the same update()
-// loop. Movement vocabulary is free placement over a coarse position
-// grid (edges, corners, and interior fractions), not fixed slots:
-// when the cursor threatens the current rect, the best-clearance
-// candidates compete and the evader picks RANDOMLY among near-best
-// ones, so successive dodges mix up/down/left/right instead of
-// ping-ponging between two corners. Hysteresis (a candidate must
-// beat current clearance by a wide margin) prevents oscillation.
-// Visual treatment (how moving looks) is the caller's concern —
-// this type only decides WHERE to be.
+// loop. Movement vocabulary is free placement: candidates are sampled
+// across the whole monitor (edge/corner/interior fractions plus
+// jitter) and scored by clearance minus travel effort, so the widget
+// sidesteps minimally instead of leaping to the farthest corner.
+// Near-best candidates compete in a random pick (seeded), which
+// mixes dodge directions. Cursor velocity predicts near-future
+// threat, momentum bias keeps consecutive dodges flowing in similar
+// directions, and a short dwell between moves (escape from inside
+// the rect always immediate) prevents jitter. An optional avoid
+// rect (e.g. the user's growing drag selection) is treated as
+// forbidden space. Visual treatment (how moving looks) is the
+// caller's concern — this type only decides WHERE to be.
 
 struct EvadeRect {
     int x = 0;
@@ -34,9 +37,14 @@ public:
     // (Re)arm for a known screen/widget geometry. Keeps the current rect.
     void reset(int screen_width, int screen_height, int widget_width, int widget_height);
 
-    // Feed a cursor position (logical screen coordinates). Returns the
-    // rect to move to, or nullopt to stay.
-    std::optional<EvadeRect> update(int cursor_x, int cursor_y);
+    // Feed a cursor position (logical screen coordinates). now_ms is a
+    // monotonic millisecond clock for dwell decisions (0 = timeless;
+    // dwell disabled). Returns the rect to move to, or nullopt to stay.
+    std::optional<EvadeRect> update(int cursor_x, int cursor_y, std::int64_t now_ms = 0);
+
+    // Forbid a region (e.g. the active drag selection). Candidates
+    // intersecting it are heavily penalized. nullopt clears.
+    void set_avoid_rect(std::optional<EvadeRect> avoid) { avoid_ = avoid; }
 
     [[nodiscard]] EvadeRect current_rect() const { return current_; }
     [[nodiscard]] EvadeRect home_rect() const { return home_; }
@@ -45,7 +53,8 @@ public:
     }
 
     // Forget the current rect back to home (next update may re-dodge).
-    void go_home() { current_ = home_; }
+    // Also resets velocity/momentum so the next session starts clean.
+    void go_home();
 
     // Deterministic seeding for tests.
     void set_seed(std::uint64_t seed) { rng_.seed(seed); }
@@ -58,11 +67,23 @@ private:
 
     EvadeRect home_{};
     EvadeRect current_{};
+    std::optional<EvadeRect> avoid_{};
     int screen_width_ = 0;
     int screen_height_ = 0;
     int widget_width_ = 0;
     int widget_height_ = 0;
     std::mt19937_64 rng_{std::random_device{}()};
+    // Cursor kinematics (per-update deltas, exponentially smoothed).
+    bool has_cursor_ = false;
+    int last_cursor_x_ = 0;
+    int last_cursor_y_ = 0;
+    double vel_x_ = 0.0;
+    double vel_y_ = 0.0;
+    // Last dodge direction (raw delta of the chosen move).
+    double dir_x_ = 0.0;
+    double dir_y_ = 0.0;
+    bool has_dir_ = false;
+    std::int64_t last_move_ms_ = 0;
 };
 
 } // namespace realmheart::services::companion

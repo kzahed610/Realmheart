@@ -154,6 +154,9 @@ void CompanionAnnotation::finish_selection(bool has_rect, int x, int y, int widt
     selection_cb_ = nullptr;
     selecting_ = false;
     sel_active_ = false;
+    if (avoid_cb_) {
+        avoid_cb_(false, 0, 0, 0, 0);
+    }
     cancel_hide_timeout();
     shapes_.clear();
     if (window_ != nullptr) {
@@ -270,6 +273,21 @@ void CompanionAnnotation::on_motion(GtkEventControllerMotion* /*controller*/, do
     }
 }
 
+void CompanionAnnotation::emit_avoid() {
+    if (!avoid_cb_) {
+        return;
+    }
+    if (!sel_active_) {
+        avoid_cb_(false, 0, 0, 0, 0);
+        return;
+    }
+    const int x = static_cast<int>(std::min(sel_x_, sel_cx_));
+    const int y = static_cast<int>(std::min(sel_y_, sel_cy_));
+    const int w = std::max(1, static_cast<int>(std::abs(sel_cx_ - sel_x_)));
+    const int h = std::max(1, static_cast<int>(std::abs(sel_cy_ - sel_y_)));
+    avoid_cb_(true, x, y, w, h);
+}
+
 void CompanionAnnotation::on_drag_begin(GtkGestureDrag* /*gesture*/, double x, double y,
                                         gpointer data) {
     auto* self = static_cast<CompanionAnnotation*>(data);
@@ -281,6 +299,7 @@ void CompanionAnnotation::on_drag_begin(GtkGestureDrag* /*gesture*/, double x, d
     self->sel_y_ = y;
     self->sel_cx_ = x;
     self->sel_cy_ = y;
+    self->emit_avoid();
     gtk_widget_queue_draw(self->area_);
 }
 
@@ -292,6 +311,7 @@ void CompanionAnnotation::on_drag_update(GtkGestureDrag* /*gesture*/, double off
     }
     self->sel_cx_ = self->sel_x_ + offset_x;
     self->sel_cy_ = self->sel_y_ + offset_y;
+    self->emit_avoid();
     gtk_widget_queue_draw(self->area_);
 }
 

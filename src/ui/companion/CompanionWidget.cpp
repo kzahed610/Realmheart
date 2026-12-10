@@ -281,12 +281,22 @@ void CompanionController::toggle() {
         fire_core(services::companion::CompanionEvent::user_closed_widget());
     } else {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
+        evader_.go_home();
+        if (evade_screen_width_ > 0) {
+            apply_evade_rect(evader_.home_rect());
+        }
     }
 }
 
 void CompanionController::show() {
     if (!revealed_) {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
+        // Explicit opens restore the dock home; mark-mode evasion may
+        // leave the widget settled elsewhere between sessions.
+        evader_.go_home();
+        if (evade_screen_width_ > 0) {
+            apply_evade_rect(evader_.home_rect());
+        }
     }
 }
 
@@ -1035,15 +1045,24 @@ void CompanionController::begin_manual_capture() {
         evader_.reset(mon_w, mon_h, widget_w, widget_h);
     }
     ensure_annotation().set_motion_callback([this](int cx, int cy) {
-        if (const auto rect = evader_.update(cx, cy)) {
+        if (const auto rect = evader_.update(cx, cy, g_get_monotonic_time() / 1000)) {
             apply_evade_rect(*rect);
         }
     });
+    ensure_annotation().set_avoid_callback(
+        [this](bool has_rect, int x, int y, int w, int h) {
+            evader_.set_avoid_rect(
+                has_rect ? std::optional<services::companion::EvadeRect>{
+                               services::companion::EvadeRect{x, y, w, h}}
+                         : std::nullopt);
+        });
     ensure_annotation().begin_selection(
         [this, generation](bool has_rect, int x, int y, int width, int height) {
             ensure_annotation().set_motion_callback(nullptr);
-            evader_.go_home();
-            apply_evade_rect(evader_.home_rect());
+            ensure_annotation().set_avoid_callback(nullptr);
+            evader_.set_avoid_rect(std::nullopt);
+            // Stay settled where evasion left the widget; home is
+            // restored on the next explicit open (show/toggle).
             if (!has_rect) {
                 auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
                 cancelled.generation = generation;

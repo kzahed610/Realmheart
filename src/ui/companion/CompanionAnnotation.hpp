@@ -33,6 +33,9 @@ public:
     // Live cursor positions (logical screen coords) while selecting;
     // used by mark-mode widget evasion. Cleared by the owner at end.
     using MotionCallback = std::function<void(int x, int y)>;
+    // Live drag-selection bounds while dragging (has_rect=false clears);
+    // mark-mode evasion treats this region as forbidden space.
+    using AvoidCallback = std::function<void(bool has_rect, int x, int y, int width, int height)>;
 
     CompanionAnnotation(GtkApplication* application, int monitor_index);
     ~CompanionAnnotation();
@@ -43,6 +46,7 @@ public:
     void show_shapes(std::vector<AnnotationShape> shapes, int duration_ms);
     void begin_selection(SelectionCallback callback);
     void set_motion_callback(MotionCallback callback) { motion_cb_ = std::move(callback); }
+    void set_avoid_callback(AvoidCallback callback) { avoid_cb_ = std::move(callback); }
     void hide();
     [[nodiscard]] bool visible() const;
     [[nodiscard]] bool selecting() const { return selecting_; }
@@ -75,6 +79,8 @@ private:
     bool selecting_ = false;
     SelectionCallback selection_cb_;
     MotionCallback motion_cb_;
+    AvoidCallback avoid_cb_;
+    void emit_avoid();
     double sel_x_ = 0.0;
     double sel_y_ = 0.0;
     double sel_cx_ = 0.0;

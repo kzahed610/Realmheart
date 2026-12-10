@@ -137,6 +137,95 @@ int main() {
         require(!evader.update(10, 10).has_value(), "unreset: stay");
     }
 
+    // --- v2: effort-aware scoring -------------------------------------
+    // Threat from the right side: median dodge travel stays a sidestep,
+    // not a leap to the farthest corner.
+    {
+        int travel_sum = 0;
+        int moves = 0;
+        for (std::uint64_t seed = 1; seed <= 16; ++seed) {
+            CursorEvader evader;
+            evader.set_seed(seed * 31);
+            evader.reset(1920, 1080, 560, 360);
+            if (const auto moved = evader.update(1340, 180, 1000)) {
+                const int travel = std::max(std::abs(moved->x - 680), std::abs(moved->y - 0));
+                travel_sum += travel;
+                ++moves;
+            }
+        }
+        require(moves >= 12, "effort: threat reliably triggers moves");
+        require(moves > 0 && travel_sum / moves < 900,
+                "effort: median dodge is a sidestep, not a corner leap");
+    }
+
+    // --- v2: velocity prediction --------------------------------------
+    // Same depth, fast approach dodges; slow drift stays.
+    {
+        CursorEvader fast;
+        fast.set_seed(5);
+        fast.reset(1920, 1080, 560, 360);
+        (void)fast.update(960, 700, 1000);
+        (void)fast.update(960, 620, 1016);
+        const auto fast_move = fast.update(960, 545, 1032);
+        // The rush triggers by the 2nd or 3rd sample (prediction crosses
+        // the threat margin before the cursor itself arrives).
+        require(fast_move.has_value() || fast.moved_away(),
+                "velocity: approaching cursor dodges early");
+
+        CursorEvader slow;
+        slow.set_seed(5);
+        slow.reset(1920, 1080, 560, 360);
+        (void)slow.update(960, 548, 1000);
+        (void)slow.update(960, 545, 1016);
+        const auto slow_move = slow.update(960, 543, 1032);
+        require(!slow_move.has_value(), "velocity: slow drift at same depth stays");
+    }
+
+    // --- v2: dwell -----------------------------------------------------
+    // Inside-rect escape is immediate even within the dwell window.
+    {
+        CursorEvader evader;
+        evader.set_seed(11);
+        evader.reset(1920, 1080, 560, 360);
+        const auto first = evader.update(960, 100, 1000);
+        require(first.has_value(), "dwell: first dodge happens");
+        const auto r = evader.current_rect();
+        // Feed the rect center repeatedly: velocity spike from an instant
+        // teleport decays over samples; once prediction settles inside,
+        // escape must fire despite the dwell window.
+        bool escaped = false;
+        for (int i = 0; i < 5; ++i) {
+            escaped = evader.update(r.x + r.width / 2, r.y + r.height / 2, 1100 + i * 20)
+                          .has_value();
+            if (escaped) {
+                break;
+            }
+        }
+        require(escaped, "dwell: inside-rect escape is immediate");
+    }
+
+    // --- v2: avoid rect (drag quadrant) --------------------------------
+    {
+        const auto intersects = [](const EvadeRect& a, const EvadeRect& b) {
+            return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height &&
+                   b.y < a.y + a.height;
+        };
+        bool ok = true;
+        for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+            CursorEvader evader;
+            evader.set_seed(seed * 17);
+            evader.reset(1920, 1080, 560, 360);
+            const EvadeRect avoid{960, 0, 960, 1080};
+            evader.set_avoid_rect(avoid);
+            if (const auto moved = evader.update(1000, 120, 1000)) {
+                if (intersects(*moved, avoid)) {
+                    ok = false;
+                }
+            }
+        }
+        require(ok, "avoid: landings stay out of the forbidden rect");
+    }
+
     if (failures == 0) {
         std::printf("CursorEvader tests passed (%d checks)\n", checks);
         return 0;
