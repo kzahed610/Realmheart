@@ -73,6 +73,10 @@ void CompanionAnnotation::build_window() {
     g_signal_connect(drag, "drag-end", G_CALLBACK(on_drag_end), this);
     gtk_widget_add_controller(area_, GTK_EVENT_CONTROLLER(drag));
 
+    auto* motion = gtk_event_controller_motion_new();
+    g_signal_connect(motion, "motion", G_CALLBACK(on_motion), this);
+    gtk_widget_add_controller(area_, GTK_EVENT_CONTROLLER(motion));
+
     auto* keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), this);
@@ -255,6 +259,14 @@ void CompanionAnnotation::draw_shapes(GtkDrawingArea* /*area*/, cairo_t* cr, int
         cairo_set_line_width(cr, 1.5);
         cairo_rectangle(cr, x, y, w, h);
         cairo_stroke(cr);
+    }
+}
+
+void CompanionAnnotation::on_motion(GtkEventControllerMotion* /*controller*/, double x, double y,
+                                    gpointer data) {
+    auto* self = static_cast<CompanionAnnotation*>(data);
+    if (self->selecting_ && self->motion_cb_) {
+        self->motion_cb_(static_cast<int>(x), static_cast<int>(y));
     }
 }
 

@@ -2,6 +2,7 @@
 
 #include "services/companion/BehaviourCore.hpp"
 #include "services/companion/CaptureService.hpp"
+#include "services/companion/CursorEvader.hpp"
 #include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
 #include "services/companion/VoiceCapture.hpp"
@@ -136,6 +137,8 @@ private:
     void settle_outstanding_token(const std::string& token, bool failed, bool not_admitted = false);
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
+    [[nodiscard]] std::pair<int, int> monitor_geometry_size() const;
+    void apply_evade_slot(services::companion::EvadeSlot slot);
     // Focused window class via hyprctl (point_at browser guard);
     // nullopt = probe failed (caller fails closed).
     [[nodiscard]] std::optional<std::string> focused_window_class() const;
@@ -176,6 +179,9 @@ private:
     GtkWidget* input_row_ = nullptr;
     GtkWidget* footer_row_ = nullptr;
     GtkWidget* attachment_box_ = nullptr;
+    services::companion::CursorEvader evader_;
+    int evade_screen_width_ = 0;
+    int evade_screen_height_ = 0;
     std::vector<std::string> pending_attachment_paths_;
     bool voice_strip_ = false;
     bool voice_expanded_ = false;

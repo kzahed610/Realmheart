@@ -326,6 +326,7 @@ add_library(realmheart_ui STATIC
     src/services/NotesService.cpp
     src/services/companion/BehaviourCore.cpp
     src/services/companion/CaptureService.cpp
+    src/services/companion/CursorEvader.cpp
     src/services/companion/ReflexMatcher.cpp
     src/services/companion/GatewayProtocol.cpp
     src/services/companion/PanelDocument.cpp
@@ -1734,6 +1735,11 @@ if(BUILD_TESTING)
     add_executable(realmheart_capture_context_tests
         tests/CaptureContextTests.cpp)
     realmheart_register_test(realmheart_capture_context_tests)
+
+    add_executable(realmheart_cursor_evader_tests
+        tests/CursorEvaderTests.cpp
+        src/services/companion/CursorEvader.cpp)
+    realmheart_register_test(realmheart_cursor_evader_tests)
 
     add_executable(realmheart_voice_config_tests
         tests/VoiceConfigTests.cpp

@@ -957,6 +957,55 @@ int CompanionController::monitor_scale_factor() const {
     return scale;
 }
 
+std::pair<int, int> CompanionController::monitor_geometry_size() const {
+    GdkDisplay* display = gdk_display_get_default();
+    if (display == nullptr) {
+        return {0, 0};
+    }
+    GListModel* monitors = gdk_display_get_monitors(display);
+    const int count = static_cast<int>(g_list_model_get_n_items(monitors));
+    if (count <= 0) {
+        return {0, 0};
+    }
+    const int index = std::clamp(monitor_index_, 0, count - 1);
+    GdkMonitor* monitor = GDK_MONITOR(g_list_model_get_item(monitors, static_cast<guint>(index)));
+    if (monitor == nullptr) {
+        return {0, 0};
+    }
+    GdkRectangle geometry{};
+    gdk_monitor_get_geometry(monitor, &geometry);
+    g_object_unref(monitor);
+    return {geometry.width, geometry.height};
+}
+
+void CompanionController::apply_evade_slot(services::companion::EvadeSlot slot) {
+    if (window_ == nullptr || evade_screen_width_ <= 0) {
+        return;
+    }
+    using services::companion::EvadeSlot;
+    const auto rect = evader_.rect_for(slot);
+    const bool anchor_left = slot == EvadeSlot::TopLeft || slot == EvadeSlot::TopCenter ||
+                             slot == EvadeSlot::BottomLeft || slot == EvadeSlot::BottomCenter;
+    const bool anchor_top = slot == EvadeSlot::TopLeft || slot == EvadeSlot::TopCenter ||
+                            slot == EvadeSlot::TopRight;
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT, anchor_left);
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, !anchor_left);
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP, anchor_top);
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, !anchor_top);
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
+                         anchor_left ? static_cast<guint>(std::max(0, rect.x)) : 0);
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT,
+                         anchor_left ? 0
+                                     : static_cast<guint>(std::max(
+                                           0, evade_screen_width_ - (rect.x + rect.width))));
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
+                         anchor_top ? static_cast<guint>(std::max(0, rect.y)) : 0);
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM,
+                         anchor_top ? 0
+                                    : static_cast<guint>(std::max(
+                                          0, evade_screen_height_ - (rect.y + rect.height))));
+}
+
 std::optional<std::string> CompanionController::focused_window_class() const {
     gchar* output = nullptr;
     GError* error = nullptr;
@@ -983,18 +1032,28 @@ void CompanionController::begin_manual_capture() {
     auto started = services::companion::CompanionEvent::annotation_mark_started();
     started.generation = generation;
     fire_core(started);
-    // Behaviour (position/animation later): while marking, the widget
-    // surface must never sit near the cursor/selection — conceal now,
-    // reshow when the capture flight finishes (or on cancel).
-    if (revealed_) {
-        set_revealed(false);
+    // Mark-mode evasion (behaviour slice; look/animation later): the
+    // widget stays visible but dodges the cursor via the shared
+    // CursorEvader. Tracking exists only while selecting.
+    {
+        const auto [mon_w, mon_h] = monitor_geometry_size();
+        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 560;
+        const int widget_h = gtk_widget_get_height(window_) > 0 ? gtk_widget_get_height(window_) : 360;
+        evade_screen_width_ = mon_w;
+        evade_screen_height_ = mon_h;
+        evader_.reset(mon_w, mon_h, widget_w, widget_h);
     }
+    ensure_annotation().set_motion_callback([this](int cx, int cy) {
+        if (const auto slot = evader_.update(cx, cy)) {
+            apply_evade_slot(*slot);
+        }
+    });
     ensure_annotation().begin_selection(
         [this, generation](bool has_rect, int x, int y, int width, int height) {
+            ensure_annotation().set_motion_callback(nullptr);
+            evader_.go_home();
+            apply_evade_slot(evader_.home());
             if (!has_rect) {
-                if (!revealed_) {
-                    set_revealed(true);
-                }
                 auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
                 cancelled.generation = generation;
                 fire_core(cancelled);

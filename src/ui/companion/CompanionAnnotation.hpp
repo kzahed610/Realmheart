@@ -30,6 +30,9 @@ struct AnnotationShape {
 class CompanionAnnotation {
 public:
     using SelectionCallback = std::function<void(bool has_rect, int x, int y, int width, int height)>;
+    // Live cursor positions (logical screen coords) while selecting;
+    // used by mark-mode widget evasion. Cleared by the owner at end.
+    using MotionCallback = std::function<void(int x, int y)>;
 
     CompanionAnnotation(GtkApplication* application, int monitor_index);
     ~CompanionAnnotation();
@@ -39,6 +42,7 @@ public:
 
     void show_shapes(std::vector<AnnotationShape> shapes, int duration_ms);
     void begin_selection(SelectionCallback callback);
+    void set_motion_callback(MotionCallback callback) { motion_cb_ = std::move(callback); }
     void hide();
     [[nodiscard]] bool visible() const;
     [[nodiscard]] bool selecting() const { return selecting_; }
@@ -51,6 +55,7 @@ private:
     static void draw_shapes(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data);
     static gboolean on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
     static void on_drag_begin(GtkGestureDrag* /*gesture*/, double x, double y, gpointer data);
+    static void on_motion(GtkEventControllerMotion* /*controller*/, double x, double y, gpointer data);
     static void on_drag_update(GtkGestureDrag* /*gesture*/, double offset_x, double offset_y,
                                gpointer data);
     static void on_drag_end(GtkGestureDrag* /*gesture*/, double offset_x, double offset_y,
@@ -69,6 +74,7 @@ private:
     std::vector<AnnotationShape> shapes_;
     bool selecting_ = false;
     SelectionCallback selection_cb_;
+    MotionCallback motion_cb_;
     double sel_x_ = 0.0;
     double sel_y_ = 0.0;
     double sel_cx_ = 0.0;
