@@ -144,6 +144,12 @@ CompanionEvent CompanionEvent::annotation_completed_batch(std::vector<std::strin
 
 CompanionEvent CompanionEvent::annotation_cancelled() { return simple(Kind::AnnotationCancelled); }
 
+CompanionEvent CompanionEvent::annotation_attachment_removed(std::string attachment_id) {
+    CompanionEvent event = simple(Kind::AnnotationAttachmentRemoved);
+    event.token = std::move(attachment_id);
+    return event;
+}
+
 CompanionEvent CompanionEvent::timeout_fired(TimeoutKind kind, std::uint64_t generation) {
     CompanionEvent event = simple(Kind::TimeoutFired);
     event.timeout_kind = kind;
@@ -858,13 +864,21 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     if (event.kind == CompanionEvent::Kind::AnnotationMarkStarted ||
         event.kind == CompanionEvent::Kind::AnnotationCompleted ||
         event.kind == CompanionEvent::Kind::AnnotationBatchCompleted ||
-        event.kind == CompanionEvent::Kind::AnnotationCancelled) {
+        event.kind == CompanionEvent::Kind::AnnotationCancelled ||
+        event.kind == CompanionEvent::Kind::AnnotationAttachmentRemoved) {
         const bool marking_state = state_ == CompanionState::IdleHidden ||
                                    state_ == CompanionState::IdleVisible ||
                                    state_ == CompanionState::Listening ||
                                    state_ == CompanionState::Thinking ||
                                    state_ == CompanionState::Speaking;
         if (!marking_state) {
+            return effects;
+        }
+        if (event.kind == CompanionEvent::Kind::AnnotationAttachmentRemoved) {
+            // Explicit user removal from the pending strip: drop the id if
+            // held. Untagged by generation on purpose — the strip is the
+            // user's live view, and only ids actually pending can match.
+            std::erase(pending_attachments_, event.token);
             return effects;
         }
         if (event.kind == CompanionEvent::Kind::AnnotationMarkStarted) {

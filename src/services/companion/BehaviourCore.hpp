@@ -119,6 +119,7 @@ struct CompanionEvent {
         AnnotationCompleted,       // token: attachment id
         AnnotationBatchCompleted,  // attachments: all cleared paths, flushed once
         AnnotationCancelled,
+        AnnotationAttachmentRemoved, // token: attachment id to drop from pending
         TimeoutFired,
         CompactionCountObserved, // count field
         SessionRenewed,          // flag: success
@@ -167,6 +168,7 @@ struct CompanionEvent {
     static CompanionEvent annotation_completed(std::string attachment_id);
     static CompanionEvent annotation_completed_batch(std::vector<std::string> attachment_ids);
     static CompanionEvent annotation_cancelled();
+    static CompanionEvent annotation_attachment_removed(std::string attachment_id);
     static CompanionEvent timeout_fired(TimeoutKind kind, std::uint64_t generation);
     static CompanionEvent compaction_count_observed(int count);
     static CompanionEvent session_renewed(bool success);

@@ -415,6 +415,9 @@ void CompanionController::build_window() {
     g_signal_connect(send_button, "clicked", G_CALLBACK(on_send_clicked), this);
     gtk_box_append(GTK_BOX(input_row), entry_);
     gtk_box_append(GTK_BOX(input_row), send_button);
+    attachment_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_visible(attachment_box_, FALSE);
+    gtk_box_append(GTK_BOX(content), attachment_box_);
     gtk_box_append(GTK_BOX(content), input_row);
 
     auto* footer_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -528,6 +531,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 set_revealed(true);
                 break;
             case EffectKind::HideWidget:
+                clear_attachment_strip(true);
                 set_voice_strip(false);
                 voice_expanded_ = false;
                 set_revealed(false);
@@ -608,6 +612,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 outstanding_tokens_[effect.token] =
                     OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
                 enqueue_bridge_command(std::move(submit_command));
+                if (!effect.attachments.empty()) {
+                    clear_attachment_strip(false);
+                }
                 break;
             }
             case EffectKind::SendHiddenTurn:
@@ -627,6 +634,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             case EffectKind::StartNewSession:
+                clear_attachment_strip(true);
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", false});
                 break;
             case EffectKind::StartListening:
@@ -975,9 +983,18 @@ void CompanionController::begin_manual_capture() {
     auto started = services::companion::CompanionEvent::annotation_mark_started();
     started.generation = generation;
     fire_core(started);
+    // Behaviour (position/animation later): while marking, the widget
+    // surface must never sit near the cursor/selection — conceal now,
+    // reshow when the capture flight finishes (or on cancel).
+    if (revealed_) {
+        set_revealed(false);
+    }
     ensure_annotation().begin_selection(
         [this, generation](bool has_rect, int x, int y, int width, int height) {
             if (!has_rect) {
+                if (!revealed_) {
+                    set_revealed(true);
+                }
                 auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
                 cancelled.generation = generation;
                 fire_core(cancelled);
@@ -1007,11 +1024,17 @@ void CompanionController::begin_fullscreen_capture() {
     auto started = services::companion::CompanionEvent::annotation_mark_started();
     started.generation = generation;
     fire_core(started);
+    if (revealed_) {
+        set_revealed(false);
+    }
     services::companion::CaptureServiceRequest request;
     request.connector = monitor_connector();
     request.fullscreen = true;
     auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
     std::thread([flight, request]() mutable {
+        // Let the conceal land before screencopy so the widget is not
+        // in the shot. Reshown by finish_manual_capture.
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));
         auto outcome = services::companion::run_capture(request);
         flight->outcome =
             new services::companion::CaptureServiceOutcome(std::move(outcome));
@@ -1034,7 +1057,12 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
                   static_cast<unsigned long long>(generation),
                   static_cast<unsigned long long>(annotation_gen_));
     }
+    if (!revealed_) {
+        set_revealed(true);
+    }
     if (outcome.ok && !outcome.image_path.empty()) {
+        pending_attachment_paths_.push_back(outcome.image_path);
+        refresh_attachment_strip();
         auto completed = services::companion::CompanionEvent::annotation_completed_batch(
             {outcome.image_path});
         completed.generation = generation;
@@ -1144,6 +1172,72 @@ void CompanionController::settle_outstanding_token(const std::string& token, boo
         }
     }
     pump_hidden_queue();
+}
+
+void CompanionController::refresh_attachment_strip() {
+    if (attachment_box_ == nullptr) {
+        return;
+    }
+    GtkWidget* child = gtk_widget_get_first_child(attachment_box_);
+    while (child != nullptr) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(GTK_BOX(attachment_box_), child);
+        child = next;
+    }
+    for (const std::string& path : pending_attachment_paths_) {
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        GError* thumb_error = nullptr;
+        GFile* thumb_file = g_file_new_for_path(path.c_str());
+        GdkTexture* texture = gdk_texture_new_from_file(thumb_file, &thumb_error);
+        g_object_unref(thumb_file);
+        if (texture != nullptr) {
+            GtkWidget* image = gtk_image_new_from_paintable(GDK_PAINTABLE(texture));
+            gtk_image_set_pixel_size(GTK_IMAGE(image), 56);
+            gtk_box_append(GTK_BOX(row), image);
+            g_object_unref(texture);
+        } else {
+            if (thumb_error != nullptr) {
+                g_error_free(thumb_error);
+            }
+            gtk_box_append(GTK_BOX(row), gtk_label_new("(image)"));
+        }
+        const char* base = std::strrchr(path.c_str(), '/');
+        gtk_box_append(GTK_BOX(row),
+                       gtk_label_new(base != nullptr ? base + 1 : path.c_str()));
+        auto* remove_button = gtk_button_new_with_label("\u2715");
+        gtk_widget_add_css_class(remove_button, "realmheart-companion-attachment-remove");
+        g_object_set_data_full(G_OBJECT(remove_button), "attachment-path",
+                               g_strdup(path.c_str()), g_free);
+        g_signal_connect(remove_button, "clicked",
+                         G_CALLBACK(on_attachment_remove_clicked), this);
+        gtk_box_append(GTK_BOX(row), remove_button);
+        gtk_box_append(GTK_BOX(attachment_box_), row);
+    }
+    gtk_widget_set_visible(attachment_box_, !pending_attachment_paths_.empty());
+}
+
+void CompanionController::clear_attachment_strip(bool unlink_files) {
+    if (unlink_files) {
+        for (const std::string& path : pending_attachment_paths_) {
+            ::unlink(path.c_str());
+        }
+    }
+    pending_attachment_paths_.clear();
+    refresh_attachment_strip();
+}
+
+void CompanionController::on_attachment_remove_clicked(GtkButton* button, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const char* raw = static_cast<const char*>(
+        g_object_get_data(G_OBJECT(button), "attachment-path"));
+    if (raw == nullptr) {
+        return;
+    }
+    const std::string path(raw);
+    self->fire_core(services::companion::CompanionEvent::annotation_attachment_removed(path));
+    ::unlink(path.c_str());
+    std::erase(self->pending_attachment_paths_, path);
+    self->refresh_attachment_strip();
 }
 
 void CompanionController::on_fullscreen_clicked(GtkButton* /*button*/, gpointer data) {

@@ -234,6 +234,23 @@ void test_hidden_submit_is_implicit_open() {
         require(has(effects, EffectKind::SendHeldStatus), "hidden active-mark submit: held status");
         require_state(core, CompanionState::IdleVisible, "hidden active-mark submit: visible held");
     }
+    // Pending-strip removal: explicit user drop of one attachment id.
+    {
+        BehaviourCore core = visible_core();
+        auto started = CompanionEvent::annotation_mark_started();
+        started.generation = 9;
+        core.handle(started);
+        auto batch = CompanionEvent::annotation_completed_batch({"/tmp/keep.png", "/tmp/drop.png"});
+        batch.generation = 9;
+        core.handle(batch);
+        core.handle(CompanionEvent::annotation_attachment_removed("/tmp/drop.png"));
+        const auto effects = core.handle(CompanionEvent::prompt_submit_requested("after removal"));
+        const Effect* send = find_kind(effects, EffectKind::SendPrompt);
+        require(send != nullptr && send->attachments.size() == 1 &&
+                    send->attachments[0] == "/tmp/keep.png",
+                "attachment removal: dropped id no longer rides the send");
+        require_state(core, CompanionState::Thinking, "attachment removal: thinking after send");
+    }
 }
 
 void test_quiet_handshake_no_reply_then_exit_nudge() {

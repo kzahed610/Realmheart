@@ -128,6 +128,8 @@ private:
     CompanionAnnotation& ensure_annotation();
     void begin_manual_capture();
     void begin_fullscreen_capture();
+    void refresh_attachment_strip();
+    void clear_attachment_strip(bool unlink_files);
     void finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
                                std::uint64_t generation);
     void pump_hidden_queue();
@@ -150,6 +152,7 @@ private:
     static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
     static void on_mark_clicked(GtkButton* /*button*/, gpointer data);
     static void on_fullscreen_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_attachment_remove_clicked(GtkButton* button, gpointer data);
     static void on_inbox_dismiss_clicked(GtkButton* button, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
     static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
@@ -172,6 +175,8 @@ private:
     GtkWidget* overlay_ = nullptr;
     GtkWidget* input_row_ = nullptr;
     GtkWidget* footer_row_ = nullptr;
+    GtkWidget* attachment_box_ = nullptr;
+    std::vector<std::string> pending_attachment_paths_;
     bool voice_strip_ = false;
     bool voice_expanded_ = false;
     void set_voice_strip(bool strip);
