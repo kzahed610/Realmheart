@@ -93,6 +93,20 @@ def load_interval_s(root: Path) -> int:
         return 1800
 
 
+def _heartbeat_enabled(root: Path) -> bool:
+    cfg = root / "config" / "schedules.yaml"
+    if not cfg.is_file():
+        return False
+    try:
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("enabled:"):
+                return s.split(":", 1)[1].strip().lower() in ("true", "yes", "on")
+    except OSError:
+        pass
+    return False
+
+
 def collect_signals(root: Path, state: dict, now_ts: int) -> tuple[list[str], dict]:
     pending = _read_json(root / "state" / "pending-approvals.json", [])
     pending_count = len(pending) if isinstance(pending, list) else 0
@@ -123,7 +137,12 @@ def collect_signals(root: Path, state: dict, now_ts: int) -> tuple[list[str], di
     signals: list[str] = []
     if pending_count > int(state.get("last_pending_count", 0)):
         signals.append(f"{pending_count} pending notices")
-    if consult_open > 0:
+    open_ids = sorted(
+        str(a.get("id", "")) for a in (agenda if isinstance(agenda, list) else [])
+        if isinstance(a, dict) and a.get("status") == "open" and a.get("safety") == "consult"
+    ) if isinstance(agenda, list) else []
+    last_consult_ids = state.get("last_consult_ids") if isinstance(state.get("last_consult_ids"), list) else []
+    if open_ids and open_ids != last_consult_ids:
         signals.append(f"{consult_open} consult agenda(s) waiting")
     if rate_notes > int(state.get("last_rate_notes", 0)):
         signals.append(f"{rate_notes} rate-limit note(s)")
@@ -132,6 +151,7 @@ def collect_signals(root: Path, state: dict, now_ts: int) -> tuple[list[str], di
     snapshot = {
         "pending_count": pending_count,
         "consult_open": consult_open,
+        "consult_ids": open_ids,
         "rate_notes": rate_notes,
         "collector_ts": collector_ts,
     }
@@ -206,7 +226,7 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
             except (TypeError, ValueError):
                 last_activity = 0
 
-    state_path = root / "state" / "heartbeat-state.json"
+    state_path = root / "state" / "heartbeat-checker-state.json"
     state = _read_json(state_path, {})
     if not isinstance(state, dict):
         state = {}
@@ -234,8 +254,13 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
     result["idle_s"] = idle_s
     result["signals"] = signals
 
+    if not force and not _heartbeat_enabled(root):
+        result.update(action="silent", reason="disabled")
+        if not simulate:
+            _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
+        return result
     if not due:
-        result.update(action="silent", reason="not_due")
+        result.update(action="silent", reason="not_due" if last_activity else "no_activity_reference")
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
@@ -292,6 +317,7 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         "last_wake_activity_ts": last_activity,
         "last_pending_count": snapshot["pending_count"],
         "last_rate_notes": snapshot["rate_notes"],
+        "last_consult_ids": snapshot["consult_ids"],
         "last_collector_ts": snapshot["collector_ts"],
         # one-shot consumed -> back to default next time
         "next_interval_s": 0,

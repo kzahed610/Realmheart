@@ -42,6 +42,9 @@ class FakeResp:
 class HeartbeatTests(unittest.TestCase):
     def _setup(self, root: Path) -> Path:
         (root / "state").mkdir(parents=True, exist_ok=True)
+        (root / "config").mkdir(parents=True, exist_ok=True)
+        (root / "config" / "schedules.yaml").write_text(
+            "heartbeat:\n  enabled: true\n  every: 30m\n", encoding="utf-8")
         env = root / "companion.env"
         env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
         return env
@@ -130,6 +133,45 @@ class HeartbeatTests(unittest.TestCase):
                              env_file=env)
             self.assertEqual(r["action"], "would_wake")
             self.assertFalse((root / "state" / "heartbeat-state.json").exists())
+
+    def test_consult_signal_dedupes_by_id_set(self) -> None:
+        # Round-46 MAJOR 2: same consult set must not re-signal.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            (root / "state" / "agenda.json").write_text(json.dumps([
+                {"id": "c1", "status": "open", "safety": "consult", "title": "Ask about X"},
+            ]), encoding="utf-8")
+            def opener(req, timeout=None):
+                return FakeResp()
+            r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+            # same consult set, later cycle: silent (no re-signal)
+            r = hb.run_check(root, now=lambda: T0 + 3600, env_file=env, opener=opener)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
+
+    def test_checker_state_survives_collector_writes(self) -> None:
+        # Round-46 MAJOR 1: collector owns heartbeat-state.json;
+        # checker state lives in heartbeat-checker-state.json and
+        # must not be clobbered by collector emits.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            def opener(req, timeout=None):
+                return FakeResp()
+            hb.run_check(root, now=lambda: T0 + 1800, env_file=env, opener=opener)
+            checker_state = root / "state" / "heartbeat-checker-state.json"
+            self.assertTrue(checker_state.is_file())
+            before = checker_state.read_text()
+            # simulate collector emit writing its own file
+            (root / "state" / "heartbeat-state.json").write_text(
+                json.dumps({"mode": "dormant", "last_seen": T0 + 1900}), encoding="utf-8")
+            self.assertEqual(checker_state.read_text(), before)
+            # once-per-stretch still holds after collector writes
+            r = hb.run_check(root, now=lambda: T0 + 4000, env_file=env, opener=opener)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
 
     def test_plugin_stamp_hook(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
