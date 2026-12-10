@@ -53,6 +53,7 @@ CompanionEvent CompanionEvent::gateway_reachability(bool reachable) {
 
 CompanionEvent CompanionEvent::user_opened_widget() { return simple(Kind::UserOpenedWidget); }
 CompanionEvent CompanionEvent::user_closed_widget() { return simple(Kind::UserClosedWidget); }
+CompanionEvent CompanionEvent::proactivity_paused() { return simple(Kind::ProactivityPaused); }
 
 CompanionEvent CompanionEvent::prompt_submit_requested(std::string text) {
     CompanionEvent event = simple(Kind::PromptSubmitRequested);
@@ -685,6 +686,27 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (state_ == CompanionState::Disabled) {
+        return effects;
+    }
+
+    if (event.kind == CompanionEvent::Kind::ProactivityPaused) {
+        // Global pause sentinel appeared. Return to IdleHidden from
+        // ANY visible state so core and widget can never desync
+        // (a suppressed reveal with core still "shown" bricks
+        // gesture-opens). Queued cards stay queued; quiet context
+        // is independent and preserved.
+        if (state_ == CompanionState::IdleHidden || state_ == CompanionState::Dormant) {
+            return effects;
+        }
+        emit_outstanding_cancels(effects, true);
+        Effect hide;
+        hide.kind = EffectKind::HideWidget;
+        effects.push_back(std::move(hide));
+        exit_voice(effects, state_ == CompanionState::Speaking);
+        clear_annotation_state();
+        outstanding_normal_token_.clear();
+        clear_quiet_hold();
+        state_ = CompanionState::IdleHidden;
         return effects;
     }
 

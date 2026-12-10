@@ -609,6 +609,7 @@ std::vector<services::companion::Effect> CompanionController::fire_core(
 
 void CompanionController::apply_effects(const std::vector<services::companion::Effect>& effects) {
     using services::companion::EffectKind;
+    bool suppress_show = false;
     for (const auto& effect : effects) {
         switch (effect.kind) {
             case EffectKind::ShowWidget:
@@ -617,6 +618,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // user gestures. Already-revealed widgets are left
                 // alone (don't yank UI mid-interaction).
                 if (!revealed_ && proactivity_paused()) {
+                    // Suppress the reveal; after this batch, drive
+                    // core back to IdleHidden so the two never desync.
+                    suppress_show = true;
                     note_proactivity_paused();
                     break;
                 }
@@ -807,6 +811,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 set_subtitle("This session is getting long — a fresh one is recommended.");
                 break;
         }
+    }
+    if (suppress_show) {
+        fire_core(services::companion::CompanionEvent::proactivity_paused());
     }
 }
 

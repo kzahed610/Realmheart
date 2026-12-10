@@ -630,6 +630,37 @@ void test_wake_and_close_interpretations() {
     require(has(off, EffectKind::StopTts), "disable stops speech");
 }
 
+void test_proactivity_paused_event() {
+    // Pause from IdleVisible returns core to IdleHidden with a hide,
+    // and a later user open works again (no desync/brick).
+    BehaviourCore visible = visible_core();
+    const auto effects = visible.handle(CompanionEvent::proactivity_paused());
+    require_state(visible, CompanionState::IdleHidden, "pause from visible hides core");
+    require(has(effects, EffectKind::HideWidget), "pause from visible emits hide");
+    const auto reopened = visible.handle(CompanionEvent::user_opened_widget());
+    require_state(visible, CompanionState::IdleVisible, "open works again after pause");
+    require(has(reopened, EffectKind::ShowWidget), "open after pause shows widget");
+
+    // Pause during voice listening exits voice and hides.
+    BehaviourCore listening = listening_core();
+    const auto paused = listening.handle(CompanionEvent::proactivity_paused());
+    require_state(listening, CompanionState::IdleHidden, "pause during listening hides");
+    require(!listening.voice_active(), "pause during listening exits voice");
+    require(has(paused, EffectKind::StopListening), "pause during listening stops mic");
+
+    // Pause during speaking stops TTS.
+    BehaviourCore speaking = speaking_core();
+    const auto paused_speaking = speaking.handle(CompanionEvent::proactivity_paused());
+    require_state(speaking, CompanionState::IdleHidden, "pause during speaking hides");
+    require(has(paused_speaking, EffectKind::StopTts), "pause during speaking stops tts");
+
+    // Pause while already hidden is a no-op (no effects, no state change).
+    BehaviourCore hidden = landed();
+    const auto noop = hidden.handle(CompanionEvent::proactivity_paused());
+    require_state(hidden, CompanionState::IdleHidden, "pause while hidden stays hidden");
+    require(noop.empty(), "pause while hidden emits nothing");
+}
+
 void test_token_routing_drops_stale_and_duplicates() {
     // Duplicate original completion during AwaitingHiddenReply must not be
     // consumed as the hidden reply (internal audit finding 1).
@@ -1257,6 +1288,7 @@ int main() {
     test_telemetry_seam_and_proactive_cards();
     test_compaction_renewal_threshold();
     test_wake_and_close_interpretations();
+    test_proactivity_paused_event();
     test_token_routing_drops_stale_and_duplicates();
     test_quiet_exit_before_no_reply_not_parked();
     test_quiet_during_voice_turn();

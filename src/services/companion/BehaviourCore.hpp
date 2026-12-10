@@ -126,6 +126,7 @@ struct CompanionEvent {
         InboxCardDismissed,      // token: notice id
         VoiceSetupFinished,      // token: engine kind; flag: ok; text: detail
         UserRequestedNewSession, // UI button: cancel current turn state, start fresh
+        ProactivityPaused,       // global pause sentinel appeared (widget-side detection)
     };
 
     Kind kind = Kind::ComponentEnabled;
@@ -150,6 +151,7 @@ struct CompanionEvent {
     static CompanionEvent gateway_reachability(bool reachable);
     static CompanionEvent user_opened_widget();
     static CompanionEvent user_closed_widget();
+    static CompanionEvent proactivity_paused();
     static CompanionEvent prompt_submit_requested(std::string text);
     static CompanionEvent reply_delta(std::string text, std::string token);
     static CompanionEvent reply_completed(std::string text, std::string token, bool failed = false,
