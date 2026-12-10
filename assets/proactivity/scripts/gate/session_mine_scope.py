@@ -143,7 +143,7 @@ def select_sessions(db_path: Path, ledger: dict, cfg: dict,
         rows = con.execute(
             "SELECT id, title, ended_at, message_count FROM sessions "
             "WHERE ended_at IS NOT NULL AND ended_at >= ? "
-            "AND message_count >= 5 ORDER BY ended_at DESC",
+            "AND message_count >= 5 ORDER BY ended_at DESC LIMIT 500",
             (window_start,),
         ).fetchall()
         eligible: list[dict] = []
@@ -163,13 +163,8 @@ def select_sessions(db_path: Path, ledger: dict, cfg: dict,
             ).fetchone()
             last_msg = int(row[0]) if row and row[0] is not None else 0
             if isinstance(entry, dict) and entry.get("last_message_id") == last_msg \
-                    and state in ("reviewed", "review_failed") and state != "review_failed":
-                continue  # unchanged and already reviewed
-            if isinstance(entry, dict) and entry.get("last_message_id") == last_msg \
-                    and state == "review_failed":
-                pass  # failed: eligible for retry (until attempts cap)
-            elif isinstance(entry, dict) and entry.get("last_message_id") == last_msg:
-                continue
+                    and state != "review_failed":
+                continue  # unchanged and already reviewed (failed = retry)
             eligible.append({
                 "session_id": sid,
                 "title": (title or "")[:80],
@@ -204,34 +199,39 @@ def run_scope(root: Path, db_path: Path, simulate: bool = False,
     ts = int(now())
     cfg = load_mining_config(root)
     denied = load_title_denylist(root)
-    ledger = _load_ledger(root)
-    eligible = select_sessions(db_path, ledger, cfg, denied, ts)
     pass_id = "mine-" + uuid.uuid4().hex[:8]
-    result: dict = {
-        "ts": ts, "pass_id": pass_id, "simulate": simulate,
-        "window_days": cfg["window_days"],
-        "eligible": eligible,
-        "instruction": render_wake(pass_id, eligible, cfg),
-    }
     if simulate:
-        return result
-    # Mark reviewed BEFORE emitting (caller surfaces after we return).
-    ledger = _load_ledger(root)
-    entries = ledger.setdefault("entries", {})
-    for e in eligible:
-        prev = entries.get(e["session_id"], {}) if isinstance(entries.get(e["session_id"]), dict) else {}
-        entries[e["session_id"]] = {
-            "state": "reviewed",
-            "last_message_id": e["last_message_id"],
-            "reviewed_at": ts,
-            "attempts": int(prev.get("attempts", 0)),
-            "candidates": prev.get("candidates", []),
-        }
-    ledger.setdefault("passes", []).append(
-        {"pass_id": pass_id, "ts": ts, "sessions": [e["session_id"] for e in eligible]})
-    _atomic_write_json(root / "state" / "session-mining-ledger.json", ledger)
-    result["marked"] = len(eligible)
-    return result
+        ledger = _load_ledger(root)
+        eligible = select_sessions(db_path, ledger, cfg, denied, ts)
+        return {"ts": ts, "pass_id": pass_id, "simulate": True,
+                "window_days": cfg["window_days"], "eligible": eligible,
+                "instruction": render_wake(pass_id, eligible, cfg)}
+    # Select+mark+write serialized under the ledger flock (same lock
+    # as run_record): concurrent passes cannot double-mark or lose
+    # updates — the section-18 mark-before-emit guarantee.
+    lock_path = root / "state" / "session-mining-ledger.json.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        ledger = _load_ledger(root)
+        eligible = select_sessions(db_path, ledger, cfg, denied, ts)
+        entries = ledger.setdefault("entries", {})
+        for e in eligible:
+            prev = entries.get(e["session_id"], {}) if isinstance(entries.get(e["session_id"]), dict) else {}
+            entries[e["session_id"]] = {
+                "state": "reviewed",
+                "last_message_id": e["last_message_id"],
+                "reviewed_at": ts,
+                "attempts": int(prev.get("attempts", 0)),
+                "candidates": prev.get("candidates", []),
+            }
+        ledger.setdefault("passes", []).append(
+            {"pass_id": pass_id, "ts": ts, "sessions": [e["session_id"] for e in eligible]})
+        _atomic_write_json(root / "state" / "session-mining-ledger.json", ledger)
+    return {"ts": ts, "pass_id": pass_id, "simulate": False,
+            "window_days": cfg["window_days"], "eligible": eligible,
+            "marked": len(eligible),
+            "instruction": render_wake(pass_id, eligible, cfg)}
 
 
 def run_record(root: Path, record_path: Path, now=time.time) -> dict:
@@ -304,8 +304,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="apply agent-reported pass results from this JSON file")
     args = ap.parse_args(argv)
     if args.record:
-        print(json.dumps(run_record(args.root, args.record), ensure_ascii=False))
-        return 0
+        out = run_record(args.root, args.record)
+        print(json.dumps(out, ensure_ascii=False))
+        return 2 if out.get("action") == "record_invalid" else 0
     print(json.dumps(run_scope(args.root, args.db, simulate=args.simulate),
                      ensure_ascii=False))
     return 0
