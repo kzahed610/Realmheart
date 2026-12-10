@@ -63,6 +63,8 @@ def init_proactivity_tree(config_home: Path, templates_dir: Path | None = None) 
             rel = src.relative_to(tdir)
             if rel.parts and rel.parts[0] == "logs":
                 continue  # audit log is runtime-created, never templated
+            if "__pycache__" in rel.parts or src.suffix == ".pyc":
+                continue  # bytecode is never a template
             dest = root / rel
             if dest.exists():
                 report["kept_existing"].append(str(dest))
