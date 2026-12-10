@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <fcntl.h>
+#include <fstream>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -210,8 +211,73 @@ struct CompanionController::TtsSession {
     std::vector<std::optional<std::string>> wavs; // per-chunk synth output
 };
 
+namespace {
+
+// Companion .env (proactivity amendment A3): KEY=VALUE lines at
+// ($XDG_STATE_HOME|~/.local/state)/realmheart/companion/.env. Loaded
+// once at startup; the real process environment always wins; values
+// are never logged. Engines reference keys by name only.
+void load_companion_env() {
+    const char* state_dir = g_get_user_state_dir();
+    if (state_dir == nullptr) {
+        return;
+    }
+    const std::string path = std::string(state_dir) + "/realmheart/companion/.env";
+    std::ifstream in(path);
+    if (!in) {
+        return;
+    }
+    std::string line;
+    int loaded = 0;
+    while (std::getline(in, line) && loaded < 64) {
+        if (line.size() > 4096) {
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            continue;
+        }
+        std::string key = line.substr(0, eq);
+        std::string value = line.substr(eq + 1);
+        const auto strip = [](std::string& v) {
+            while (!v.empty() &&
+                   (v.front() == ' ' || v.front() == '\t' || v.front() == '"' || v.front() == '\'')) {
+                v.erase(v.begin());
+            }
+            while (!v.empty() &&
+                   (v.back() == ' ' || v.back() == '\t' || v.back() == '"' || v.back() == '\'' ||
+                    v.back() == '\r')) {
+                v.pop_back();
+            }
+        };
+        strip(key);
+        strip(value);
+        if (key.empty() || std::getenv(key.c_str()) != nullptr) {
+            continue;
+        }
+        ::setenv(key.c_str(), value.c_str(), 0);
+        ++loaded;
+    }
+}
+
+// Global proactivity pause sentinel: presence of
+// ($XDG_CONFIG_HOME|~/.config)/realmheart/proactivity/pause means
+// the proactive layer is paused; the widget refuses to open and
+// says so. Absence (the default) = not paused.
+bool proactivity_paused() {
+    const char* cfg = g_get_user_config_dir();
+    if (cfg == nullptr) {
+        return false;
+    }
+    const std::string path = std::string(cfg) + "/realmheart/proactivity/pause";
+    return ::access(path.c_str(), F_OK) == 0;
+}
+
+} // namespace
+
 CompanionController::CompanionController(GtkApplication* application, int monitor_index)
     : application_(application), monitor_index_(monitor_index) {
+    load_companion_env();
     build_window();
     build_hotspot();
     fire_core(services::companion::CompanionEvent::component_enabled());
@@ -276,9 +342,20 @@ CompanionController::~CompanionController() {
     }
 }
 
+void CompanionController::note_proactivity_paused() {
+    if (subtitle_label_ != nullptr) {
+        gtk_label_set_text(GTK_LABEL(subtitle_label_), "Paused by proactivity");
+    }
+    if (voice_debug_enabled()) {
+        g_debug("companion: proactivity pause sentinel present; open refused");
+    }
+}
+
 void CompanionController::toggle() {
     if (revealed_) {
         fire_core(services::companion::CompanionEvent::user_closed_widget());
+    } else if (proactivity_paused()) {
+        note_proactivity_paused();
     } else {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
         evader_.go_home();
@@ -290,6 +367,10 @@ void CompanionController::toggle() {
 }
 
 void CompanionController::show() {
+    if (!revealed_ && proactivity_paused()) {
+        note_proactivity_paused();
+        return;
+    }
     if (!revealed_) {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
         // Explicit opens restore the dock home; mark-mode evasion may

@@ -1,0 +1,5 @@
+# Resource budgets (ss11). Zero model spend by default (testing phase):
+# the system must be provable without burning calls.
+daily:
+  model_calls: 0
+  paid_spend_usd: 0

@@ -1,0 +1,6 @@
+# Privacy defaults — metadata only, safest-first (ARCHITECTURE ss5/17).
+collect:
+  window_activity: true       # app id / class only
+  window_titles: false        # open decision; stays OFF until approved
+  content: never              # never read message/document content
+  screenshots: never          # proactive runs never capture (A2)

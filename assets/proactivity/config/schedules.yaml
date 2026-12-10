@@ -1,0 +1,5 @@
+# Heartbeat scheduling (ss2.3 adaptive windows). Disabled by default:
+# nothing runs on a schedule until explicitly enabled (testing phase).
+heartbeat:
+  enabled: false
+  windows: []

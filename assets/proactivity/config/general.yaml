@@ -1,0 +1,5 @@
+# Proactivity general configuration (shipped defaults).
+# Runtime copy lives at ~/.config/realmheart/proactivity/config/general.yaml
+# and is user-owned after first init (copy-if-absent; never overwritten).
+enabled: false            # dormant until explicitly enabled (testing phase)
+mode: dormant             # dormant | active

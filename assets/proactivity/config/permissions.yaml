@@ -1,0 +1,7 @@
+# Consent tiers (ss5): auto = straight to inbox card, approval = waits
+# in pending-approvals.json, never = mechanical routes only.
+default_route: approval
+tiers:
+  auto: []
+  approval: [briefing, suggestion]
+  never: [screen_capture, content_read]

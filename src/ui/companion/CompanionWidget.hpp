@@ -49,6 +49,7 @@ public:
     void set_effect_hook(EffectHook hook) { effect_hook_ = std::move(hook); }
 
     void toggle();
+    void note_proactivity_paused();
     void show();
     void hide();
     [[nodiscard]] bool visible() const { return revealed_; }
