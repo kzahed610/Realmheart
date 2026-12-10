@@ -94,6 +94,49 @@ class AgendaTests(unittest.TestCase):
             out = agenda.set_status(root, r["id"], "dropped")
             self.assertEqual(out["status"], "dropped")
 
+    def test_drop_verb_end_to_end(self) -> None:
+        # Round-43: main() drop verb must write "dropped".
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            r = agenda.add_item(root, "Task three", "", "manual", "manual", "consult",
+                                now=lambda: 10)
+            agenda.main(["--root", str(root), "drop", r["id"]])
+            items = agenda._read_array(root / "state" / "agenda.json")
+            self.assertEqual(items[0]["status"], "dropped")
+
+    def test_escalate_payload_carries_rendered_doctrine(self) -> None:
+        # Round-43: the wake body itself must carry the doctrine,
+        # rendered by post_escalate from the canonical template.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = root / "companion.env"
+            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
+            captured: list[bytes] = []
+
+            class Resp:
+                status = 202
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def opener(req, timeout=None):
+                captured.append(req.data)
+                return Resp()
+
+            detail = gate.post_escalate(
+                {"route": "manual-test", "title": "CrashTitle", "body": "CrashBody",
+                 "context": "ctx-here", "pending_id": "x1"},
+                root, dict(gate.DECIDE_DEFAULTS), now=lambda: 1_700_000_000,
+                env_file=env, opener=opener)
+            self.assertEqual(detail, "escalate_posted")
+            self.assertEqual(len(captured), 1)
+            body = captured[0]
+            self.assertIn(b"agenda.py add", body)
+            self.assertIn(b"COPY of the original", body)
+            self.assertIn(b"Event: CrashTitle :: CrashBody", body)
+            self.assertIn(b"Context: ctx-here", body)
+
     def test_hash_matches_gate_formula(self) -> None:
         self.assertEqual(
             agenda.content_hash("backup-sync", "Backup FAILED", "rsync  exit   23"),

@@ -447,7 +447,17 @@ def post_escalate(payload: dict, root: Path, tier: dict, now,
         _atomic_write_json(wakes_path, {"date": today, "wakes": wakes + 1})
     except OSError:
         pass
-    url, body, headers = _escalate_request(payload, secret, int(now()))
+    # Single-owner rendering (round-43): the gate renders the
+    # canonical wake template into the payload; the Hermes route
+    # template is just "{instruction}".
+    rendered = dict(payload)
+    rendered["instruction"] = (
+        ESCALATE_WAKE_TEMPLATE
+        .replace("{title}", str(payload.get("title", ""))[:500])
+        .replace("{body}", str(payload.get("body", ""))[:2000])
+        .replace("{context}", str(payload.get("context", ""))[:1000])
+    )
+    url, body, headers = _escalate_request(rendered, secret, int(now()))
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         open_fn = opener or urllib.request.urlopen
