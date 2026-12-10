@@ -256,6 +256,157 @@ class GateTests(unittest.TestCase):
             audit = self._audit(root)
             self.assertTrue(any(a.get("verdict") == "ERROR" for a in audit))
 
+TIER_RULES = DEFAULT_RULES + (
+    "decision_tier:\n"
+    "  enabled: true\n"
+    "  model: test-model\n"
+    "  api_key_env: GATE_TEST_KEY\n"
+    "  daily_limit: 20\n"
+    "  max_retries: 5\n"
+)
+
+
+def fake_transport(script):
+    """script: list of (status, reply). Returns (fn, calls list)."""
+    calls = []
+    def fn(prompt, model, api_key):
+        calls.append({"prompt": prompt, "model": model, "key": api_key})
+        idx = min(len(calls) - 1, len(script) - 1)
+        return script[idx]
+    return fn, calls
+
+
+class DeciderTests(unittest.TestCase):
+    def _setup(self, root: Path, rules: str = TIER_RULES) -> Path:
+        write_rules(root, rules)
+        env = root / "companion.env"
+        env.write_text("GATE_TEST_KEY=testkey123\n", encoding="utf-8")
+        return env
+
+    def test_model_inbox(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            fn, calls = fake_transport([(200, "VERDICT: INBOX\nREASON: glanceable\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Disk at 97%", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertEqual(r["model_verdict"], "INBOX")
+            pending = json.loads((root / "state/pending-approvals.json").read_text())
+            self.assertEqual(pending[0]["verdict"], "INBOX")
+            self.assertEqual(len(calls), 1)
+
+    def test_model_silent_drops_without_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            fn, _ = fake_transport([(200, "VERDICT: SILENT\nREASON: routine\nCONFIDENCE: 0.95")])
+            r = gate.process({"route": "manual-test", "title": "Weekly report ready", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r["verdict"], "SILENT")
+            self.assertFalse((root / "state/pending-approvals.json").exists())
+
+    def test_low_confidence_and_garbage_become_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            fn, _ = fake_transport([(200, "VERDICT: SILENT\nREASON: x\nCONFIDENCE: 0.1")])
+            r = gate.process({"route": "manual-test", "title": "Odd event one", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r["model_verdict"], "APPROVAL")
+            fn2, _ = fake_transport([(200, "I dunno, maybe.")])
+            r = gate.process({"route": "manual-test", "title": "Odd event two", "body": ""},
+                             root, now=lambda: 1_700_000_100, transport=fn2,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r["model_verdict"], "APPROVAL")
+
+    def test_503_retries_with_backoff_then_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            fn, calls = fake_transport([
+                (503, ""), (500, ""), (200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.8"),
+            ])
+            sleeps: list[float] = []
+            r = gate.process({"route": "manual-test", "title": "Retry event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=sleeps.append, env_file=env)
+            self.assertEqual(r["model_verdict"], "INBOX")
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleeps, [1, 2])
+
+    def test_503_exhaustion_falls_back_to_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            fn, calls = fake_transport([(503, "")])
+            sleeps: list[float] = []
+            r = gate.process({"route": "manual-test", "title": "Retry event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=sleeps.append, env_file=env)
+            self.assertEqual(r["verdict"], "PASS")  # rules verdict stands
+            self.assertNotIn("model_verdict", r)
+            self.assertTrue(r["decider_error"].startswith("tier_unavailable:http_503"))
+            self.assertEqual(len(calls), 6)  # 1 + 5 retries
+            self.assertEqual(sleeps, [1, 2, 4, 8, 16])
+
+    def test_429_noted_no_retry_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            fn, calls = fake_transport([(429, "")])
+            r = gate.process({"route": "manual-test", "title": "Limited event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertEqual(r["decider_error"], "rate_limited")
+            self.assertEqual(len(calls), 1)
+            notes = (root / "state/rate-limit-notes.jsonl").read_text()
+            self.assertIn('"status": 429', notes)
+
+    def test_budget_cap_blocks_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root, TIER_RULES.replace("daily_limit: 20", "daily_limit: 1"))
+            state = root / "state"
+            state.mkdir(parents=True)
+            import time as _t
+            today = _t.strftime("%Y-%m-%d", _t.gmtime(1_700_000_000))
+            (state / "decision-budget.json").write_text(
+                json.dumps({"date": today, "calls": 1}), encoding="utf-8")
+            fn, calls = fake_transport([(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Budget event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(calls, [])
+            self.assertEqual(r["decider_error"], "budget_exceeded")
+
+    def test_missing_key_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, TIER_RULES)
+            fn, calls = fake_transport([(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "No key event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=root / "absent.env")
+            self.assertEqual(calls, [])
+            self.assertEqual(r["decider_error"], "tier_unavailable:no_key")
+
+    def test_disabled_tier_never_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)  # no decision_tier section
+            fn, calls = fake_transport([(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Quiet event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=root / "absent.env")
+            self.assertEqual(calls, [])
+            self.assertNotIn("model_verdict", r)
+
+
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -38,9 +38,40 @@ import re
 import socket
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 LEDGER_PRUNE_SECONDS = 7 * 24 * 3600
+
+# Approved tier-2 prompt (owner R3 review, 2026-12-10). Tokens are
+# substituted via str.replace (values are plain text, no format).
+DECIDE_PROMPT = """You are the triage layer for a personal proactive assistant.
+Decide ONE verdict for the payload below. Rules:
+- SILENT: routine, expected, or already-handled; surfacing it
+  would be noise. (E.g. successful routine backups, heartbeats.)
+- INBOX: worth showing the user as a glanceable card, no action
+  needed from them right now.
+- APPROVAL: needs the user's decision/action, OR you are unsure.
+  When in doubt, choose APPROVAL.
+- ESCALATE: needs the main agent to investigate autonomously.
+Reply with exactly three lines:
+VERDICT: <SILENT|INBOX|APPROVAL|ESCALATE>
+REASON: <one line, plain words>
+CONFIDENCE: <0.0-1.0>
+Context (metadata only): {context_snapshot}
+Route: {route}
+Payload: {title} :: {body}"""
+
+DECIDE_DEFAULTS = {
+    "enabled": False,
+    "model": "gemini-3.5-flash-lite",
+    "api_key_env": "GEMINI_API_KEY",
+    "daily_limit": 20,
+    "max_retries": 5,
+}
+RETRYABLE_STATUSES = {500, 502, 503, 504}
+LOW_CONFIDENCE = 0.4
 
 # Failure-language guard: a payload mentioning failure is NEVER
 # dropped by pattern, whatever else it also mentions (round-33:
@@ -58,11 +89,13 @@ def load_rules(root: Path) -> dict:
         "drop_patterns": [],
         "pass_routes": [],
         "never_drop_patterns": list(DEFAULT_NEVER_DROP),
+        "decision_tier": dict(DECIDE_DEFAULTS),
     }
     cfg = root / "config" / "gate-rules.yaml"
     if not cfg.is_file():
         return rules
     current: str | None = None
+    section: str | None = None
     for raw in cfg.read_text(encoding="utf-8").splitlines():
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
@@ -81,6 +114,19 @@ def load_rules(root: Path) -> dict:
         if ":" in stripped:
             key, _, value = stripped.partition(":")
             key, value = key.strip(), value.strip()
+            if raw.startswith((" ", "\t")) and section == "decision_tier":
+                tier = rules["decision_tier"]
+                if key == "enabled":
+                    tier["enabled"] = value.lower() in ("true", "yes", "on")
+                elif key in ("daily_limit", "max_retries"):
+                    try:
+                        tier[key] = max(0, int(value))
+                    except ValueError:
+                        pass
+                elif key in ("model", "api_key_env") and value:
+                    tier[key] = value
+                continue
+            section = "decision_tier" if key == "decision_tier" else None
             if key == "dedupe_hours":
                 try:
                     rules["dedupe_hours"] = max(0, int(value))
@@ -137,6 +183,165 @@ def content_hash(route: str, title: str, body: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------- decider
+def companion_env_file() -> Path:
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "realmheart" / "companion" / ".env"
+
+
+def read_env_value(path: Path, name: str) -> str | None:
+    """Values never logged; process env wins over the file."""
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'") or None
+    except OSError:
+        return None
+    return None
+
+
+def context_snapshot_text(root: Path) -> str:
+    """Bounded metadata-only context from the slice-2 collector.
+    Titles are never included (privacy flag lives in the snapshot
+    itself; class names + workspace only)."""
+    try:
+        ctx = json.loads((root / "state" / "context.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unknown"
+    focused = (ctx.get("focused") or {}).get("class") or "none"
+    classes = []
+    for w in (ctx.get("windows") or [])[:12]:
+        cls = w.get("class")
+        if cls and cls not in classes:
+            classes.append(cls)
+    return f"workspace={ctx.get('workspace')} focused={focused} windows={','.join(classes) or 'none'}"
+
+
+def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
+    """One generateContent POST. Returns (status, reply_text).
+    Non-200 bodies are NOT returned (may echo request material)."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 200},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return 503, ""  # transport trouble: retryable class
+    parts = []
+    try:
+        for cand in data.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                if part.get("text"):
+                    parts.append(part["text"])
+    except AttributeError:
+        return 502, ""
+    return 200, "\n".join(parts)
+
+
+def _budget_state(root: Path, now) -> dict:
+    path = root / "state" / "decision-budget.json"
+    today = time.strftime("%Y-%m-%d", time.gmtime(now()))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("date") == today:
+            return {"path": path, "date": today, "calls": int(data.get("calls", 0))}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"path": path, "date": today, "calls": 0}
+
+
+def _budget_charge(state: dict) -> None:
+    state["calls"] += 1
+    try:
+        _atomic_write_json(state["path"], {"date": state["date"], "calls": state["calls"]})
+    except OSError:
+        pass
+
+
+def _note_rate_limit(root: Path, route: str, model: str, ts: int) -> None:
+    """429s are noted for the next heartbeat to notice (R3/D7)."""
+    try:
+        notes = root / "state" / "rate-limit-notes.jsonl"
+        notes.parent.mkdir(parents=True, exist_ok=True)
+        with notes.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": ts, "route": route, "model": model, "status": 429}) + "\n")
+    except OSError:
+        pass
+
+
+def parse_verdict(reply: str) -> tuple[str, float]:
+    verdict = "APPROVAL"
+    confidence = 0.0
+    for line in reply.splitlines():
+        up = line.strip().upper()
+        if up.startswith("VERDICT:"):
+            word = up.split(":", 1)[1].strip().split()[0] if up.split(":", 1)[1].strip() else ""
+            if word in ("SILENT", "INBOX", "APPROVAL", "ESCALATE"):
+                verdict = word
+        elif up.startswith("CONFIDENCE:"):
+            try:
+                confidence = float(up.split(":", 1)[1].strip().split()[0])
+            except (ValueError, IndexError):
+                pass
+    if confidence < LOW_CONFIDENCE:
+        verdict = "APPROVAL"
+    return verdict, confidence
+
+
+def consult_decider(payload: dict, root: Path, tier: dict, now,
+                    transport=gemini_transport, sleep=time.sleep,
+                    env_file: Path | None = None) -> dict:
+    """Returns {outcome: verdict|None, detail: str, attempts: int}.
+    outcome None = tier unavailable/failed; caller falls back to
+    the rules verdict. 503/500-class: up to max_retries retries
+    with exponential delays (1,2,4,8,16s...). 429: noted, no retry."""
+    route = str(payload.get("route") or "manual-test")
+    title = str(payload.get("title") or "")
+    body = str(payload.get("body") or "")
+    ts = int(now())
+    budget = _budget_state(root, now)
+    limit = int(tier.get("daily_limit", 0))
+    if budget["calls"] >= limit:
+        return {"outcome": None, "detail": "budget_exceeded", "attempts": 0}
+    api_key = read_env_value(env_file or companion_env_file(), tier.get("api_key_env", "GEMINI_API_KEY"))
+    if not api_key:
+        return {"outcome": None, "detail": "tier_unavailable:no_key", "attempts": 0}
+    prompt = (DECIDE_PROMPT
+              .replace("{context_snapshot}", context_snapshot_text(root))
+              .replace("{route}", route)
+              .replace("{title}", title[:500])
+              .replace("{body}", body[:2000]))
+    attempts = 0
+    max_retries = int(tier.get("max_retries", 5))
+    while True:
+        attempts += 1
+        _budget_charge(budget)
+        status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"), api_key)
+        if status == 200 and reply:
+            verdict, confidence = parse_verdict(reply)
+            return {"outcome": verdict, "detail": f"model:{confidence:.2f}", "attempts": attempts}
+        if status == 429:
+            _note_rate_limit(root, route, tier.get("model", ""), ts)
+            return {"outcome": None, "detail": "rate_limited", "attempts": attempts}
+        if status in RETRYABLE_STATUSES and attempts <= max_retries:
+            sleep(min(2 ** (attempts - 1), 30))
+            continue
+        return {"outcome": None, "detail": f"tier_unavailable:http_{status}", "attempts": attempts}
+
+
 # ---------------------------------------------------------------- card
 def sock_path() -> Path:
     override = os.environ.get("REALMHEART_COMPANION_SOCK")
@@ -174,7 +379,8 @@ def _safe_search(pattern: str, text: str) -> bool:
 
 
 # ---------------------------------------------------------------- core
-def process(payload: dict, root: Path, simulate: bool = False, now=time.time) -> dict:
+def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
+            force_decide: bool = False, transport=None, sleep_fn=None, env_file=None) -> dict:
     """Compute verdict and (unless simulate) persist. Returns verdict dict."""
     route = str(payload.get("route") or "manual-test")
     title = str(payload.get("title") or "")
@@ -224,8 +430,40 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time) ->
 
     result.update(verdict="PASS", reason="rules-pass")
     if simulate:
+        # Simulation never consults the model tier (purity).
         _append_audit(root, {"ts": ts, **result})
         return result
+
+    # Tier-2 decider (only on rules-PASS). Any tier failure falls
+    # back to the rules verdict — never lose an alert to the tier.
+    pending_verdict = "PASS"
+    pending_reason = "rules-pass"
+    tier = rules.get("decision_tier", dict(DECIDE_DEFAULTS))
+    if force_decide or tier.get("enabled"):
+        dec = consult_decider(
+            payload, root, tier, now,
+            transport=transport or gemini_transport,
+            sleep=sleep_fn or time.sleep,
+            env_file=env_file,
+        )
+        result["decider_attempts"] = dec["attempts"]
+        if dec["outcome"] == "SILENT":
+            result.update(verdict="SILENT", reason=f"model-silent:{dec['detail']}")
+            try:
+                ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "SILENT"})
+                _atomic_write_json(ledger_path, ledger)
+            except OSError:
+                pass
+            _append_audit(root, {"ts": ts, **result})
+            return result
+        if dec["outcome"] in ("INBOX", "APPROVAL", "ESCALATE"):
+            pending_verdict = dec["outcome"]
+            pending_reason = f"model:{dec['detail']}"
+            result["model_verdict"] = dec["outcome"]
+            if dec["outcome"] in ("APPROVAL", "ESCALATE"):
+                urgency = "urgent"
+        else:
+            result["decider_error"] = dec["detail"]
 
     # PASS side-effect order (round-33): pending FIRST, ledger only
     # after pending succeeds. A failed pending write must NOT poison
@@ -234,7 +472,8 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time) ->
     pending = _read_json_array(pending_path)
     pending.append({
         "id": digest[:12], "ts": ts, "route": route, "title": title,
-        "body": body[:2000], "urgency": urgency, "verdict": "PASS", "reason": "rules-pass",
+        "body": body[:2000], "urgency": urgency,
+        "verdict": pending_verdict, "reason": pending_reason,
     })
     try:
         _atomic_write_json(pending_path, pending)
@@ -267,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", type=Path, default=default_root())
     ap.add_argument("--payload-file", type=Path)
     ap.add_argument("--simulate", action="store_true")
+    ap.add_argument("--decide", action="store_true",
+                    help="consult the model tier once (budget-counted)")
     args = ap.parse_args(argv)
 
     try:
@@ -285,7 +526,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        result = process(payload, args.root, simulate=args.simulate)
+        result = process(payload, args.root, simulate=args.simulate,
+                         force_decide=args.decide)
     except Exception as exc:  # never lose an alert-turn silent-crash
         try:
             _append_audit(args.root, {

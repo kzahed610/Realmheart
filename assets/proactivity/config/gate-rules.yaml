@@ -13,3 +13,12 @@ drop_patterns:
 # Routes listed here skip drop-pattern matching (still deduped
 # and still subject to the pause sentinel).
 pass_routes: []
+# Tier-2 model decider (slice 4). Dormant until enabled; --decide
+# on the CLI consults it once (budget-counted). Key by env NAME
+# only; the value lives in the companion .env (0600).
+decision_tier:
+  enabled: false
+  model: gemini-3.5-flash-lite
+  api_key_env: GEMINI_API_KEY
+  daily_limit: 20
+  max_retries: 5
