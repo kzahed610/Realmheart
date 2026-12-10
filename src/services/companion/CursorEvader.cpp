@@ -30,6 +30,11 @@ constexpr int kComfortClearancePx = 180;
 constexpr int kMinRefugeClearancePx = 120;
 constexpr int kDotEntryStreak = 3;
 constexpr int kDotExitStreak = 2;
+// Dot entry by sustained refuge absence (ms) or by drag coverage:
+// when the avoid region covers at least this fraction of the screen
+// there is geometrically nowhere for a full-size widget to go.
+constexpr std::int64_t kDotSustainedMs = 350;
+constexpr int kDotCoveragePercent = 65;
 constexpr std::int64_t kDotMinDwellMs = 600;
 constexpr int kDotStayPx = 48;
 
@@ -75,6 +80,7 @@ void CursorEvader::go_home() {
     dot_mode_ = false;
     dot_entry_streak_ = 0;
     dot_exit_streak_ = 0;
+    refuge_absent_since_ms_ = 0;
     dot_since_valid_ = false;
 }
 
@@ -253,6 +259,7 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
     }
     if (!refuge.empty()) {
         dot_entry_streak_ = 0;
+        refuge_absent_since_ms_ = 0;
         if (dot_mode_ && now_ms > 0 && dot_since_valid_ &&
             now_ms - dot_since_ms_ < kDotMinDwellMs) {
             dot_exit_streak_ = 0;
@@ -294,13 +301,36 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
         }
         return apply_move(dot->rect, true);
     }
-    if (!inside && ++dot_entry_streak_ < kDotEntryStreak) {
+    if (now_ms > 0 && refuge_absent_since_ms_ == 0) {
+        refuge_absent_since_ms_ = now_ms;
+    }
+    const bool sustained =
+        now_ms > 0 && refuge_absent_since_ms_ > 0 &&
+        now_ms - refuge_absent_since_ms_ >= kDotSustainedMs;
+    const bool coverage_boxed = [&]() {
+        if (!avoid_.has_value()) {
+            return false;
+        }
+        const int ix0 = std::max(0, avoid_->x);
+        const int iy0 = std::max(0, avoid_->y);
+        const int ix1 = std::min(screen_width_, avoid_->x + avoid_->width);
+        const int iy1 = std::min(screen_height_, avoid_->y + avoid_->height);
+        if (ix1 <= ix0 || iy1 <= iy0) {
+            return false;
+        }
+        const long long covered = 1LL * (ix1 - ix0) * (iy1 - iy0);
+        const long long total = 1LL * screen_width_ * screen_height_;
+        return covered * 100 >= total * kDotCoveragePercent;
+    }();
+    ++dot_entry_streak_;
+    if (!inside && !sustained && !coverage_boxed && dot_entry_streak_ < kDotEntryStreak) {
         // Brief cramp (one big motion sweep) must not dot-blink the
         // widget: hold position until the cramp proves sustained.
         // (Cursor inside the rect escapes straight to dot below.)
         return std::nullopt;
     }
     dot_entry_streak_ = 0;
+    refuge_absent_since_ms_ = 0;
     const auto dot = pick_near_best(collect(kDotSize, kDotSize, false));
     if (!dot.has_value()) {
         return std::nullopt;

@@ -245,32 +245,40 @@ int main() {
                     "avoid-threat: landing clears the drag box");
         }
         // Screen mostly forbidden: no full-size refuge -> dot form.
+        // Coverage >=65% under the drag box dots immediately (geometric
+        // fact, stable while dragging); regrow waits out min dot dwell.
         {
             CursorEvader evader;
             evader.set_seed(9);
             evader.reset(1920, 1080, 560, 360);
             evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
-            // Sustained cramp (spaced past dwell) is required before dotting:
-            // a single sweep across a huge drag must not blink the widget small.
-            (void)evader.update(960, 540, 1000);
-            require(!evader.is_dot(), "dot: single cramped update does not dot yet");
-            (void)evader.update(960, 540, 1300);
-            const auto moved = evader.update(960, 540, 1600);
+            const auto moved = evader.update(960, 540, 1000);
             require(moved.has_value(), "dot: cramped screen still answers");
-            require(evader.is_dot(), "dot: enters dot mode when no full refuge exists");
+            require(evader.is_dot(), "dot: coverage-boxed enters dot mode at once");
             require(evader.current_rect().width == 28 && evader.current_rect().height == 28,
                     "dot: rect is dot-sized");
             require(!intersects(evader.current_rect(), EvadeRect{0, 0, 1800, 1080}),
                     "dot: fits in the remaining gap");
-            // Space frees up -> grow back to full size (past min dot
-            // dwell, sustained refuge over two updates).
+            // Space frees up but min dot dwell (600ms) has not passed.
             evader.set_avoid_rect(std::nullopt);
-            (void)evader.update(100, 1000, 2100); // too soon: still dot
+            (void)evader.update(100, 1000, 1500);
             require(evader.is_dot(), "dot: holds through min dwell after freeing");
-            const auto regrown = evader.update(100, 1000, 2300);
+            const auto regrown = evader.update(100, 1000, 1700);
             require(regrown.has_value() && !evader.is_dot() &&
                         evader.current_rect().width == 560,
                     "dot: regrows when space frees");
+        }
+        // Sustained absence below coverage threshold: dots after ~350ms.
+        {
+            CursorEvader evader;
+            evader.set_seed(13);
+            evader.reset(1920, 1080, 560, 360);
+            evader.set_avoid_rect(EvadeRect{0, 0, 1500, 800}); // ~58% coverage
+            (void)evader.update(960, 540, 1000);
+            require(!evader.is_dot(), "sustained: first cramped update holds full size");
+            (void)evader.update(960, 540, 1300);
+            (void)evader.update(960, 540, 1400);
+            require(evader.is_dot(), "sustained: dots once cramp persists");
         }
     }
 
@@ -282,7 +290,7 @@ int main() {
         bool ever_dot = false;
         for (int i = 0; i < 8; ++i) {
             if (i % 2 == 0) {
-                evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
+                evader.set_avoid_rect(EvadeRect{0, 0, 1200, 1080});
             } else {
                 evader.set_avoid_rect(std::nullopt);
             }

@@ -91,6 +91,7 @@ private:
     bool dot_mode_ = false;
     int dot_entry_streak_ = 0;
     int dot_exit_streak_ = 0;
+    std::int64_t refuge_absent_since_ms_ = 0;
     bool dot_since_valid_ = false;
     std::int64_t dot_since_ms_ = 0;
     static constexpr int kDotSize = 28;
