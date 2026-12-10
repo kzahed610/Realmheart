@@ -173,6 +173,89 @@ class GateTests(unittest.TestCase):
             self.assertEqual(received[0]["urgency"], "urgent")
             self.assertTrue(received[0]["summary"].startswith("Disk at 97%"))
 
+    def test_unhealthy_alert_not_dropped(self) -> None:
+        # Round-33 L33-01: 'healthy' must not match inside 'unhealthy'.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES.replace(
+                '"health.?check.*ok"', r'"\bhealth.?check\b.*\b(ok|passed|healthy)\b"'))
+            r = gate.process(
+                {"route": "monitor", "title": "health check: node-3 unhealthy", "body": ""},
+                root, now=lambda: 1_700_000_000,
+            )
+            self.assertEqual(r["verdict"], "PASS")
+            # and the genuine ok case still drops
+            r = gate.process(
+                {"route": "monitor", "title": "health check ok", "body": ""},
+                root, now=lambda: 1_700_000_100,
+            )
+            self.assertEqual(r["verdict"], "SILENT")
+
+    def test_failure_language_never_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            r = gate.process(
+                {"route": "backup-sync",
+                 "title": "Backup FAILED; last success yesterday", "body": ""},
+                root, now=lambda: 1_700_000_000,
+            )
+            self.assertEqual(r["verdict"], "PASS")
+
+    def test_pending_write_failure_is_retryable(self) -> None:
+        # Round-33 L33-02: failed pending write must not poison
+        # dedupe; retry after fixing storage passes again.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "pending-approvals.json").mkdir()  # unwritable target
+            payload = {"route": "manual-test", "title": "Disk at 97%", "body": ""}
+            r = gate.process(payload, root, now=lambda: 1_700_000_000)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertTrue(str(r.get("state_error", "")).startswith("pending:"))
+            ledger_path = state / "ledger.json"
+            ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else []
+            self.assertEqual(ledger, [])  # not poisoned
+            (state / "pending-approvals.json").rmdir()
+            r = gate.process(payload, root, now=lambda: 1_700_000_100)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertNotIn("state_error", r)
+
+    def test_corrupt_ledger_ts_survives(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "ledger.json").write_text(
+                json.dumps([{"hash": "x", "ts": "soon", "route": "r"}]), encoding="utf-8")
+            r = gate.process(
+                {"route": "manual-test", "title": "Disk at 97%", "body": ""},
+                root, now=lambda: 1_700_000_000,
+            )
+            self.assertEqual(r["verdict"], "PASS")
+
+    def test_main_crash_fails_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            payload = root / "p.json"
+            payload.write_text(json.dumps(
+                {"route": "manual-test", "title": "Disk at 97%", "body": ""}), encoding="utf-8")
+            original = gate.process
+            def boom(*a, **k):
+                raise RuntimeError("boom")
+            gate.process = boom
+            try:
+                rc = gate.main(["--root", str(root), "--payload-file", str(payload)])
+            finally:
+                gate.process = original
+            self.assertEqual(rc, 0)  # webhook contract: exit 0
+            audit = self._audit(root)
+            self.assertTrue(any(a.get("verdict") == "ERROR" for a in audit))
+
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

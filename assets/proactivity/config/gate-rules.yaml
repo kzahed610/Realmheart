@@ -6,7 +6,7 @@
 # -> PASS (inbox card + pending-approvals record).
 dedupe_hours: 12
 drop_patterns:
-  - "health.?check.*(ok|pass|passed|healthy)"
+  - "\\bhealth.?check\\b.*\\b(ok|pass|passed|healthy)\\b"
   - "backup.*(completed successfully|completed ok|success)"
   - "nothing to do"
   - "ping.*pong"

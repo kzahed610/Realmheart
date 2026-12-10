@@ -42,13 +42,23 @@ from pathlib import Path
 
 LEDGER_PRUNE_SECONDS = 7 * 24 * 3600
 
+# Failure-language guard: a payload mentioning failure is NEVER
+# dropped by pattern, whatever else it also mentions (round-33:
+# "backup FAILED ... last success yesterday" must pass).
+DEFAULT_NEVER_DROP = [r"\b(fail|failed|failure|error|unhealthy|down|crash)\b"]
+
 
 # ---------------------------------------------------------------- rules
 def load_rules(root: Path) -> dict:
     """Tiny targeted parser for gate-rules.yaml (our own format):
     scalar `key: value` + string lists under `key:` with `- item`.
     Defaults: dedupe_hours=12, no patterns."""
-    rules: dict = {"dedupe_hours": 12, "drop_patterns": [], "pass_routes": []}
+    rules: dict = {
+        "dedupe_hours": 12,
+        "drop_patterns": [],
+        "pass_routes": [],
+        "never_drop_patterns": list(DEFAULT_NEVER_DROP),
+    }
     cfg = root / "config" / "gate-rules.yaml"
     if not cfg.is_file():
         return rules
@@ -57,9 +67,14 @@ def load_rules(root: Path) -> dict:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped.startswith("- ") and current in ("drop_patterns", "pass_routes"):
+        if stripped.startswith("- ") and current in (
+            "drop_patterns", "pass_routes", "never_drop_patterns",
+        ):
             item = stripped[2:].strip()
-            if len(item) >= 2 and item[0] == item[-1] and item[0] in "\"'":
+            if len(item) >= 2 and item[0] == '"' and item[-1] == '"':
+                # YAML double-quoted: unescape \\ (e.g. \\b -> \b regex)
+                item = item[1:-1].replace("\\\\", "\\").replace('\\"', '"')
+            elif len(item) >= 2 and item[0] == "'" and item[-1] == "'":
                 item = item[1:-1]
             rules[current].append(item)
             continue
@@ -72,7 +87,9 @@ def load_rules(root: Path) -> dict:
                 except ValueError:
                     pass
                 current = None
-            elif key in ("drop_patterns", "pass_routes"):
+            elif key in ("drop_patterns", "pass_routes", "never_drop_patterns"):
+                if key == "never_drop_patterns":
+                    rules[key] = []  # config replaces built-in defaults
                 current = key
             else:
                 current = None
@@ -98,10 +115,20 @@ def _read_json_array(path: Path) -> list:
 
 
 def _append_audit(root: Path, entry: dict) -> None:
-    logs = root / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    with (logs / "audit.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    try:
+        logs = root / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with (logs / "audit.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # audit is best-effort; never crash a verdict on logging
+
+
+def _entry_ts(entry: dict) -> int:
+    try:
+        return int(entry.get("ts", 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def content_hash(route: str, title: str, body: str) -> str:
@@ -139,6 +166,13 @@ def deliver_card(notice_id: str, summary: str, urgency: str) -> str:
         return f"unreachable:{type(exc).__name__}"
 
 
+def _safe_search(pattern: str, text: str) -> bool:
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return False
+
+
 # ---------------------------------------------------------------- core
 def process(payload: dict, root: Path, simulate: bool = False, now=time.time) -> dict:
     """Compute verdict and (unless simulate) persist. Returns verdict dict."""
@@ -160,23 +194,29 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time) ->
 
     ledger_path = root / "state" / "ledger.json"
     ledger = [e for e in _read_json_array(ledger_path)
-              if isinstance(e, dict) and ts - int(e.get("ts", 0)) <= LEDGER_PRUNE_SECONDS]
+              if isinstance(e, dict) and ts - _entry_ts(e) <= LEDGER_PRUNE_SECONDS]
     window = int(rules["dedupe_hours"]) * 3600
     for entry in ledger:
-        if entry.get("hash") == digest and ts - int(entry.get("ts", 0)) < window:
+        if entry.get("hash") == digest and ts - _entry_ts(entry) < window:
             result.update(verdict="SILENT", reason="duplicate")
             _append_audit(root, {"ts": ts, **result})
             return result
 
-    if route not in rules["pass_routes"]:
-        haystack = f"{title} {body}"
+    haystack = f"{title} {body}"
+    guarded = any(
+        _safe_search(p, haystack) for p in rules["never_drop_patterns"]
+    )
+    if route not in rules["pass_routes"] and not guarded:
         for i, pattern in enumerate(rules["drop_patterns"]):
             try:
                 if re.search(pattern, haystack, re.IGNORECASE):
                     result.update(verdict="SILENT", reason=f"rule:{i}")
                     if not simulate:
-                        ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "SILENT"})
-                        _atomic_write_json(ledger_path, ledger)
+                        try:
+                            ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "SILENT"})
+                            _atomic_write_json(ledger_path, ledger)
+                        except OSError:
+                            pass
                     _append_audit(root, {"ts": ts, **result})
                     return result
             except re.error:
@@ -187,22 +227,32 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time) ->
         _append_audit(root, {"ts": ts, **result})
         return result
 
-    ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "PASS"})
-    _atomic_write_json(ledger_path, ledger)
-
+    # PASS side-effect order (round-33): pending FIRST, ledger only
+    # after pending succeeds. A failed pending write must NOT poison
+    # dedupe (retry stays possible) and must never crash the verdict.
     pending_path = root / "state" / "pending-approvals.json"
     pending = _read_json_array(pending_path)
     pending.append({
         "id": digest[:12], "ts": ts, "route": route, "title": title,
         "body": body[:2000], "urgency": urgency, "verdict": "PASS", "reason": "rules-pass",
     })
-    _atomic_write_json(pending_path, pending)
+    try:
+        _atomic_write_json(pending_path, pending)
+    except OSError as exc:
+        result["state_error"] = f"pending:{type(exc).__name__}"
+        _append_audit(root, {"ts": ts, **result})
+        return result
+
+    try:
+        ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "PASS"})
+        _atomic_write_json(ledger_path, ledger)
+    except OSError as exc:
+        result["state_error"] = f"ledger:{type(exc).__name__}"
 
     summary = title or "(no title)"
     if body:
         summary = f"{summary}: {' '.join(body.split())[:160]}"
-    card = deliver_card(f"gate-{digest[:12]}", summary, urgency)
-    result["card"] = card
+    result["card"] = deliver_card(f"gate-{digest[:12]}", summary, urgency)
     _append_audit(root, {"ts": ts, **result})
     return result
 
@@ -234,7 +284,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: malformed payload: {exc}", file=sys.stderr)
         return 2
 
-    result = process(payload, args.root, simulate=args.simulate)
+    try:
+        result = process(payload, args.root, simulate=args.simulate)
+    except Exception as exc:  # never lose an alert-turn silent-crash
+        try:
+            _append_audit(args.root, {
+                "ts": int(time.time()), "verdict": "ERROR",
+                "error": type(exc).__name__, "simulate": args.simulate,
+            })
+        except Exception:
+            pass
+        print("PASS error")
+        return 0
     if result["verdict"] == "SILENT":
         print("[SILENT]")
     else:
