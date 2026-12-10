@@ -137,6 +137,21 @@ class AgendaTests(unittest.TestCase):
             self.assertIn(b"Event: CrashTitle :: CrashBody", body)
             self.assertIn(b"Context: ctx-here", body)
 
+    def test_reject_by_id_from_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "pending-approvals.json").write_text(json.dumps([
+                {"id": "abc123", "route": "backup-sync", "title": "Backup FAILED", "body": "exit 23"},
+            ]), encoding="utf-8")
+            out = agenda.reject_by_id(root, "abc123", now=lambda: 42)
+            self.assertTrue(out["rejected"])
+            self.assertTrue(agenda.is_rejected(root, "backup-sync", "Backup FAILED", "exit 23"))
+            # unknown id is a clean no-op
+            out = agenda.reject_by_id(root, "nope", now=lambda: 43)
+            self.assertFalse(out["rejected"])
+
     def test_hash_matches_gate_formula(self) -> None:
         self.assertEqual(
             agenda.content_hash("backup-sync", "Backup FAILED", "rsync  exit   23"),

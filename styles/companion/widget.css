@@ -168,3 +168,12 @@
   padding: 2px 8px;
 }
 
+.realmheart-companion-inbox-never {
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid @rh_outline;
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+

@@ -923,6 +923,16 @@ void CompanionController::present_inbox_card(const std::string& notice_id, const
                            g_strdup(notice_id.c_str()), g_free);
     g_signal_connect(dismiss, "clicked", G_CALLBACK(on_inbox_dismiss_clicked), this);
     gtk_box_append(GTK_BOX(card), label);
+    // Never-again (slice 8): gate-backed cards only (id "gate-…"
+    // resolves in pending-approvals.json via agenda.py reject-by-id).
+    if (notice_id.rfind("gate-", 0) == 0) {
+        auto* never = gtk_button_new_with_label("Never again");
+        gtk_widget_add_css_class(never, "realmheart-companion-inbox-never");
+        g_object_set_data_full(G_OBJECT(never), "realmheart-companion-notice-id",
+                               g_strdup(notice_id.c_str()), g_free);
+        g_signal_connect(never, "clicked", G_CALLBACK(on_inbox_never_again_clicked), this);
+        gtk_box_append(GTK_BOX(card), never);
+    }
     gtk_box_append(GTK_BOX(card), dismiss);
     gtk_box_append(GTK_BOX(inbox_box_), card);
     inbox_cards_[notice_id] = card;
@@ -950,6 +960,45 @@ void CompanionController::on_inbox_dismiss_clicked(GtkButton* button, gpointer d
     if (notice_id != nullptr) {
         self->fire_core(services::companion::CompanionEvent::inbox_card_dismissed(notice_id));
     }
+}
+
+void CompanionController::on_inbox_never_again_clicked(GtkButton* button, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const auto* notice_id =
+        static_cast<const char*>(g_object_get_data(G_OBJECT(button), "realmheart-companion-notice-id"));
+    if (notice_id == nullptr) {
+        return;
+    }
+    // Record the refusal (fire-and-forget; agenda.py resolves the
+    // pending entry by id), then dismiss like the ✕ button.
+    const char* cfg = g_get_user_config_dir();
+    const char* python = g_find_program_in_path("python3");
+    if (cfg != nullptr && python != nullptr) {
+        const std::string root = std::string(cfg) + "/realmheart/proactivity";
+        const std::string script = root + "/scripts/gate/agenda.py";
+        const std::string id = notice_id;
+        GError* error = nullptr;
+        auto* proc = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, python, script.c_str(),
+                                      "--root", root.c_str(), "reject-by-id", id.c_str(), nullptr);
+        if (proc != nullptr) {
+            g_subprocess_wait_async(
+                proc, nullptr,
+                [](GObject* source, GAsyncResult* result, gpointer) {
+                    GError* err = nullptr;
+                    g_subprocess_wait_finish(G_SUBPROCESS(source), result, &err);
+                    if (err != nullptr) {
+                        g_debug("companion: agenda reject-by-id failed: %s", err->message);
+                        g_error_free(err);
+                    }
+                    g_object_unref(source);
+                },
+                nullptr);
+        } else if (error != nullptr) {
+            g_debug("companion: agenda spawn failed: %s", error->message);
+            g_error_free(error);
+        }
+    }
+    self->fire_core(services::companion::CompanionEvent::inbox_card_dismissed(notice_id));
 }
 
 void CompanionController::show_panel_document(services::companion::PanelDocument document, std::string title) {

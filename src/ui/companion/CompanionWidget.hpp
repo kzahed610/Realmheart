@@ -158,6 +158,7 @@ private:
     static void on_fullscreen_clicked(GtkButton* /*button*/, gpointer data);
     static void on_attachment_remove_clicked(GtkButton* button, gpointer data);
     static void on_inbox_dismiss_clicked(GtkButton* button, gpointer data);
+    static void on_inbox_never_again_clicked(GtkButton* button, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
     static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
 

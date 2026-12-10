@@ -523,6 +523,59 @@ class EscalateTests(unittest.TestCase):
                 root, now=lambda: 1_700_000_100)
             self.assertEqual(r["verdict"], "PASS")
 
+    def test_provenance_footer_in_card_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            sock_file = Path(temp) / "fake.sock"
+            received: list[dict] = []
+            def serve() -> None:
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_file)); srv.listen(1); srv.settimeout(5)
+                conn, _ = srv.accept()
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                received.append(json.loads(data.decode()))
+                conn.sendall(b'{"result": "card presented"}\n')
+                conn.close(); srv.close()
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            old = os.environ.get("REALMHEART_COMPANION_SOCK")
+            os.environ["REALMHEART_COMPANION_SOCK"] = str(sock_file)
+            try:
+                gate.process({"route": "backup-sync", "title": "Backup FAILED", "body": "exit 23"},
+                             root, now=lambda: 1_700_000_000)
+            finally:
+                if old is None:
+                    os.environ.pop("REALMHEART_COMPANION_SOCK", None)
+                else:
+                    os.environ["REALMHEART_COMPANION_SOCK"] = old
+            thread.join(timeout=5)
+            self.assertEqual(len(received), 1)
+            self.assertIn("via backup-sync · PASS", received[0]["summary"])
+
+    def test_card_budget_caps_deliveries(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES + "interrupt_budget:\n  max_cards_per_day: 1\n")
+            state = root / "state"
+            state.mkdir(parents=True)
+            import time as _t
+            today = _t.strftime("%Y-%m-%d", _t.gmtime(1_700_000_000))
+            (state / "card-budget.json").write_text(
+                json.dumps({"date": today, "cards": 1}), encoding="utf-8")
+            r = gate.process({"route": "manual-test", "title": "Over budget", "body": ""},
+                             root, now=lambda: 1_700_000_000)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertEqual(r["card"], "skipped:budget")
+            # pending record still written (budget never loses alerts)
+            pending = json.loads((root / "state/pending-approvals.json").read_text())
+            self.assertEqual(len(pending), 1)
+
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

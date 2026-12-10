@@ -93,6 +93,7 @@ def load_rules(root: Path) -> dict:
         "pass_routes": [],
         "never_drop_patterns": list(DEFAULT_NEVER_DROP),
         "decision_tier": dict(DECIDE_DEFAULTS),
+        "interrupt_budget": {"max_cards_per_day": 10},
     }
     cfg = root / "config" / "gate-rules.yaml"
     if not cfg.is_file():
@@ -117,6 +118,13 @@ def load_rules(root: Path) -> dict:
         if ":" in stripped:
             key, _, value = stripped.partition(":")
             key, value = key.strip(), value.strip()
+            if raw.startswith((" ", "\t")) and section == "interrupt_budget":
+                if key == "max_cards_per_day":
+                    try:
+                        rules["interrupt_budget"]["max_cards_per_day"] = max(0, int(value))
+                    except ValueError:
+                        pass
+                continue
             if raw.startswith((" ", "\t")) and section == "decision_tier":
                 tier = rules["decision_tier"]
                 if key == "enabled":
@@ -129,7 +137,7 @@ def load_rules(root: Path) -> dict:
                 elif key in ("model", "api_key_env") and value:
                     tier[key] = value
                 continue
-            section = "decision_tier" if key == "decision_tier" else None
+            section = key if key in ("decision_tier", "interrupt_budget") else None
             if key == "dedupe_hours":
                 try:
                     rules["dedupe_hours"] = max(0, int(value))
@@ -431,22 +439,30 @@ def post_escalate(payload: dict, root: Path, tier: dict, now,
     if not secret:
         return "escalate_error:no_secret"
     budget = _budget_state(root, now)
-    # separate counter file for wakes (same date-rollover helper shape)
+    # Wake counter: charged only after a successful POST (round-36
+    # fold-in), read-modify-write under flock.
     wakes_path = root / "state" / "escalate-budget.json"
     today = budget["date"]
+    import fcntl as _fcntl
+    lock_path = root / "state" / ".escalate.lock"
+    lock_file = None
     wakes = 0
     try:
-        saved = json.loads(wakes_path.read_text(encoding="utf-8"))
-        if isinstance(saved, dict) and saved.get("date") == today:
-            wakes = int(saved.get("wakes", 0))
-    except (OSError, ValueError, TypeError):
-        pass
-    if wakes >= int(tier.get("escalate_daily_limit", 6)):
-        return "escalate_skipped:daily_cap"
-    try:
-        _atomic_write_json(wakes_path, {"date": today, "wakes": wakes + 1})
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = open(lock_path, "a+")
+        _fcntl.flock(lock_file, _fcntl.LOCK_EX)
+        try:
+            saved = json.loads(wakes_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("date") == today:
+                wakes = int(saved.get("wakes", 0))
+        except (OSError, ValueError, TypeError):
+            pass
     except OSError:
         pass
+    if wakes >= int(tier.get("escalate_daily_limit", 6)):
+        if lock_file is not None:
+            lock_file.close()
+        return "escalate_skipped:daily_cap"
     # Single-owner rendering (round-43): the gate renders the
     # canonical wake template into the payload; the Hermes route
     # template is just "{instruction}".
@@ -459,15 +475,29 @@ def post_escalate(payload: dict, root: Path, tier: dict, now,
     )
     url, body, headers = _escalate_request(rendered, secret, int(now()))
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    detail = ""
     try:
         open_fn = opener or urllib.request.urlopen
         with open_fn(req, timeout=10) as resp:
             status = resp.status
+        detail = "escalate_posted" if 200 <= status < 300 else f"escalate_error:http_{status}"
     except urllib.error.HTTPError as exc:
-        return f"escalate_error:http_{exc.code}"
+        detail = f"escalate_error:http_{exc.code}"
     except Exception as exc:
-        return f"escalate_error:{type(exc).__name__}"
-    return "escalate_posted" if 200 <= status < 300 else f"escalate_error:http_{status}"
+        detail = f"escalate_error:{type(exc).__name__}"
+    if detail == "escalate_posted":
+        try:
+            _atomic_write_json(wakes_path, {"date": today, "wakes": wakes + 1})
+        except OSError:
+            pass
+    if lock_file is not None:
+        try:
+            import fcntl as _f2
+            _f2.flock(lock_file, _f2.LOCK_UN)
+            lock_file.close()
+        except OSError:
+            pass
+    return detail
 
 
 # ---------------------------------------------------------------- card
@@ -477,6 +507,34 @@ def sock_path() -> Path:
         return Path(override)
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return Path(runtime) / "realmheart-companion.sock"
+
+
+def _card_budget_charge(root: Path, now) -> None:
+    path = root / "state" / "card-budget.json"
+    today = time.strftime("%Y-%m-%d", time.gmtime(now()))
+    calls = 0
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict) and saved.get("date") == today:
+            calls = int(saved.get("cards", 0))
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        _atomic_write_json(path, {"date": today, "cards": calls + 1})
+    except OSError:
+        pass
+
+
+def _card_budget_used(root: Path, now) -> int:
+    path = root / "state" / "card-budget.json"
+    today = time.strftime("%Y-%m-%d", time.gmtime(now()))
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict) and saved.get("date") == today:
+            return int(saved.get("cards", 0))
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0
 
 
 def deliver_card(notice_id: str, summary: str, urgency: str) -> str:
@@ -646,7 +704,18 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     summary = title or "(no title)"
     if body:
         summary = f"{summary}: {' '.join(body.split())[:160]}"
-    result["card"] = deliver_card(f"gate-{digest[:12]}", summary, urgency)
+    # Provenance footer (slice 8): where it came from, why shown.
+    footer = f"via {route} · {pending_verdict}"
+    if pending_verdict != "PASS":
+        footer += f" · {pending_reason}"
+    summary = f"{summary} — {footer}"
+    max_cards = int(rules.get("interrupt_budget", {}).get("max_cards_per_day", 10))
+    if _card_budget_used(root, now) >= max_cards:
+        result["card"] = "skipped:budget"
+    else:
+        result["card"] = deliver_card(f"gate-{digest[:12]}", summary[:300], urgency)
+        if result["card"] == "delivered":
+            _card_budget_charge(root, now)
     if pending_verdict == "ESCALATE":
         # Autonomous wake (Option A): main-agent webhook route.
         # Failure here never un-passes the alert (card already sent).

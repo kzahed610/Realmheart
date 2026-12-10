@@ -20,6 +20,7 @@ content_hash — keep in sync). Nothing here schedules or sends.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -64,8 +65,39 @@ def _demote(title: str, body: str, safety: str) -> tuple[str, bool]:
     return safety, False
 
 
+class _StoreLock:
+    """Exclusive flock on state/.agenda.lock for RMW sections
+    (round-42 MINOR fold-in). Falls back unlocked if the lock
+    file cannot be opened."""
+    def __init__(self, root: Path):
+        self.root = root
+        self.handle = None
+    def __enter__(self):
+        try:
+            (self.root / "state").mkdir(parents=True, exist_ok=True)
+            self.handle = open(self.root / "state" / ".agenda.lock", "a+")
+            fcntl.flock(self.handle, fcntl.LOCK_EX)
+        except OSError:
+            self.handle = None
+        return self
+    def __exit__(self, *exc):
+        if self.handle is not None:
+            try:
+                fcntl.flock(self.handle, fcntl.LOCK_UN)
+                self.handle.close()
+            except OSError:
+                pass
+        return False
+
+
 def add_item(root: Path, title: str, body: str, route: str, source: str,
              safety: str, now=time.time) -> dict:
+    with _StoreLock(root):
+        return _add_item_locked(root, title, body, route, source, safety, now)
+
+
+def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
+                     safety: str, now=time.time) -> dict:
     digest = content_hash(route, title, body)
     path = root / "state" / "agenda.json"
     items = _read_array(path)
@@ -90,6 +122,11 @@ def add_item(root: Path, title: str, body: str, route: str, source: str,
 
 
 def set_status(root: Path, id_prefix: str, status: str) -> dict:
+    with _StoreLock(root):
+        return _set_status_locked(root, id_prefix, status)
+
+
+def _set_status_locked(root: Path, id_prefix: str, status: str) -> dict:
     path = root / "state" / "agenda.json"
     items = _read_array(path)
     for it in items:
@@ -102,6 +139,12 @@ def set_status(root: Path, id_prefix: str, status: str) -> dict:
 
 def reject(root: Path, route: str, title: str, body: str, reason: str,
            now=time.time) -> dict:
+    with _StoreLock(root):
+        return _reject_locked(root, route, title, body, reason, now)
+
+
+def _reject_locked(root: Path, route: str, title: str, body: str, reason: str,
+                   now=time.time) -> dict:
     digest = content_hash(route, title, body)
     path = root / "state" / "rejected.json"
     entries = _read_array(path)
@@ -121,6 +164,18 @@ def reject(root: Path, route: str, title: str, body: str, reason: str,
     if changed:
         _write_array(agenda_path, items)
     return {"rejected": True, "id": digest[:12]}
+
+
+def reject_by_id(root: Path, notice_id: str, now=time.time) -> dict:
+    """Reject using the pending-approvals record for a card id
+    (widget Never-again button). Looks up route/title/body."""
+    pending = _read_array(root / "state" / "pending-approvals.json")
+    for entry in pending:
+        if isinstance(entry, dict) and entry.get("id") == notice_id:
+            return reject(root, str(entry.get("route", "manual")),
+                          str(entry.get("title", "")), str(entry.get("body", "")),
+                          "user-never-again", now=now)
+    return {"rejected": False, "reason": "not-found", "id": notice_id}
 
 
 def is_rejected(root: Path, route: str, title: str, body: str) -> bool:
@@ -159,12 +214,23 @@ def main(argv: list[str] | None = None) -> int:
     p_rej.add_argument("--body", default="")
     p_rej.add_argument("--reason", default="user-never-again")
 
+    p_byid = sub.add_parser("reject-by-id")
+    p_byid.add_argument("id")
+
     p_check = sub.add_parser("is-rejected")
     p_check.add_argument("--route", required=True)
     p_check.add_argument("--title", required=True)
     p_check.add_argument("--body", default="")
 
     args = ap.parse_args(argv)
+    try:
+        return _dispatch(args)
+    except OSError as exc:
+        print(json.dumps({"error": type(exc).__name__}))
+        return 1
+
+
+def _dispatch(args) -> int:
     if args.cmd == "add":
         print(json.dumps(add_item(args.root, args.title, args.body, args.route,
                                   args.source, args.safety)))
@@ -177,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
                                     "done" if args.cmd == "done" else "dropped")))
     elif args.cmd == "reject":
         print(json.dumps(reject(args.root, args.route, args.title, args.body, args.reason)))
+    elif args.cmd == "reject-by-id":
+        print(json.dumps(reject_by_id(args.root, args.id)))
     elif args.cmd == "is-rejected":
         print("yes" if is_rejected(args.root, args.route, args.title, args.body) else "no")
     return 0
