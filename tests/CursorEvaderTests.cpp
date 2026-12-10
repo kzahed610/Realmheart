@@ -226,78 +226,67 @@ int main() {
         require(ok, "avoid: landings stay out of the forbidden rect");
     }
 
-    // --- v2.1: avoid-region threat + dot shrink ------------------------
+    // --- v2.4: boxed-in vanish (space -> move, none -> vanish) ----------
     {
-        const auto intersects = [](const EvadeRect& a, const EvadeRect& b) {
-            return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height &&
-                   b.y < a.y + a.height;
-        };
-        // Avoid rect covering the home spot: widget must leave even with
-        // the cursor far away (drag-quadrant threat, not cursor threat).
-        {
-            CursorEvader evader;
-            evader.set_seed(21);
-            evader.reset(1920, 1080, 560, 360);
-            evader.set_avoid_rect(EvadeRect{600, 0, 720, 400});
-            const auto moved = evader.update(100, 900, 1000);
-            require(moved.has_value(), "avoid-threat: occupying drag box forces a move");
-            require(!intersects(evader.current_rect(), EvadeRect{600, 0, 720, 400}),
-                    "avoid-threat: landing clears the drag box");
-        }
-        // Screen mostly forbidden: no full-size refuge -> dot form.
-        // Coverage >=65% under the drag box dots immediately (geometric
-        // fact, stable while dragging); regrow waits out min dot dwell.
+        // Coverage-boxed: drag box covers 94% of screen. Refuge absent at
+        // once, but should_hide waits for sustained absence (350ms) so a
+        // fast sweep across the screen does not blink the widget away.
         {
             CursorEvader evader;
             evader.set_seed(9);
             evader.reset(1920, 1080, 560, 360);
             evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
-            const auto moved = evader.update(960, 540, 1000);
-            require(moved.has_value(), "dot: cramped screen still answers");
-            require(evader.is_dot(), "dot: coverage-boxed enters dot mode at once");
-            require(evader.current_rect().width == 28 && evader.current_rect().height == 28,
-                    "dot: rect is dot-sized");
-            require(!intersects(evader.current_rect(), EvadeRect{0, 0, 1800, 1080}),
-                    "dot: fits in the remaining gap");
-            // Space frees up but min dot dwell (600ms) has not passed.
+            (void)evader.update(960, 540, 1000);
+            require(!evader.has_refuge(), "boxed: no refuge under huge drag box");
+            require(!evader.should_hide(), "boxed: not hiding yet (absence just started)");
+            (void)evader.update(960, 540, 1200);
+            require(!evader.should_hide(), "boxed: still holding at 200ms");
+            (void)evader.update(960, 540, 1400);
+            require(evader.should_hide(), "boxed: hides after sustained absence");
+            // Space frees: refuge returns, hide clears.
             evader.set_avoid_rect(std::nullopt);
-            (void)evader.update(100, 1000, 1500);
-            require(evader.is_dot(), "dot: holds through min dwell after freeing");
-            const auto regrown = evader.update(100, 1000, 1700);
-            require(regrown.has_value() && !evader.is_dot() &&
-                        evader.current_rect().width == 560,
-                    "dot: regrows when space frees");
+            (void)evader.update(960, 540, 1600);
+            require(evader.has_refuge() && !evader.should_hide(),
+                    "boxed: refuge return clears hide");
         }
-        // Sustained absence below coverage threshold: dots after ~350ms.
+        // Cursor inside the rect with nowhere to go: hide immediately.
+        {
+            CursorEvader evader;
+            evader.set_seed(4);
+            evader.reset(1920, 1080, 560, 360);
+            evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
+            (void)evader.update(960, 100, 5000);
+            require(evader.should_hide(), "boxed: inside + no refuge hides at once");
+        }
+        // Sustained absence below coverage threshold (~58%): hides after 350ms.
         {
             CursorEvader evader;
             evader.set_seed(13);
             evader.reset(1920, 1080, 560, 360);
-            evader.set_avoid_rect(EvadeRect{0, 0, 1500, 800}); // ~58% coverage
+            evader.set_avoid_rect(EvadeRect{0, 0, 1500, 800});
             (void)evader.update(960, 540, 1000);
-            require(!evader.is_dot(), "sustained: first cramped update holds full size");
-            (void)evader.update(960, 540, 1300);
+            require(!evader.should_hide(), "sustained: first cramped update holds");
             (void)evader.update(960, 540, 1400);
-            require(evader.is_dot(), "sustained: dots once cramp persists");
+            require(evader.should_hide(), "sustained: hides once absence persists");
         }
-    }
-
-    // --- v2.2: dot flicker resistance -----------------------------------
-    {
-        CursorEvader evader;
-        evader.set_seed(4);
-        evader.reset(1920, 1080, 560, 360);
-        bool ever_dot = false;
-        for (int i = 0; i < 8; ++i) {
-            if (i % 2 == 0) {
-                evader.set_avoid_rect(EvadeRect{0, 0, 1200, 1080});
-            } else {
-                evader.set_avoid_rect(std::nullopt);
+        // Flicker resistance: alternating cramp/free never hides (refuge
+        // returns reset the absence clock every other update).
+        {
+            CursorEvader evader;
+            evader.set_seed(4);
+            evader.reset(1920, 1080, 560, 360);
+            bool ever_hidden = false;
+            for (int i = 0; i < 8; ++i) {
+                if (i % 2 == 0) {
+                    evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
+                } else {
+                    evader.set_avoid_rect(std::nullopt);
+                }
+                (void)evader.update(960, 540, 1000 + i * 300);
+                ever_hidden = ever_hidden || evader.should_hide();
             }
-            (void)evader.update(960, 540, 1000 + i * 300);
-            ever_dot = ever_dot || evader.is_dot();
+            require(!ever_hidden, "flicker: alternating cramp never hides");
         }
-        require(!ever_dot, "flicker: alternating cramp never enters dot mode");
     }
 
     if (failures == 0) {

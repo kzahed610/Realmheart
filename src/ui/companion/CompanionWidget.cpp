@@ -282,7 +282,7 @@ void CompanionController::toggle() {
     } else {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
         evader_.go_home();
-        set_dot_mode(false);
+        evade_concealed_ = false;
         if (evade_screen_width_ > 0) {
             apply_evade_rect(evader_.home_rect());
         }
@@ -295,7 +295,7 @@ void CompanionController::show() {
         // Explicit opens restore the dock home; mark-mode evasion may
         // leave the widget settled elsewhere between sessions.
         evader_.go_home();
-        set_dot_mode(false);
+        evade_concealed_ = false;
         if (evade_screen_width_ > 0) {
             apply_evade_rect(evader_.home_rect());
         }
@@ -448,13 +448,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(footer_row), fullscreen_button);
     gtk_box_append(GTK_BOX(content), footer_row);
 
-    panel_content_ = content;
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), content);
-    dot_widget_ = gtk_drawing_area_new();
-    gtk_widget_add_css_class(dot_widget_, "realmheart-companion-dot");
-    gtk_widget_set_size_request(dot_widget_, 28, 28);
-    gtk_widget_set_visible(dot_widget_, FALSE);
-    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), dot_widget_);
     {
         auto* strip_gesture = gtk_gesture_click_new();
         gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(strip_gesture), GDK_BUTTON_PRIMARY);
@@ -996,20 +990,6 @@ std::pair<int, int> CompanionController::monitor_geometry_size() const {
     return {geometry.width, geometry.height};
 }
 
-void CompanionController::set_dot_mode(bool dot) {
-    if (dot == dot_mode_widget_ || panel_content_ == nullptr || dot_widget_ == nullptr) {
-        return;
-    }
-    dot_mode_widget_ = dot;
-    gtk_widget_set_visible(panel_content_, !dot);
-    gtk_widget_set_visible(dot_widget_, dot);
-    if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, dot ? 28 : 560, dot ? 28 : 360);
-    }
-    if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), dot ? 28 : 560, dot ? 28 : 360);
-    }
-}
 
 void CompanionController::apply_evade_rect(const services::companion::EvadeRect& rect) {
     if (window_ == nullptr) {
@@ -1068,8 +1048,21 @@ void CompanionController::begin_manual_capture() {
         evader_.reset(mon_w, mon_h, widget_w, widget_h);
     }
     ensure_annotation().set_motion_callback([this](int cx, int cy) {
-        if (const auto rect = evader_.update(cx, cy, g_get_monotonic_time() / 1000)) {
-            set_dot_mode(evader_.is_dot());
+        const auto rect = evader_.update(cx, cy, g_get_monotonic_time() / 1000);
+        if (evader_.should_hide()) {
+            // Boxed in: no refuge anywhere — vanish rather than sit
+            // in the user's drag box (space -> move, none -> vanish).
+            if (!evade_concealed_) {
+                evade_concealed_ = true;
+                set_revealed(false);
+            }
+            return;
+        }
+        if (evade_concealed_) {
+            evade_concealed_ = false;
+            set_revealed(true);
+        }
+        if (rect) {
             apply_evade_rect(*rect);
         }
     });
@@ -1085,9 +1078,13 @@ void CompanionController::begin_manual_capture() {
             ensure_annotation().set_motion_callback(nullptr);
             ensure_annotation().set_avoid_callback(nullptr);
             evader_.set_avoid_rect(std::nullopt);
-            // Marking finished: return to the dock home (dot off).
+            // Marking finished: reshow if evasion concealed us, then
+            // return to the dock home.
+            if (evade_concealed_) {
+                evade_concealed_ = false;
+                set_revealed(true);
+            }
             evader_.go_home();
-            set_dot_mode(false);
             apply_evade_rect(evader_.home_rect());
             if (!has_rect) {
                 auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
@@ -1152,7 +1149,7 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
                   static_cast<unsigned long long>(generation),
                   static_cast<unsigned long long>(annotation_gen_));
     }
-    set_dot_mode(false);
+    evade_concealed_ = false;
     if (!revealed_) {
         set_revealed(true);
     }

@@ -139,7 +139,6 @@ private:
     [[nodiscard]] int monitor_scale_factor() const;
     [[nodiscard]] std::pair<int, int> monitor_geometry_size() const;
     void apply_evade_rect(const services::companion::EvadeRect& rect);
-    void set_dot_mode(bool dot);
     // Focused window class via hyprctl (point_at browser guard);
     // nullopt = probe failed (caller fails closed).
     [[nodiscard]] std::optional<std::string> focused_window_class() const;
@@ -180,9 +179,7 @@ private:
     GtkWidget* input_row_ = nullptr;
     GtkWidget* footer_row_ = nullptr;
     GtkWidget* attachment_box_ = nullptr;
-    GtkWidget* panel_content_ = nullptr;
-    GtkWidget* dot_widget_ = nullptr;
-    bool dot_mode_widget_ = false;
+    bool evade_concealed_ = false;
     services::companion::CursorEvader evader_;
     int evade_screen_width_ = 0;
     int evade_screen_height_ = 0;

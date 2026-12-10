@@ -20,8 +20,10 @@ namespace realmheart::services::companion {
 // directions, and a short dwell between moves (escape from inside
 // the rect always immediate) prevents jitter. An optional avoid
 // rect (e.g. the user's growing drag selection) is treated as
-// forbidden space. Visual treatment (how moving looks) is the
-// caller's concern — this type only decides WHERE to be.
+// forbidden space. When no full-size refuge exists (sustained, or
+// cursor inside the rect), should_hide() asks the caller to conceal
+// the surface instead of moving it. Visual treatment (how moving
+// looks) is the caller's concern — this type only decides WHERE.
 
 struct EvadeRect {
     int x = 0;
@@ -56,9 +58,13 @@ public:
     // Also resets velocity/momentum so the next session starts clean.
     void go_home();
 
-    // True while the evader has shrunk the widget to dot form because
-    // no full-size rect could clear both cursor and avoid region.
-    [[nodiscard]] bool is_dot() const { return dot_mode_; }
+    // Refuge state from the last update: a full-size rect exists that
+    // clears the predicted cursor and avoids the avoid region.
+    [[nodiscard]] bool has_refuge() const { return has_refuge_; }
+    // Boxed in: no refuge, sustained (or cursor inside the rect).
+    // Callers conceal the widget while this holds (vanish instead of
+    // dot-shrink — decided 2026-12-10: space -> move, none -> vanish).
+    [[nodiscard]] bool should_hide() const { return should_hide_; }
 
     // Deterministic seeding for tests.
     void set_seed(std::uint64_t seed) { rng_.seed(seed); }
@@ -88,13 +94,9 @@ private:
     double dir_y_ = 0.0;
     bool has_dir_ = false;
     std::int64_t last_move_ms_ = 0;
-    bool dot_mode_ = false;
-    int dot_entry_streak_ = 0;
-    int dot_exit_streak_ = 0;
+    bool has_refuge_ = true;
+    bool should_hide_ = false;
     std::int64_t refuge_absent_since_ms_ = 0;
-    bool dot_since_valid_ = false;
-    std::int64_t dot_since_ms_ = 0;
-    static constexpr int kDotSize = 28;
 };
 
 } // namespace realmheart::services::companion

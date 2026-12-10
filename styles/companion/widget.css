@@ -168,9 +168,3 @@
   padding: 2px 8px;
 }
 
-.realmheart-companion-dot {
-  background-color: @rh_primary;
-  border-radius: 14px;
-  min-width: 28px;
-  min-height: 28px;
-}
