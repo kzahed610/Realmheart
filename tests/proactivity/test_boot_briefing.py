@@ -117,6 +117,22 @@ class BriefingTests(unittest.TestCase):
             self.assertNotIn("card", r2)  # card half not repeated
             self.assertEqual(len(posts), 1)
 
+    def test_corrupt_context_shapes_never_crash(self) -> None:
+        # Round-40 MAJOR regression: non-dict context.json shapes
+        # must degrade to empty context, never crash the briefing.
+        for blob in ("null", "[]", '"text"', "42", '{"focused": "str"}',
+                     '{"focused": [1,2]}', '{"workspace": {"x": 1}}'):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                seed_state(root)
+                (root / "state" / "context.json").write_text(blob, encoding="utf-8")
+                env = root / "companion.env"
+                env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
+                def opener(req, timeout=None):
+                    return FakeResponse()
+                r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
+                self.assertEqual(r["wake"], "wake_posted", blob)
+
     def test_pause_skips_everything(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

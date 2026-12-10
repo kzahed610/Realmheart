@@ -85,6 +85,12 @@ def assemble_envelope(root: Path, now) -> dict:
         except OSError:
             pass
     context = _read_json(root / "state" / "context.json", {})
+    if not isinstance(context, dict):
+        context = {}  # corrupt/odd state must never kill the briefing
+    focused_raw = context.get("focused")
+    focused = focused_raw if isinstance(focused_raw, dict) else {}
+    workspace_raw = context.get("workspace")
+    workspace = workspace_raw if isinstance(workspace_raw, (str, int)) else None
     schedule_text = ""
     hyp = root / "state" / "schedule-hypothesis.md"
     if hyp.is_file():
@@ -99,8 +105,8 @@ def assemble_envelope(root: Path, now) -> dict:
         "pending_titles": pending_titles,
         "rate_limit_notes": rate_notes,
         "audit_verdicts_recent": verdicts,
-        "last_workspace": context.get("workspace"),
-        "last_focused_class": (context.get("focused") or {}).get("class"),
+        "last_workspace": workspace,
+        "last_focused_class": focused.get("class"),
         "schedule_excerpt": schedule_text,
     }
 
