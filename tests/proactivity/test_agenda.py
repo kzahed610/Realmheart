@@ -85,6 +85,15 @@ class AgendaTests(unittest.TestCase):
                          "agenda.py add", "CONSULT"):
             self.assertIn(fragment, t)
 
+    def test_drop_writes_dropped_status(self) -> None:
+        # CLI verb "drop" maps to status "dropped" (not "drop").
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            r = agenda.add_item(root, "Task two", "", "manual", "manual", "consult",
+                                now=lambda: 10)
+            out = agenda.set_status(root, r["id"], "dropped")
+            self.assertEqual(out["status"], "dropped")
+
     def test_hash_matches_gate_formula(self) -> None:
         self.assertEqual(
             agenda.content_hash("backup-sync", "Backup FAILED", "rsync  exit   23"),

@@ -173,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
                  if isinstance(i, dict) and i.get("status") == args.status]
         print(json.dumps(items, ensure_ascii=False, indent=1))
     elif args.cmd in ("done", "drop"):
-        print(json.dumps(set_status(args.root, args.id, args.cmd)))
+        print(json.dumps(set_status(args.root, args.id,
+                                    "done" if args.cmd == "done" else "dropped")))
     elif args.cmd == "reject":
         print(json.dumps(reject(args.root, args.route, args.title, args.body, args.reason)))
     elif args.cmd == "is-rejected":
