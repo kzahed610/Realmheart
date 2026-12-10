@@ -985,9 +985,14 @@ void CompanionController::on_inbox_never_again_clicked(GtkButton* button, gpoint
                 proc, nullptr,
                 [](GObject* source, GAsyncResult* result, gpointer) {
                     GError* err = nullptr;
-                    g_subprocess_wait_finish(G_SUBPROCESS(source), result, &err);
+                    const gboolean ok = g_subprocess_wait_finish(G_SUBPROCESS(source), result, &err);
+                    if (!ok || !g_subprocess_get_exit_status(G_SUBPROCESS(source)) == 0) {
+                        g_debug("companion: agenda reject-by-id failed (ok=%d status=%d): %s",
+                                ok ? 1 : 0,
+                                g_subprocess_get_exit_status(G_SUBPROCESS(source)),
+                                err != nullptr ? err->message : "nonzero exit");
+                    }
                     if (err != nullptr) {
-                        g_debug("companion: agenda reject-by-id failed: %s", err->message);
                         g_error_free(err);
                     }
                     g_object_unref(source);
