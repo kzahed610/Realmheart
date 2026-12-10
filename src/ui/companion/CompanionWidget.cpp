@@ -612,6 +612,14 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
     for (const auto& effect : effects) {
         switch (effect.kind) {
             case EffectKind::ShowWidget:
+                // Global proactivity pause sentinel gates EVERY open
+                // path (wake word, urgent notices, nudges), not just
+                // user gestures. Already-revealed widgets are left
+                // alone (don't yank UI mid-interaction).
+                if (!revealed_ && proactivity_paused()) {
+                    note_proactivity_paused();
+                    break;
+                }
                 if ((voice_phase_ == VoicePhase::Listening ||
                      voice_phase_ == VoicePhase::Thinking ||
                      voice_phase_ == VoicePhase::Speaking) &&
