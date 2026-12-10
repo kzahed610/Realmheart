@@ -506,6 +506,23 @@ class EscalateTests(unittest.TestCase):
                 root, now=lambda: 1_700_000_100)
             self.assertEqual(r["verdict"], "PASS")
 
+    def test_invalid_deny_regex_falls_back_to_literal(self) -> None:
+        # Round-37 MINOR fold-in: invalid patterns match literally
+        # instead of failing open.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            (root / "config" / "denylist.yaml").write_text(
+                'deny_path_patterns:\n  - "[unclosed"\n', encoding="utf-8")
+            r = gate.process(
+                {"route": "manual-test", "title": "Sync", "body": "wrote [unclosed bracket file"},
+                root, now=lambda: 1_700_000_000)
+            self.assertEqual((r["verdict"], r["reason"]), ("SILENT", "denylist"))
+            r = gate.process(
+                {"route": "manual-test", "title": "Sync ok", "body": "clean"},
+                root, now=lambda: 1_700_000_100)
+            self.assertEqual(r["verdict"], "PASS")
+
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

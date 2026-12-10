@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Schedule hypothesis (Phase 8 slice 5b).
+
+Turns the routine-sweep digest (+ wizard answers recorded in
+state/onboarding-answers.json) into a plain-text hypothesis
+file with per-entry confidence. Presented for correction,
+never treated as fact; nothing is scheduled from it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def build_hypothesis(digest: dict, answers: dict, now_iso: str) -> str:
+    hist = digest.get("hour_histogram") or [0] * 24
+    peak = max(hist) if hist else 0
+    lines = [
+        "# Schedule hypothesis (UNVERIFIED — correct freely)",
+        f"Generated: {now_iso}",
+        "",
+    ]
+
+    # Active windows: contiguous hours at >=25% of peak activity.
+    if peak > 0:
+        threshold = max(1, peak // 4)
+        windows: list[tuple[int, int]] = []
+        start: int | None = None
+        for hour in range(25):
+            active = hour < 24 and hist[hour] >= threshold
+            if active and start is None:
+                start = hour
+            elif not active and start is not None:
+                windows.append((start, hour))
+                start = None
+        lines.append("## Inferred active windows (file activity)")
+        for a, b in windows:
+            span = hist[a:b]
+            conf = sum(span) / (peak * max(1, b - a))
+            lines.append(
+                f"- ~{a:02d}:00–{(b % 24):02d}:00 "
+                f"(confidence {conf:.2f}, source: file-activity digest)"
+            )
+        # Quietest stretch as sleep candidate.
+        quiet_start, quiet_len = 0, 0
+        cur_start, cur_len = 0, 0
+        for hour in range(24):
+            if hist[hour] < threshold:
+                cur_len += 1
+                if cur_len > quiet_len:
+                    quiet_start, quiet_len = cur_start, cur_len
+            else:
+                cur_start, cur_len = hour + 1, 0
+        if quiet_len >= 4:
+            lines.append(
+                f"- likely quiet/sleep ~{quiet_start:02d}:00–"
+                f"{(quiet_start + quiet_len) % 24:02d}:00 "
+                f"(confidence 0.50, source: longest low-activity stretch)"
+            )
+    else:
+        lines.append("## Inferred active windows (file activity)")
+        lines.append("- (no file activity in digest — hypothesis unavailable)")
+
+    entries = answers.get("entries") if isinstance(answers, dict) else None
+    lines.append("")
+    lines.append("## Your stated routine (from onboarding answers)")
+    if entries:
+        for e in entries:
+            if isinstance(e, dict) and e.get("label"):
+                lines.append(f"- {e['label']}: {e.get('window_text', '')} "
+                             f"(user-stated, unverified)")
+    else:
+        lines.append("- (none recorded yet)")
+
+    lines.append("")
+    lines.append("## Notes")
+    lines.append("- Confidence is a heuristic score, not a probability.")
+    lines.append("- Nothing is scheduled from this file; enablement is a manual step.")
+    return "\n".join(lines) + "\n"
+
+
+def default_root() -> Path:
+    cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(cfg) / "realmheart" / "proactivity"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--root", type=Path, default=default_root())
+    ap.add_argument("--digest", type=Path, default=None)
+    ap.add_argument("--answers", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
+    args = ap.parse_args(argv)
+
+    root = args.root
+    digest_path = args.digest or (root / "state" / "routine-digest.json")
+    answers_path = args.answers or (root / "state" / "onboarding-answers.json")
+    out = args.out or (root / "state" / "schedule-hypothesis.md")
+
+    try:
+        digest = json.loads(digest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read digest {digest_path}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        answers = json.loads(answers_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        answers = {}
+
+    import datetime
+    now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    text = build_hypothesis(digest, answers, now_iso)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(out)
+    print(f"hypothesis -> {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

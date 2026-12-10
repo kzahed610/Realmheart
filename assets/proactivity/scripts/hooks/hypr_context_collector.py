@@ -40,8 +40,11 @@ MAX_OBSERVATIONS_BYTES = 5_000_000
 # as "[denied]" (context without identity — slice-5 decision D2).
 BUILTIN_DENIED_CLASSES = {
     "keepassxc", "keepass", "bitwarden", "1password", "proton pass",
-    "gnome-keyring", "kwalletmanager",
+    "gnome-keyring", "kwalletmanager", "enpass", "dashlane",
+    "lastpass", "nordpass", "seahorse", "ssh-askpass",
 }
+# Prefix-denied classes (pinentry variants: pinentry-qt, pinentry-gtk-2...)
+BUILTIN_DENIED_PREFIXES = ("pinentry",)
 DENIED_LABEL = "[denied]"
 
 
@@ -161,7 +164,11 @@ class Collector:
         title events must never re-leak into it (round-37)."""
         if cls == DENIED_LABEL:
             return DENIED_LABEL, None
-        if cls.lower() in self.denylist.get("deny_classes", set()):
+        lowered_cls = cls.lower()
+        if (
+            lowered_cls in self.denylist.get("deny_classes", set())
+            or lowered_cls.startswith(BUILTIN_DENIED_PREFIXES)
+        ):
             return DENIED_LABEL, None
         out_title = self._title(title)
         if out_title:

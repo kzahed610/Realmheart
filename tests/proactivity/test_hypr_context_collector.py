@@ -217,6 +217,15 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(snap["windows"][0]["class"], "[denied]")
             self.assertIsNone(snap["windows"][0]["title"])
 
+    def test_pinentry_prefix_denied_builtin(self) -> None:
+        # Round-37 MINOR fold-in: pinentry* credential prompts.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = self._collector(root)
+            c.feed_hyprland("openwindow>>0xa,1,pinentry-qt,Password:")
+            snap = self._read(root, "state/context.json")
+            self.assertEqual(snap["windows"][0]["class"], "[denied]")
+
     def test_login1_sleep_wake_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

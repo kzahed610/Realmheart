@@ -459,6 +459,15 @@ def deliver_card(notice_id: str, summary: str, urgency: str) -> str:
         return f"unreachable:{type(exc).__name__}"
 
 
+def _deny_search(pattern: str, text: str) -> bool:
+    """Denylist matching never fails open (round-37 MINOR):
+    an invalid regex degrades to literal substring search."""
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return pattern.lower() in text.lower()
+
+
 def _safe_search(pattern: str, text: str) -> bool:
     try:
         return re.search(pattern, text, re.IGNORECASE) is not None
@@ -490,7 +499,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     # Denylist (slice 5): payloads referencing denied paths drop
     # silently, audit-only (no ledger poison, like pause).
     deny_hits = [pat for pat in load_denylist_patterns(root)
-                 if _safe_search(pat, f"{title} {body}")]
+                 if _deny_search(pat, f"{title} {body}")]
     if deny_hits:
         result.update(verdict="SILENT", reason="denylist")
         _append_audit(root, {"ts": ts, **result})
