@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
+#include <random>
 
 namespace realmheart::services::companion {
 
@@ -8,21 +10,15 @@ namespace realmheart::services::companion {
 //
 // Pure layout logic, deliberately mode-agnostic: any future mode that
 // needs the widget out of the cursor's way drives the same update()
-// loop. Slots are the six edge/corner positions on the monitor; the
-// widget picks the slot maximizing cursor clearance whenever the
-// cursor threatens the current slot. Hysteresis prevents oscillation:
-// the widget only moves when the best slot beats the current slot's
-// clearance by a wide margin. Visual treatment (how moving looks) is
-// the caller's concern — this type only decides WHERE to be.
-
-enum class EvadeSlot {
-    TopLeft,
-    TopCenter,
-    TopRight,
-    BottomLeft,
-    BottomCenter,
-    BottomRight,
-};
+// loop. Movement vocabulary is free placement over a coarse position
+// grid (edges, corners, and interior fractions), not fixed slots:
+// when the cursor threatens the current rect, the best-clearance
+// candidates compete and the evader picks RANDOMLY among near-best
+// ones, so successive dodges mix up/down/left/right instead of
+// ping-ponging between two corners. Hysteresis (a candidate must
+// beat current clearance by a wide margin) prevents oscillation.
+// Visual treatment (how moving looks) is the caller's concern —
+// this type only decides WHERE to be.
 
 struct EvadeRect {
     int x = 0;
@@ -33,36 +29,40 @@ struct EvadeRect {
 
 class CursorEvader {
 public:
-    explicit CursorEvader(EvadeSlot home = EvadeSlot::TopCenter) : home_(home), current_(home) {}
+    CursorEvader() = default;
 
-    // (Re)arm for a known screen/widget geometry. Keeps the current slot.
+    // (Re)arm for a known screen/widget geometry. Keeps the current rect.
     void reset(int screen_width, int screen_height, int widget_width, int widget_height);
 
     // Feed a cursor position (logical screen coordinates). Returns the
-    // slot to move to, or nullopt to stay. The first move away from
-    // home also records that evasion happened (moved_away()).
-    std::optional<EvadeSlot> update(int cursor_x, int cursor_y);
+    // rect to move to, or nullopt to stay.
+    std::optional<EvadeRect> update(int cursor_x, int cursor_y);
 
-    [[nodiscard]] EvadeSlot slot() const { return current_; }
-    [[nodiscard]] EvadeSlot home() const { return home_; }
-    [[nodiscard]] bool moved_away() const { return current_ != home_; }
+    [[nodiscard]] EvadeRect current_rect() const { return current_; }
+    [[nodiscard]] EvadeRect home_rect() const { return home_; }
+    [[nodiscard]] bool moved_away() const {
+        return current_.x != home_.x || current_.y != home_.y;
+    }
 
-    // Forget the current slot back to home (next update may re-dodge).
+    // Forget the current rect back to home (next update may re-dodge).
     void go_home() { current_ = home_; }
 
-    [[nodiscard]] EvadeRect rect_for(EvadeSlot slot) const;
-    [[nodiscard]] EvadeRect current_rect() const { return rect_for(current_); }
+    // Deterministic seeding for tests.
+    void set_seed(std::uint64_t seed) { rng_.seed(seed); }
 
     // Distance from a point to a rect: 0 when inside, else the gap.
     static int distance_to_rect(int px, int py, const EvadeRect& rect);
 
 private:
-    EvadeSlot home_ = EvadeSlot::TopCenter;
-    EvadeSlot current_ = EvadeSlot::TopCenter;
+    [[nodiscard]] EvadeRect home_for(int screen_w, int screen_h, int widget_w, int widget_h) const;
+
+    EvadeRect home_{};
+    EvadeRect current_{};
     int screen_width_ = 0;
     int screen_height_ = 0;
     int widget_width_ = 0;
     int widget_height_ = 0;
+    std::mt19937_64 rng_{std::random_device{}()};
 };
 
 } // namespace realmheart::services::companion

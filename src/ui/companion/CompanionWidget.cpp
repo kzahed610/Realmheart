@@ -978,32 +978,23 @@ std::pair<int, int> CompanionController::monitor_geometry_size() const {
     return {geometry.width, geometry.height};
 }
 
-void CompanionController::apply_evade_slot(services::companion::EvadeSlot slot) {
-    if (window_ == nullptr || evade_screen_width_ <= 0) {
+void CompanionController::apply_evade_rect(const services::companion::EvadeRect& rect) {
+    if (window_ == nullptr) {
         return;
     }
-    using services::companion::EvadeSlot;
-    const auto rect = evader_.rect_for(slot);
-    const bool anchor_left = slot == EvadeSlot::TopLeft || slot == EvadeSlot::TopCenter ||
-                             slot == EvadeSlot::BottomLeft || slot == EvadeSlot::BottomCenter;
-    const bool anchor_top = slot == EvadeSlot::TopLeft || slot == EvadeSlot::TopCenter ||
-                            slot == EvadeSlot::TopRight;
-    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT, anchor_left);
-    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, !anchor_left);
-    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP, anchor_top);
-    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, !anchor_top);
+    // Free placement: TOP+LEFT anchors with rect offsets as margins can
+    // put the surface anywhere on the monitor. (Instant move for now;
+    // glide/animation is the later UI slice.)
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, FALSE);
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+    gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
-                         anchor_left ? static_cast<guint>(std::max(0, rect.x)) : 0);
-    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT,
-                         anchor_left ? 0
-                                     : static_cast<guint>(std::max(
-                                           0, evade_screen_width_ - (rect.x + rect.width))));
+                         static_cast<guint>(std::max(0, rect.x)));
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
-                         anchor_top ? static_cast<guint>(std::max(0, rect.y)) : 0);
-    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM,
-                         anchor_top ? 0
-                                    : static_cast<guint>(std::max(
-                                          0, evade_screen_height_ - (rect.y + rect.height))));
+                         static_cast<guint>(std::max(0, rect.y)));
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, 0);
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
 }
 
 std::optional<std::string> CompanionController::focused_window_class() const {
@@ -1044,15 +1035,15 @@ void CompanionController::begin_manual_capture() {
         evader_.reset(mon_w, mon_h, widget_w, widget_h);
     }
     ensure_annotation().set_motion_callback([this](int cx, int cy) {
-        if (const auto slot = evader_.update(cx, cy)) {
-            apply_evade_slot(*slot);
+        if (const auto rect = evader_.update(cx, cy)) {
+            apply_evade_rect(*rect);
         }
     });
     ensure_annotation().begin_selection(
         [this, generation](bool has_rect, int x, int y, int width, int height) {
             ensure_annotation().set_motion_callback(nullptr);
             evader_.go_home();
-            apply_evade_slot(evader_.home());
+            apply_evade_rect(evader_.home_rect());
             if (!has_rect) {
                 auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
                 cancelled.generation = generation;

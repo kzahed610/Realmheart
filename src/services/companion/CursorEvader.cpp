@@ -2,23 +2,32 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
+#include <vector>
 
 namespace realmheart::services::companion {
 namespace {
 
 // Cursor closer than this (px) to the widget rect counts as a threat.
 constexpr int kThreatMarginPx = 140;
-// A candidate slot must beat the current slot's clearance by at least
-// this many px before the widget actually moves (anti-oscillation).
+// A candidate must beat the current clearance by at least this many
+// px before the widget actually moves (anti-oscillation).
 constexpr int kHysteresisPx = 96;
+// Candidates within this fraction of the best clearance compete in
+// the random pick, which is what mixes dodge directions.
+constexpr int kNearBestPercent = 85;
 
-constexpr std::array<EvadeSlot, 6> kSlots = {
-    EvadeSlot::TopLeft, EvadeSlot::TopCenter, EvadeSlot::TopRight,
-    EvadeSlot::BottomLeft, EvadeSlot::BottomCenter, EvadeSlot::BottomRight,
-};
+std::array<int, 5> axis_positions(int screen, int widget) {
+    const int max_pos = std::max(0, screen - widget);
+    return {0, max_pos / 4, max_pos / 2, (max_pos * 3) / 4, max_pos};
+}
 
 } // namespace
+
+EvadeRect CursorEvader::home_for(int screen_w, int screen_h, int widget_w, int widget_h) const {
+    const int w = std::min(widget_w, screen_w);
+    const int h = std::min(widget_h, screen_h);
+    return {std::max(0, (screen_w - w) / 2), 0, w, h};
+}
 
 void CursorEvader::reset(int screen_width, int screen_height, int widget_width,
                          int widget_height) {
@@ -26,22 +35,19 @@ void CursorEvader::reset(int screen_width, int screen_height, int widget_width,
     screen_height_ = std::max(0, screen_height);
     widget_width_ = std::max(0, widget_width);
     widget_height_ = std::max(0, widget_height);
-}
-
-EvadeRect CursorEvader::rect_for(EvadeSlot slot) const {
-    const int w = std::min(widget_width_, screen_width_);
-    const int h = std::min(widget_height_, screen_height_);
-    const int center_x = std::max(0, (screen_width_ - w) / 2);
-    const int bottom_y = std::max(0, screen_height_ - h);
-    switch (slot) {
-        case EvadeSlot::TopLeft: return {0, 0, w, h};
-        case EvadeSlot::TopCenter: return {center_x, 0, w, h};
-        case EvadeSlot::TopRight: return {screen_width_ - w, 0, w, h};
-        case EvadeSlot::BottomLeft: return {0, bottom_y, w, h};
-        case EvadeSlot::BottomCenter: return {center_x, bottom_y, w, h};
-        case EvadeSlot::BottomRight: return {screen_width_ - w, bottom_y, w, h};
+    home_ = home_for(screen_width_, screen_height_, widget_width_, widget_height_);
+    // First arm (or geometry change) starts from home; a re-arm mid-mode
+    // keeps the current rect clamped into the new geometry.
+    if (current_.width <= 0 && current_.height <= 0) {
+        current_ = home_;
+    } else {
+        const int w = std::min(widget_width_, screen_width_);
+        const int h = std::min(widget_height_, screen_height_);
+        current_.x = std::clamp(current_.x, 0, std::max(0, screen_width_ - w));
+        current_.y = std::clamp(current_.y, 0, std::max(0, screen_height_ - h));
+        current_.width = w;
+        current_.height = h;
     }
-    return {0, 0, w, h};
 }
 
 int CursorEvader::distance_to_rect(int px, int py, const EvadeRect& rect) {
@@ -55,38 +61,55 @@ int CursorEvader::distance_to_rect(int px, int py, const EvadeRect& rect) {
     if (dy == 0) {
         return dx;
     }
-    // Corner region: euclidean-ish via integer sqrt-free approximation
-    // (max axis dominates perception within a few px; keeps it cheap).
+    // Corner region: max axis dominates perception within a few px.
     return std::max(dx, dy);
 }
 
-std::optional<EvadeSlot> CursorEvader::update(int cursor_x, int cursor_y) {
+std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y) {
     if (screen_width_ <= 0 || screen_height_ <= 0 || widget_width_ <= 0 ||
         widget_height_ <= 0) {
         return std::nullopt;
     }
-    const EvadeRect current = current_rect();
-    const int current_clearance = distance_to_rect(cursor_x, cursor_y, current);
+    const int current_clearance = distance_to_rect(cursor_x, cursor_y, current_);
     if (current_clearance >= kThreatMarginPx) {
-        return std::nullopt; // cursor is comfortably away; stay put
+        return std::nullopt; // cursor comfortably away; stay put
     }
-    std::optional<EvadeSlot> best_slot;
-    int best_clearance = current_clearance;
-    for (const EvadeSlot slot : kSlots) {
-        if (slot == current_) {
-            continue;
-        }
-        const int clearance = distance_to_rect(cursor_x, cursor_y, rect_for(slot));
-        if (clearance > best_clearance) {
-            best_clearance = clearance;
-            best_slot = slot;
+    const int w = std::min(widget_width_, screen_width_);
+    const int h = std::min(widget_height_, screen_height_);
+    struct Scored {
+        EvadeRect rect;
+        int clearance;
+    };
+    std::vector<Scored> candidates;
+    int best = current_clearance;
+    for (const int x : axis_positions(screen_width_, w)) {
+        for (const int y : axis_positions(screen_height_, h)) {
+            const EvadeRect rect{x, y, w, h};
+            if (rect.x == current_.x && rect.y == current_.y) {
+                continue;
+            }
+            const int clearance = distance_to_rect(cursor_x, cursor_y, rect);
+            candidates.push_back({rect, clearance});
+            best = std::max(best, clearance);
         }
     }
-    if (!best_slot.has_value() || best_clearance < current_clearance + kHysteresisPx) {
+    if (best < current_clearance + kHysteresisPx) {
         return std::nullopt; // nowhere meaningfully better; stay (no oscillation)
     }
-    current_ = *best_slot;
-    return best_slot;
+    const int threshold = (best * kNearBestPercent) / 100;
+    std::vector<Scored> near_best;
+    for (const Scored& c : candidates) {
+        if (c.clearance >= threshold) {
+            near_best.push_back(c);
+        }
+    }
+    if (near_best.empty()) {
+        return std::nullopt;
+    }
+    std::uniform_int_distribution<std::size_t> pick(0, near_best.size() - 1);
+    const EvadeRect chosen = near_best[pick(rng_)].rect;
+    current_ = chosen;
+    return chosen;
 }
 
 } // namespace realmheart::services::companion

@@ -138,7 +138,7 @@ private:
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
     [[nodiscard]] std::pair<int, int> monitor_geometry_size() const;
-    void apply_evade_slot(services::companion::EvadeSlot slot);
+    void apply_evade_rect(const services::companion::EvadeRect& rect);
     // Focused window class via hyprctl (point_at browser guard);
     // nullopt = probe failed (caller fails closed).
     [[nodiscard]] std::optional<std::string> focused_window_class() const;
