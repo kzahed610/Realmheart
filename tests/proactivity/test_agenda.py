@@ -145,7 +145,8 @@ class AgendaTests(unittest.TestCase):
             (state / "pending-approvals.json").write_text(json.dumps([
                 {"id": "abc123", "route": "backup-sync", "title": "Backup FAILED", "body": "exit 23"},
             ]), encoding="utf-8")
-            out = agenda.reject_by_id(root, "abc123", now=lambda: 42)
+            # card ids carry the gate- prefix; pending ids are bare
+            out = agenda.reject_by_id(root, "gate-abc123", now=lambda: 42)
             self.assertTrue(out["rejected"])
             self.assertTrue(agenda.is_rejected(root, "backup-sync", "Backup FAILED", "exit 23"))
             # unknown id is a clean no-op

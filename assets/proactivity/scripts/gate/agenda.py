@@ -168,10 +168,12 @@ def _reject_locked(root: Path, route: str, title: str, body: str, reason: str,
 
 def reject_by_id(root: Path, notice_id: str, now=time.time) -> dict:
     """Reject using the pending-approvals record for a card id
-    (widget Never-again button). Looks up route/title/body."""
+    (widget Never-again button). Looks up route/title/body.
+    Card ids carry a "gate-" prefix; pending ids are bare hashes."""
+    wanted = notice_id.removeprefix("gate-")
     pending = _read_array(root / "state" / "pending-approvals.json")
     for entry in pending:
-        if isinstance(entry, dict) and entry.get("id") == notice_id:
+        if isinstance(entry, dict) and entry.get("id") == wanted:
             return reject(root, str(entry.get("route", "manual")),
                           str(entry.get("title", "")), str(entry.get("body", "")),
                           "user-never-again", now=now)
