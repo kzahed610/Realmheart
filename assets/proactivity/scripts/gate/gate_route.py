@@ -214,9 +214,14 @@ def _entry_ts(entry: dict) -> int:
         return 0
 
 
-def content_hash(route: str, title: str, body: str) -> str:
+def content_hash(route: str, title: str, body: str, dedupe_key: str = "") -> str:
     normalized_body = " ".join(body.lower().split())
     raw = f"{route}\n{title.strip().lower()}\n{normalized_body}"
+    if dedupe_key:
+        # Occurrence-scoped identity (slice 11 reminders): same
+        # text at a different occurrence is a different event.
+        # Empty key keeps every pre-existing hash byte-identical.
+        raw += f"\n{dedupe_key}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -584,8 +589,10 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     urgency = payload.get("urgency") if payload.get("urgency") in ("low", "normal", "urgent") else "normal"
     ts = int(now())
     digest = content_hash(route, title, body)
+    occurrence_digest = content_hash(
+        route, title, body, str(payload.get("dedupe_key") or ""))
     rules = load_rules(root)
-    result: dict = {"route": route, "hash": digest[:12], "simulate": simulate}
+    result: dict = {"route": route, "hash": occurrence_digest[:12], "simulate": simulate}
 
     paused = (root / "pause").exists()
     if paused:
@@ -606,6 +613,8 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     # Rejected-file check (slice 7): content the user has refused
     # before never surfaces again. Audit-only, no ledger poison.
     rejected = _read_json_array(root / "state" / "rejected.json")
+    # Rejected compares the BASE digest: "never again" for this
+    # text applies to every occurrence (slice 11).
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
         result.update(verdict="SILENT", reason="rejected")
         _append_audit(root, {"ts": ts, **result})
@@ -616,7 +625,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
               if isinstance(e, dict) and ts - _entry_ts(e) <= LEDGER_PRUNE_SECONDS]
     window = int(rules["dedupe_hours"]) * 3600
     for entry in ledger:
-        if entry.get("hash") == digest and ts - _entry_ts(entry) < window:
+        if entry.get("hash") == occurrence_digest and ts - _entry_ts(entry) < window:
             result.update(verdict="SILENT", reason="duplicate")
             _append_audit(root, {"ts": ts, **result})
             return result
@@ -632,7 +641,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                     result.update(verdict="SILENT", reason=f"rule:{i}")
                     if not simulate:
                         try:
-                            ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "SILENT"})
+                            ledger.append({"hash": occurrence_digest, "ts": ts, "route": route, "verdict": "SILENT"})
                             _atomic_write_json(ledger_path, ledger)
                         except OSError:
                             pass
@@ -663,7 +672,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         if dec["outcome"] == "SILENT":
             result.update(verdict="SILENT", reason=f"model-silent:{dec['detail']}")
             try:
-                ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "SILENT"})
+                ledger.append({"hash": occurrence_digest, "ts": ts, "route": route, "verdict": "SILENT"})
                 _atomic_write_json(ledger_path, ledger)
             except OSError:
                 pass
@@ -684,7 +693,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     pending_path = root / "state" / "pending-approvals.json"
     pending = _read_json_array(pending_path)
     pending.append({
-        "id": digest[:12], "ts": ts, "route": route, "title": title,
+        "id": occurrence_digest[:12], "ts": ts, "route": route, "title": title,
         "body": body[:2000], "urgency": urgency,
         "verdict": pending_verdict, "reason": pending_reason,
     })
@@ -696,7 +705,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         return result
 
     try:
-        ledger.append({"hash": digest, "ts": ts, "route": route, "verdict": "PASS"})
+        ledger.append({"hash": occurrence_digest, "ts": ts, "route": route, "verdict": "PASS"})
         _atomic_write_json(ledger_path, ledger)
     except OSError as exc:
         result["state_error"] = f"ledger:{type(exc).__name__}"
@@ -713,7 +722,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     if _card_budget_used(root, now) >= max_cards:
         result["card"] = "skipped:budget"
     else:
-        result["card"] = deliver_card(f"gate-{digest[:12]}", summary[:300], urgency)
+        result["card"] = deliver_card(f"gate-{occurrence_digest[:12]}", summary[:300], urgency)
         if result["card"] == "delivered":
             _card_budget_charge(root, now)
     if pending_verdict == "ESCALATE":
@@ -723,7 +732,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         try:
             result["escalate"] = poster(
                 {"route": route, "title": title, "body": body[:2000],
-                 "context": context_snapshot_text(root), "pending_id": digest[:12]},
+                 "context": context_snapshot_text(root), "pending_id": occurrence_digest[:12]},
                 root, tier, now, env_file=env_file,
             )
         except Exception as exc:

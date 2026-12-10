@@ -249,11 +249,167 @@ def _stamp_activity(**_kwargs) -> None:
         pass
 
 
+# -- Reminders (Phase 8 slice 11): tiny surface by design.
+# add + delete only; change = delete + re-add (no modify tool).
+def _reminders_store_path() -> Path:
+    cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(cfg) / "realmheart" / "proactivity" / "state" / "reminders.json"
+
+
+def _reminder_load() -> list:
+    try:
+        data = json.loads(_reminders_store_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _reminder_update(mutator) -> object:
+    """Load-modify-save under the store flock (shared with the
+    checker script) so concurrent writers cannot lose updates."""
+    import fcntl as _fcntl
+
+    path = _reminders_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".json.lock")
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        store = _reminder_load()
+        result = mutator(store)
+        if result is not None:
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(store, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        return result
+
+
+def _parse_due_ts(args: dict) -> int | None:
+    raw = args.get("due_ts")
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    iso = args.get("due")
+    if isinstance(iso, str) and iso.strip():
+        try:
+            from datetime import datetime as _dt
+
+            return int(_dt.fromisoformat(iso.strip()).timestamp())
+        except ValueError:
+            return None
+    return None
+
+
+def _reminder_add(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        args = {}
+    title = args.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return "Error: reminder_add needs a non-empty title"
+    due_ts = _parse_due_ts(args)
+    if due_ts is None:
+        return "Error: reminder_add needs due_ts (epoch) or due (ISO local time)"
+    comp_type = args.get("completion_type")
+    completion = None
+    if comp_type in ("app_focused", "file_mtime", "process"):
+        completion = {"type": comp_type,
+                      "value": str(args.get("completion_value", ""))[:200]}
+    try:
+        pre_minutes = max(0, int(args.get("pre_minutes", 0)))
+    except (TypeError, ValueError):
+        pre_minutes = 0
+    try:
+        check_after = max(1, int(args.get("check_after_minutes", 15)))
+    except (TypeError, ValueError):
+        check_after = 15
+    import time as _time
+
+    rid = "rem-" + secrets.token_hex(4)
+    entry = {
+        "id": rid,
+        "title": title.strip()[:200],
+        "body": str(args.get("body", ""))[:2000],
+        "due_ts": due_ts,
+        "pre_minutes": pre_minutes,
+        "check_after_minutes": check_after,
+        "completion": completion,
+        "source": "manual",
+        "created_ts": int(_time.time()),
+    }
+    _reminder_update(lambda store: store.append(entry) or True)
+    return f"reminder added: {rid} due {due_ts} ({title.strip()[:80]})"
+
+
+def _reminder_delete(args: dict, **_) -> str:
+    if not isinstance(args, dict):
+        args = {}
+    rid = args.get("id")
+    if not isinstance(rid, str) or not rid.strip():
+        return "Error: reminder_delete needs an id"
+    def _drop(store: list):
+        kept = [r for r in store if not (isinstance(r, dict) and r.get("id") == rid)]
+        if len(kept) == len(store):
+            return None
+        store[:] = kept
+        return True
+
+    if not _reminder_update(_drop):
+        return f"Error: no such reminder: {rid}"
+    return f"reminder deleted: {rid}"
+
+
 def register(ctx) -> None:
     try:
         ctx.register_hook("post_llm_call", _stamp_activity)
     except Exception:
         pass
+    ctx.register_tool(
+        name="reminder_add",
+        toolset="realmheart_companion",
+        handler=_reminder_add,
+        description=(
+            "Schedule a user-facing reminder (Realmheart widget card at due time). "
+            "No modify: to change a reminder, delete it and re-add. Args: title (required), "
+            "due_ts (epoch seconds) OR due (ISO local time like 2026-12-11T08:00:00), "
+            "body (optional), pre_minutes (optional early heads-up, default 0), "
+            "check_after_minutes (optional post-check delay, default 15), "
+            "completion_type/completion_value (optional done-signal: app_focused:<class>, "
+            "file_mtime:<path>, process:<name>). Returns the reminder id."
+        ),
+        schema={
+            "name": "reminder_add",
+            "description": "Add a reminder that shows a widget card at the due time.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "What to remind about."},
+                    "due_ts": {"type": "integer", "description": "Epoch seconds when due."},
+                    "due": {"type": "string", "description": "ISO local datetime, e.g. 2026-12-11T08:00:00 (alternative to due_ts)."},
+                    "body": {"type": "string", "description": "Optional longer text shown on the card."},
+                    "pre_minutes": {"type": "integer", "description": "Optional heads-up minutes before due (default 0)."},
+                    "check_after_minutes": {"type": "integer", "description": "Post-check delay in minutes (default 15)."},
+                    "completion_type": {"type": "string", "enum": ["app_focused", "file_mtime", "process"], "description": "Optional done-signal type."},
+                    "completion_value": {"type": "string", "description": "Signal value: app class, file path, or process name."},
+                },
+                "required": ["title"],
+            },
+        },
+    )
+    ctx.register_tool(
+        name="reminder_delete",
+        toolset="realmheart_companion",
+        handler=_reminder_delete,
+        description="Delete a pending reminder by id (from reminder_add's return value).",
+        schema={
+            "name": "reminder_delete",
+            "description": "Delete a reminder by id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Reminder id to delete."},
+                },
+                "required": ["id"],
+            },
+        },
+    )
     ctx.register_tool(
         name="companion_show_panel",
         toolset="realmheart_companion",

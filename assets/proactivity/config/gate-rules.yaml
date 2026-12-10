@@ -12,7 +12,8 @@ drop_patterns:
   - "ping.*pong"
 # Routes listed here skip drop-pattern matching (still deduped
 # and still subject to the pause sentinel).
-pass_routes: []
+pass_routes:
+  - reminder
 # Interrupt budget (slice 8): max widget cards delivered per day.
 # Over-budget verdicts still record pending+audit, just no card.
 interrupt_budget:
