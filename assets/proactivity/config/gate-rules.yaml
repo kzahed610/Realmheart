@@ -22,3 +22,4 @@ decision_tier:
   api_key_env: GEMINI_API_KEY
   daily_limit: 20
   max_retries: 5
+  escalate_daily_limit: 6

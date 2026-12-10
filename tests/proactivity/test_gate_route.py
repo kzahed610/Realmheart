@@ -407,6 +407,87 @@ class DeciderTests(unittest.TestCase):
             self.assertNotIn("model_verdict", r)
 
 
+class EscalateTests(unittest.TestCase):
+    def _env_with_secret(self, root: Path) -> Path:
+        env = root / "companion.env"
+        env.write_text("GATE_TEST_KEY=testkey123\nPROACTIVITY_WEBHOOK_SECRET=sekret\n",
+                       encoding="utf-8")
+        return env
+
+    def test_nan_and_inf_confidence_become_approval(self) -> None:
+        # Round-35 MINOR folded into 4b: NaN comparisons never
+        # trip the low-confidence floor unless sanitized.
+        for reply in ("VERDICT: SILENT\nREASON: r\nCONFIDENCE: NaN",
+                      "VERDICT: SILENT\nREASON: r\nCONFIDENCE: Inf",
+                      "VERDICT: SILENT\nREASON: r\nCONFIDENCE: 1.7"):
+            verdict, conf = gate.parse_verdict(reply)
+            self.assertEqual(verdict, "APPROVAL", reply)
+            self.assertEqual(conf, 0.0, reply)
+
+    def test_escalate_posts_and_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, TIER_RULES)
+            env = self._env_with_secret(root)
+            fn, _ = fake_transport([(200, "VERDICT: ESCALATE\nREASON: dig in\nCONFIDENCE: 0.9")])
+            posted: list[dict] = []
+            def poster(payload, root_, tier, now, env_file=None):
+                posted.append(payload)
+                return "escalate_posted"
+            r = gate.process({"route": "manual-test", "title": "Crash loop", "body": "x400"},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env, escalate_poster=poster)
+            self.assertEqual(r["model_verdict"], "ESCALATE")
+            self.assertEqual(r["escalate"], "escalate_posted")
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(posted[0]["title"], "Crash loop")
+            pending = json.loads((root / "state/pending-approvals.json").read_text())
+            self.assertEqual(pending[0]["verdict"], "ESCALATE")
+
+    def test_escalate_poster_failure_keeps_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, TIER_RULES)
+            env = self._env_with_secret(root)
+            fn, _ = fake_transport([(200, "VERDICT: ESCALATE\nREASON: r\nCONFIDENCE: 0.9")])
+            def boom(*a, **k):
+                raise RuntimeError("down")
+            r = gate.process({"route": "manual-test", "title": "Crash loop 2", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env, escalate_poster=boom)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertEqual(r["escalate"], "escalate_error:RuntimeError")
+
+    def test_escalate_signature_scheme(self) -> None:
+        import hashlib, hmac as _hmac
+        url, body, headers = gate._escalate_request({"title": "t"}, "sekret", 1_700_000_000)
+        expected = _hmac.new(b"sekret", b"1700000000." + body, hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-Webhook-Signature-V2"], expected)
+        self.assertEqual(headers["X-Webhook-Timestamp"], "1700000000")
+        self.assertTrue(url.endswith("/webhooks/proactivity-escalate"))
+
+    def test_escalate_daily_cap_blocks_post(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._env_with_secret(root)
+            state = root / "state"
+            state.mkdir(parents=True)
+            import time as _t
+            today = _t.strftime("%Y-%m-%d", _t.gmtime(1_700_000_000))
+            (state / "escalate-budget.json").write_text(
+                json.dumps({"date": today, "wakes": 6}), encoding="utf-8")
+            calls: list = []
+            def opener(req, timeout=None):
+                calls.append(req)
+                raise AssertionError("must not post at cap")
+            tier = dict(gate.DECIDE_DEFAULTS)
+            detail = gate.post_escalate(
+                {"title": "t"}, root, tier, now=lambda: 1_700_000_000,
+                env_file=env, opener=opener)
+            self.assertEqual(detail, "escalate_skipped:daily_cap")
+            self.assertEqual(calls, [])
+
+
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

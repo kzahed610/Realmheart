@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac as _hmac
+import math
 import json
 import os
 import re
@@ -69,6 +71,7 @@ DECIDE_DEFAULTS = {
     "api_key_env": "GEMINI_API_KEY",
     "daily_limit": 20,
     "max_retries": 5,
+    "escalate_daily_limit": 6,
 }
 RETRYABLE_STATUSES = {500, 502, 503, 504}
 LOW_CONFIDENCE = 0.4
@@ -118,7 +121,7 @@ def load_rules(root: Path) -> dict:
                 tier = rules["decision_tier"]
                 if key == "enabled":
                     tier["enabled"] = value.lower() in ("true", "yes", "on")
-                elif key in ("daily_limit", "max_retries"):
+                elif key in ("daily_limit", "max_retries", "escalate_daily_limit"):
                     try:
                         tier[key] = max(0, int(value))
                     except ValueError:
@@ -293,7 +296,11 @@ def parse_verdict(reply: str) -> tuple[str, float]:
                 verdict = word
         elif up.startswith("CONFIDENCE:"):
             try:
-                confidence = float(up.split(":", 1)[1].strip().split()[0])
+                parsed = float(up.split(":", 1)[1].strip().split()[0])
+                # NaN/Inf/out-of-range count as zero (round-35):
+                # NaN comparisons are always False and would
+                # otherwise bypass the low-confidence floor.
+                confidence = parsed if math.isfinite(parsed) and 0.0 <= parsed <= 1.0 else 0.0
             except (ValueError, IndexError):
                 pass
     if confidence < LOW_CONFIDENCE:
@@ -342,6 +349,61 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
         return {"outcome": None, "detail": f"tier_unavailable:http_{status}", "attempts": attempts}
 
 
+
+ESCALATE_ROUTE = "proactivity-escalate"
+ESCALATE_URL = "http://localhost:8644/webhooks/proactivity-escalate"
+
+
+def _escalate_request(payload: dict, secret: str, ts: int):
+    """(url, body_bytes, headers) for the generic-V2 webhook scheme:
+    hex HMAC-SHA256(secret, "<epoch-seconds>.<body>")."""
+    body = json.dumps(payload).encode("utf-8")
+    stamp = str(ts)
+    sig = _hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return ESCALATE_URL, body, {
+        "Content-Type": "application/json",
+        "X-Webhook-Timestamp": stamp,
+        "X-Webhook-Signature-V2": sig,
+    }
+
+
+def post_escalate(payload: dict, root: Path, tier: dict, now,
+                  env_file: Path | None = None, opener=None) -> str:
+    """Fire the autonomous wake (Option A: main-agent webhook route).
+    Returns a detail string; never raises. Daily-capped."""
+    secret = read_env_value(env_file or companion_env_file(), "PROACTIVITY_WEBHOOK_SECRET")
+    if not secret:
+        return "escalate_error:no_secret"
+    budget = _budget_state(root, now)
+    # separate counter file for wakes (same date-rollover helper shape)
+    wakes_path = root / "state" / "escalate-budget.json"
+    today = budget["date"]
+    wakes = 0
+    try:
+        saved = json.loads(wakes_path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict) and saved.get("date") == today:
+            wakes = int(saved.get("wakes", 0))
+    except (OSError, ValueError, TypeError):
+        pass
+    if wakes >= int(tier.get("escalate_daily_limit", 6)):
+        return "escalate_skipped:daily_cap"
+    try:
+        _atomic_write_json(wakes_path, {"date": today, "wakes": wakes + 1})
+    except OSError:
+        pass
+    url, body, headers = _escalate_request(payload, secret, int(now()))
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        open_fn = opener or urllib.request.urlopen
+        with open_fn(req, timeout=10) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        return f"escalate_error:http_{exc.code}"
+    except Exception as exc:
+        return f"escalate_error:{type(exc).__name__}"
+    return "escalate_posted" if 200 <= status < 300 else f"escalate_error:http_{status}"
+
+
 # ---------------------------------------------------------------- card
 def sock_path() -> Path:
     override = os.environ.get("REALMHEART_COMPANION_SOCK")
@@ -380,7 +442,8 @@ def _safe_search(pattern: str, text: str) -> bool:
 
 # ---------------------------------------------------------------- core
 def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
-            force_decide: bool = False, transport=None, sleep_fn=None, env_file=None) -> dict:
+            force_decide: bool = False, transport=None, sleep_fn=None, env_file=None,
+            escalate_poster=None) -> dict:
     """Compute verdict and (unless simulate) persist. Returns verdict dict."""
     route = str(payload.get("route") or "manual-test")
     title = str(payload.get("title") or "")
@@ -492,6 +555,18 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     if body:
         summary = f"{summary}: {' '.join(body.split())[:160]}"
     result["card"] = deliver_card(f"gate-{digest[:12]}", summary, urgency)
+    if pending_verdict == "ESCALATE":
+        # Autonomous wake (Option A): main-agent webhook route.
+        # Failure here never un-passes the alert (card already sent).
+        poster = escalate_poster or post_escalate
+        try:
+            result["escalate"] = poster(
+                {"route": route, "title": title, "body": body[:2000],
+                 "context": context_snapshot_text(root), "pending_id": digest[:12]},
+                root, tier, now, env_file=env_file,
+            )
+        except Exception as exc:
+            result["escalate"] = f"escalate_error:{type(exc).__name__}"
     _append_audit(root, {"ts": ts, **result})
     return result
 
