@@ -113,6 +113,48 @@ class CollectorTests(unittest.TestCase):
             self.assertFalse(c.feed_hyprland("activewindowv2>>0x1,firefox"))
             self.assertEqual(len(self._observations(root)), before)
 
+    def test_activewindow_v1_never_corrupts_focus(self) -> None:
+        # Round-31 regression: v1 is CLASS,TITLE (no address).
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = self._collector(root)
+            c.prime("4", [{"address": "0xaaa", "class": "firefox",
+                           "workspace": {"name": "4"}, "title": "T"}],
+                    focused_address="0xaaa")
+            c.emit({"event": "prime"})
+            c.feed_hyprland("activewindow>>firefox,Some Page Title")
+            self.assertEqual(c.focused_address, "aaa")
+            self.assertEqual(len(c.windows), 1)  # no phantom "firefox" window
+            snap = self._read(root, "state/context.json")
+            self.assertEqual(snap["focused"]["class"], "firefox")
+            self.assertIsNone(snap["focused"]["title"])  # titles off
+
+    def test_activewindowv2_bare_address(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = self._collector(root)
+            c.prime("1", [{"address": "0xbbb", "class": "code",
+                           "workspace": {"name": "1"}, "title": "x"}],
+                    focused_address="0xbbb")
+            c.feed_hyprland("activewindowv2>>ccc")
+            self.assertEqual(c.focused_address, "ccc")
+            self.assertIn("ccc", c.windows)
+            # class-bearing variant still tolerated
+            c.feed_hyprland("activewindowv2>>ddd,foot")
+            self.assertEqual(c.windows["ddd"]["class"], "foot")
+            # closewindow clears focus
+            c.feed_hyprland("closewindow>>ddd")
+            self.assertIsNone(c.focused_address)
+
+    def test_moveworkspacev2_normalizes_address(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = self._collector(root)
+            c.prime("1", [{"address": "0xaaa", "class": "firefox",
+                           "workspace": {"name": "1"}, "title": "T"}])
+            c.feed_hyprland("moveworkspacev2>>3,0xaaa")
+            self.assertEqual(c.windows["aaa"]["workspace"], "3")
+
     def test_login1_sleep_wake_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

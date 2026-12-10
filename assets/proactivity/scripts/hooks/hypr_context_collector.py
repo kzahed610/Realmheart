@@ -172,11 +172,13 @@ class Collector:
                 self.workspace = rest
                 self.last_observation = f"workspace:{rest}"
                 changed = True
-        elif kind in ("activewindowv2", "activewindow"):
+        elif kind == "activewindowv2":
+            # Wire format: BARE ADDRESS only ("activewindowv2>>0xADDR").
+            # A trailing ",class" is tolerated defensively, but a
+            # known record class (prime/openwindow) is never clobbered.
             parts = rest.split(",", 1)
             address = _addr(parts[0].strip())
-            # v2: "address,class"; v1: "class,title"
-            if kind == "activewindowv2":
+            if address:
                 cls = parts[1].strip() if len(parts) > 1 else ""
                 rec = self.windows.setdefault(
                     address,
@@ -185,23 +187,28 @@ class Collector:
                 if cls and cls != rec["class"]:
                     rec["class"] = cls
                     changed = True
-            else:
-                cls = parts[0].strip()
-                title = parts[1] if len(parts) > 1 else ""
+                if address != self.focused_address:
+                    self.focused_address = address
+                    changed = True
+        elif kind == "activewindow":
+            # Wire format: "CLASS,TITLE" — carries NO address. It
+            # must never touch focused_address (round-31 MAJOR:
+            # focus was corrupted with the class string). Apply the
+            # gated title to the focused (or class-matching) record.
+            parts = rest.split(",", 1)
+            cls = parts[0].strip()
+            title = parts[1] if len(parts) > 1 else ""
+            rec = self.windows.get(self.focused_address or "")
+            if rec is None or (cls and rec.get("class") != cls):
                 rec = next(
-                    (w for w in self.windows.values() if w.get("class") == cls and not w.get("title")),
+                    (w for w in self.windows.values() if w.get("class") == cls),
                     None,
                 )
-                if rec is None and self.focused_address in self.windows:
-                    rec = self.windows[self.focused_address]
-                if rec is not None:
-                    applied = self._title(title)
-                    if applied is not None and applied != rec.get("title"):
-                        rec["title"] = applied
-                        changed = True
-            if address and address != self.focused_address:
-                self.focused_address = address
-                changed = True
+            if rec is not None:
+                applied = self._title(title)
+                if applied is not None and applied != rec.get("title"):
+                    rec["title"] = applied
+                    changed = True
         elif kind == "activetitlev2":
             parts = rest.split(",", 1)
             address = _addr(parts[0].strip())
@@ -232,7 +239,7 @@ class Collector:
         elif kind == "moveworkspacev2":
             parts = rest.split(",", 1)
             if len(parts) == 2:
-                ws, address = _addr(parts[0].strip()), parts[1].strip()
+                ws, address = parts[0].strip(), _addr(parts[1].strip())
                 rec = self.windows.get(address)
                 if rec is not None and rec.get("workspace") != ws:
                     rec["workspace"] = ws
