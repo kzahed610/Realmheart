@@ -195,6 +195,28 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(snap["windows"][0]["class"], "firefox")
             self.assertIsNone(snap["windows"][0]["title"])
 
+    def test_title_events_never_releak_into_denied(self) -> None:
+        # Round-37 MAJOR regression: activetitlev2 / activewindow v1
+        # must not write titles into an anonymized [denied] record.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config").mkdir(parents=True)
+            (root / "config" / "denylist.yaml").write_text(
+                "deny_classes:\n  - \"secretbank\"\n", encoding="utf-8")
+            c = self._collector(root, titles=True)
+            c.feed_hyprland("openwindow>>0x5,1,secretbank,Vault Opens")
+            c.feed_hyprland("activewindowv2>>5")
+            c.feed_hyprland("activetitlev2>>5,Super Secret Account Title")
+            c.feed_hyprland("activewindow>>secretbank,Another Secret Title")
+            ctx_text = (root / "state" / "context.json").read_text(encoding="utf-8")
+            obs_text = (root / "state" / "observations.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("Super Secret", ctx_text)
+            self.assertNotIn("Another Secret", ctx_text)
+            self.assertNotIn("Secret", obs_text.replace("[denied]", ""))
+            snap = json.loads(ctx_text)
+            self.assertEqual(snap["windows"][0]["class"], "[denied]")
+            self.assertIsNone(snap["windows"][0]["title"])
+
     def test_login1_sleep_wake_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

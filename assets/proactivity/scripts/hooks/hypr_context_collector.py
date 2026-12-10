@@ -156,7 +156,11 @@ class Collector:
     def _sanitize(self, cls: str, title: str | None) -> tuple[str, str | None]:
         """Denylist enforcement at record-write time (slice 5):
         denied class -> '[denied]' and no title; denied title
-        substring -> title withheld even when titles are on."""
+        substring -> title withheld even when titles are on.
+        A record already anonymized to '[denied]' stays denied:
+        title events must never re-leak into it (round-37)."""
+        if cls == DENIED_LABEL:
+            return DENIED_LABEL, None
         if cls.lower() in self.denylist.get("deny_classes", set()):
             return DENIED_LABEL, None
         out_title = self._title(title)
