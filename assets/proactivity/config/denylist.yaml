@@ -1,0 +1,7 @@
+# Denylist (Phase 8 slice 5). Written with the user during
+# onboarding; enforced mechanically in collector + gate scripts.
+# Entries added here are NEVER shown to a model as-is beyond the
+# anonymized "[denied]" marker.
+deny_classes: []
+deny_title_substrings: []
+deny_path_patterns: []

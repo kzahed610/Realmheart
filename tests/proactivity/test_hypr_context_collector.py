@@ -155,6 +155,46 @@ class CollectorTests(unittest.TestCase):
             c.feed_hyprland("moveworkspacev2>>3,0xaaa")
             self.assertEqual(c.windows["aaa"]["workspace"], "3")
 
+    def test_denied_class_anonymized_everywhere(self) -> None:
+        # Slice 5 canary: a denied app's real name must never reach
+        # context.json or observations; only "[denied]" survives.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config").mkdir(parents=True)
+            (root / "config" / "denylist.yaml").write_text(
+                "deny_classes:\n  - \"secretbank\"\n", encoding="utf-8")
+            c = self._collector(root, titles=True)
+            c.feed_hyprland("openwindow>>0x5,1,secretbank,My Vault Account")
+            c.feed_hyprland("activewindowv2>>5")
+            ctx_text = (root / "state" / "context.json").read_text(encoding="utf-8")
+            obs_text = (root / "state" / "observations.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("secretbank", ctx_text)
+            self.assertNotIn("secretbank", obs_text)
+            self.assertNotIn("My Vault Account", ctx_text)
+            snap = json.loads(ctx_text)
+            self.assertEqual(snap["windows"][0]["class"], "[denied]")
+            self.assertIsNone(snap["windows"][0]["title"])
+
+    def test_builtin_vault_class_denied_without_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = self._collector(root)
+            c.feed_hyprland("openwindow>>0x9,1,KeePassXC,Passwords")
+            snap = self._read(root, "state/context.json")
+            self.assertEqual(snap["windows"][0]["class"], "[denied]")
+
+    def test_denied_title_substring_withheld(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config").mkdir(parents=True)
+            (root / "config" / "denylist.yaml").write_text(
+                "deny_title_substrings:\n  - \"salary\"\n", encoding="utf-8")
+            c = self._collector(root, titles=True)
+            c.feed_hyprland("openwindow>>0x7,1,firefox,my salary slip")
+            snap = self._read(root, "state/context.json")
+            self.assertEqual(snap["windows"][0]["class"], "firefox")
+            self.assertIsNone(snap["windows"][0]["title"])
+
     def test_login1_sleep_wake_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

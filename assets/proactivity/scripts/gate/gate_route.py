@@ -145,6 +145,32 @@ def load_rules(root: Path) -> dict:
     return rules
 
 
+def load_denylist_patterns(root: Path) -> list[str]:
+    """User denylist path patterns (config/denylist.yaml). Payloads
+    referencing denied paths are dropped WITHOUT ledger writes
+    (same no-poison rule as the pause sentinel)."""
+    cfg = root / "config" / "denylist.yaml"
+    if not cfg.is_file():
+        return []
+    patterns: list[str] = []
+    current = False
+    for raw in cfg.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current:
+            item = stripped[2:].strip()
+            if len(item) >= 2 and item[0] == '"' and item[-1] == '"':
+                item = item[1:-1].replace("\\\\", "\\").replace('\\"', '"')
+            elif len(item) >= 2 and item[0] == "'" and item[-1] == "'":
+                item = item[1:-1]
+            patterns.append(item)
+            continue
+        if ":" in stripped:
+            current = stripped.partition(":")[0].strip() == "deny_path_patterns"
+    return patterns
+
+
 # ---------------------------------------------------------------- state
 def _atomic_write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -458,6 +484,15 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     if paused:
         # Audit only: a paused drop must not poison the dedupe ledger.
         result.update(verdict="SILENT", reason="paused")
+        _append_audit(root, {"ts": ts, **result})
+        return result
+
+    # Denylist (slice 5): payloads referencing denied paths drop
+    # silently, audit-only (no ledger poison, like pause).
+    deny_hits = [pat for pat in load_denylist_patterns(root)
+                 if _safe_search(pat, f"{title} {body}")]
+    if deny_hits:
+        result.update(verdict="SILENT", reason="denylist")
         _append_audit(root, {"ts": ts, **result})
         return result
 

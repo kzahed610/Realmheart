@@ -35,6 +35,46 @@ from pathlib import Path
 
 MAX_OBSERVATIONS_BYTES = 5_000_000
 
+# Always-denied window classes (vault/credential apps), enforced
+# even with an empty user denylist. Denied windows are recorded
+# as "[denied]" (context without identity — slice-5 decision D2).
+BUILTIN_DENIED_CLASSES = {
+    "keepassxc", "keepass", "bitwarden", "1password", "proton pass",
+    "gnome-keyring", "kwalletmanager",
+}
+DENIED_LABEL = "[denied]"
+
+
+def load_denylist(root: Path) -> dict:
+    """Parse config/denylist.yaml lists (small targeted parser,
+    same shape as gate-rules.yaml). Missing file -> empty."""
+    deny: dict = {
+        "deny_classes": set(BUILTIN_DENIED_CLASSES),
+        "deny_title_substrings": [],
+        "deny_path_patterns": [],
+    }
+    cfg = root / "config" / "denylist.yaml"
+    if not cfg.is_file():
+        return deny
+    current: str | None = None
+    for raw in cfg.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current in deny:
+            item = stripped[2:].strip()
+            if len(item) >= 2 and item[0] == item[-1] and item[0] in "\"'":
+                item = item[1:-1]
+            if current == "deny_classes":
+                deny[current].add(item.lower())
+            else:
+                deny[current].append(item)
+            continue
+        if ":" in stripped:
+            key = stripped.partition(":")[0].strip()
+            current = key if key in deny else None
+    return deny
+
 
 def atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,9 +114,10 @@ def _addr(value: str) -> str:
 
 
 class Collector:
-    def __init__(self, root: Path, include_titles: bool, now=time.time):
+    def __init__(self, root: Path, include_titles: bool, now=time.time, denylist: dict | None = None):
         self.root = root
         self.include_titles = include_titles
+        self.denylist = denylist or load_denylist(root)
         self.now = now
         self.workspace: str | None = None
         self.focused_address: str | None = None
@@ -98,11 +139,12 @@ class Collector:
                 continue
             address = _addr(raw_address)
             ws = entry.get("workspace") or {}
+            clean_cls, clean_title = self._sanitize(entry.get("class", ""), entry.get("title"))
             self.windows[address] = {
                 "address": address,
-                "class": entry.get("class", ""),
+                "class": clean_cls,
                 "workspace": str(ws.get("name")) if isinstance(ws, dict) and ws.get("name") is not None else None,
-                "title": self._title(entry.get("title")),
+                "title": clean_title,
             }
         if focused_address:
             self.focused_address = _addr(focused_address)
@@ -110,6 +152,20 @@ class Collector:
     # -- state emission -------------------------------------------------
     def _title(self, value: str | None) -> str | None:
         return value if (self.include_titles and value) else None
+
+    def _sanitize(self, cls: str, title: str | None) -> tuple[str, str | None]:
+        """Denylist enforcement at record-write time (slice 5):
+        denied class -> '[denied]' and no title; denied title
+        substring -> title withheld even when titles are on."""
+        if cls.lower() in self.denylist.get("deny_classes", set()):
+            return DENIED_LABEL, None
+        out_title = self._title(title)
+        if out_title:
+            lowered = out_title.lower()
+            for sub in self.denylist.get("deny_title_substrings", []):
+                if sub.lower() in lowered:
+                    return cls, None
+        return cls, out_title
 
     def snapshot(self) -> dict:
         focused = self.windows.get(self.focused_address or "")
@@ -180,12 +236,13 @@ class Collector:
             address = _addr(parts[0].strip())
             if address:
                 cls = parts[1].strip() if len(parts) > 1 else ""
+                clean_cls = self._sanitize(cls, None)[0] if cls else ""
                 rec = self.windows.setdefault(
                     address,
-                    {"address": address, "class": cls, "workspace": self.workspace, "title": None},
+                    {"address": address, "class": clean_cls, "workspace": self.workspace, "title": None},
                 )
-                if cls and cls != rec["class"]:
-                    rec["class"] = cls
+                if clean_cls and clean_cls != rec["class"]:
+                    rec["class"] = clean_cls
                     changed = True
                 if address != self.focused_address:
                     self.focused_address = address
@@ -205,7 +262,7 @@ class Collector:
                     None,
                 )
             if rec is not None:
-                applied = self._title(title)
+                applied = self._sanitize(rec.get("class", ""), title)[1]
                 if applied is not None and applied != rec.get("title"):
                     rec["title"] = applied
                     changed = True
@@ -215,18 +272,21 @@ class Collector:
             title = parts[1] if len(parts) > 1 else ""
             rec = self.windows.get(address)
             if rec is not None:
-                rec["title"] = self._title(title)
-                changed = True
+                applied = self._sanitize(rec.get("class", ""), title)[1]
+                if applied != rec.get("title"):
+                    rec["title"] = applied
+                    changed = True
         elif kind == "openwindow":
             parts = rest.split(",", 3)
             if len(parts) >= 3:
                 address, ws, cls = (_addr(parts[0].strip()), parts[1].strip(), parts[2].strip())
                 title = parts[3] if len(parts) > 3 else ""
+                clean_cls, clean_title = self._sanitize(cls, title)
                 self.windows[address] = {
                     "address": address,
-                    "class": cls,
+                    "class": clean_cls,
                     "workspace": ws,
-                    "title": self._title(title),
+                    "title": clean_title,
                 }
                 changed = True
         elif kind == "closewindow":

@@ -488,6 +488,24 @@ class EscalateTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+    def test_denylist_path_pattern_drops_no_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            (root / "config" / "denylist.yaml").write_text(
+                'deny_path_patterns:\n  - "vault/"\n', encoding="utf-8")
+            r = gate.process(
+                {"route": "manual-test", "title": "Sync notice", "body": "changed vault/notes.txt"},
+                root, now=lambda: 1_700_000_000)
+            self.assertEqual((r["verdict"], r["reason"]), ("SILENT", "denylist"))
+            self.assertFalse((root / "state/ledger.json").exists())
+            # remove the pattern: same payload passes (no poison)
+            (root / "config" / "denylist.yaml").write_text("deny_path_patterns: []\n", encoding="utf-8")
+            r = gate.process(
+                {"route": "manual-test", "title": "Sync notice", "body": "changed vault/notes.txt"},
+                root, now=lambda: 1_700_000_100)
+            self.assertEqual(r["verdict"], "PASS")
+
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
