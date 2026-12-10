@@ -231,7 +231,29 @@ def _companion_voice_setup(args: dict, **_) -> str:
     return str(reply.get("result", "voice setup started"))
 
 
+def _stamp_activity(**_kwargs) -> None:
+    """Heartbeat activity stamp (Phase 8 slice 9): write
+    last-agent-activity time atomically. Best-effort, fail-silent —
+    a stamp failure must never disturb the turn."""
+    try:
+        import time as _time
+
+        cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        state_dir = Path(cfg) / "realmheart" / "proactivity" / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        target = state_dir / "activity-stamp.json"
+        tmp = state_dir / "activity-stamp.json.tmp"
+        tmp.write_text(json.dumps({"ts": int(_time.time())}) + "\n", encoding="utf-8")
+        tmp.replace(target)
+    except Exception:
+        pass
+
+
 def register(ctx) -> None:
+    try:
+        ctx.register_hook("post_llm_call", _stamp_activity)
+    except Exception:
+        pass
     ctx.register_tool(
         name="companion_show_panel",
         toolset="realmheart_companion",
