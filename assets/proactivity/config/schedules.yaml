@@ -4,3 +4,13 @@ heartbeat:
   enabled: false
   every: 30m
   windows: []
+
+# Session mining (§18). Depth (window_days/per_pass_cap) is chosen
+# by the user during first-heartbeat onboarding. leaf_model empty
+# + allow_paid_override false = verified-free guard (mining
+# refuses rather than spending paid calls); the user may override.
+mining:
+  window_days: 30
+  per_pass_cap: 10
+  leaf_model: ""
+  allow_paid_override: false
