@@ -56,6 +56,10 @@ public:
     // Also resets velocity/momentum so the next session starts clean.
     void go_home();
 
+    // True while the evader has shrunk the widget to dot form because
+    // no full-size rect could clear both cursor and avoid region.
+    [[nodiscard]] bool is_dot() const { return dot_mode_; }
+
     // Deterministic seeding for tests.
     void set_seed(std::uint64_t seed) { rng_.seed(seed); }
 
@@ -84,6 +88,8 @@ private:
     double dir_y_ = 0.0;
     bool has_dir_ = false;
     std::int64_t last_move_ms_ = 0;
+    bool dot_mode_ = false;
+    static constexpr int kDotSize = 28;
 };
 
 } // namespace realmheart::services::companion

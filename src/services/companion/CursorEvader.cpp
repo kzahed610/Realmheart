@@ -64,6 +64,7 @@ void CursorEvader::go_home() {
     vel_y_ = 0.0;
     has_dir_ = false;
     last_move_ms_ = 0;
+    dot_mode_ = false;
 }
 
 int CursorEvader::distance_to_rect(int px, int py, const EvadeRect& rect) {
@@ -100,30 +101,43 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
     const int pred_y = static_cast<int>(std::round(cursor_y + vel_y_ * kLeadUpdates));
 
     // --- threat assessment -------------------------------------------
+    // The avoid region (growing drag selection) is itself a threat:
+    // sitting inside tomorrow's crop box is wrong even with the
+    // cursor far away.
     const int clear_now = distance_to_rect(cursor_x, cursor_y, current_);
     const int clear_pred = distance_to_rect(pred_x, pred_y, current_);
     const bool inside = clear_now == 0;
-    const bool threatened = inside || clear_now < kEmergencyClearancePx ||
+    const bool avoid_threat = avoid_.has_value() && intersects(current_, *avoid_);
+    const bool threatened = inside || avoid_threat || clear_now < kEmergencyClearancePx ||
                             clear_pred < kThreatMarginPx;
     if (!threatened) {
+        if (dot_mode_) {
+            // Space freed up: grow back to full size at the clamped spot.
+            dot_mode_ = false;
+            const int w = std::min(widget_width_, screen_width_);
+            const int h = std::min(widget_height_, screen_height_);
+            current_ = {std::clamp(current_.x, 0, std::max(0, screen_width_ - w)),
+                        std::clamp(current_.y, 0, std::max(0, screen_height_ - h)), w, h};
+            return current_;
+        }
         return std::nullopt;
     }
-    if (!inside && now_ms > 0 && last_move_ms_ > 0 && now_ms - last_move_ms_ < kDwellMs) {
-        return std::nullopt; // dwell: just dodged, don't jitter (escape is exempt)
+    if (!inside && !avoid_threat && now_ms > 0 && last_move_ms_ > 0 &&
+        now_ms - last_move_ms_ < kDwellMs) {
+        return std::nullopt; // dwell: just dodged, don't jitter (escapes exempt)
     }
 
-    // --- candidate generation (fraction grid + jitter)---------------
-    const int w = std::min(widget_width_, screen_width_);
-    const int h = std::min(widget_height_, screen_height_);
-    const int max_x = std::max(0, screen_width_ - w);
-    const int max_y = std::max(0, screen_height_ - h);
+    // --- scoring ------------------------------------------------------
     struct Scored {
         EvadeRect rect;
         int score;
+        int clearance;
+        bool hits_avoid;
     };
     const auto score_of = [&](const EvadeRect& rect) {
         const int clearance = distance_to_rect(pred_x, pred_y, rect);
-        const int travel = std::max(std::abs(rect.x - current_.x), std::abs(rect.y - current_.y));
+        const int travel =
+            std::max(std::abs(rect.x - current_.x), std::abs(rect.y - current_.y));
         int score = clearance - travel;
         if (clearance < kComfortClearancePx) {
             score -= (kComfortClearancePx - clearance) * 2;
@@ -135,59 +149,96 @@ std::optional<EvadeRect> CursorEvader::update(int cursor_x, int cursor_y, std::i
             const double align = (dx * dir_x_ + dy * dir_y_) / len;
             score += static_cast<int>(std::clamp(align * 100.0, -100.0, 100.0));
         }
+        bool hits = false;
         if (avoid_.has_value() && intersects(rect, *avoid_)) {
-            score -= 100000;
+            hits = true;
+            const int overlap_x = std::min(rect.x + rect.width, avoid_->x + avoid_->width) -
+                                  std::max(rect.x, avoid_->x);
+            const int overlap_y = std::min(rect.y + rect.height, avoid_->y + avoid_->height) -
+                                  std::max(rect.y, avoid_->y);
+            score -= 100000 + std::max(0, overlap_x) * std::max(0, overlap_y) / 100;
         }
-        return score;
+        return Scored{rect, score, clearance, hits};
     };
-    const int current_score = score_of(current_);
-    std::vector<Scored> scored;
-    int best_score = current_score;
-    constexpr int kFractions = 9; // 0, 1/8, ..., 1
-    std::uniform_int_distribution<int> jitter_x(-std::max(1, max_x / 40), std::max(1, max_x / 40));
-    std::uniform_int_distribution<int> jitter_y(-std::max(1, max_y / 40), std::max(1, max_y / 40));
-    for (int i = 0; i < kFractions; ++i) {
-        for (int j = 0; j < kFractions; ++j) {
-            const int base_x = (max_x * i) / (kFractions - 1);
-            const int base_y = (max_y * j) / (kFractions - 1);
-            EvadeRect rect{std::clamp(base_x + jitter_x(rng_), 0, max_x),
-                           std::clamp(base_y + jitter_y(rng_), 0, max_y), w, h};
-            if (rect.x == current_.x && rect.y == current_.y) {
-                continue;
+    const auto collect = [&](int cw, int ch) {
+        std::vector<Scored> out;
+        const int max_x = std::max(0, screen_width_ - cw);
+        const int max_y = std::max(0, screen_height_ - ch);
+        std::uniform_int_distribution<int> jitter_x(-std::max(1, max_x / 40),
+                                                    std::max(1, max_x / 40));
+        std::uniform_int_distribution<int> jitter_y(-std::max(1, max_y / 40),
+                                                    std::max(1, max_y / 40));
+        constexpr int kFractions = 9; // 0, 1/8, ..., 1
+        for (int i = 0; i < kFractions; ++i) {
+            for (int j = 0; j < kFractions; ++j) {
+                const int base_x = (max_x * i) / (kFractions - 1);
+                const int base_y = (max_y * j) / (kFractions - 1);
+                EvadeRect rect{std::clamp(base_x + jitter_x(rng_), 0, max_x),
+                               std::clamp(base_y + jitter_y(rng_), 0, max_y), cw, ch};
+                if (rect.x == current_.x && rect.y == current_.y &&
+                    rect.width == current_.width) {
+                    continue;
+                }
+                out.push_back(score_of(rect));
             }
-            const int score = score_of(rect);
-            scored.push_back({rect, score});
-            best_score = std::max(best_score, score);
         }
-    }
-    // Tiered hysteresis: imminent contact (inside now, or predicted
-    // within the emergency band) escapes on ANY improvement; mild
-    // predicted threats keep the anti-oscillation margin so effort
-    // scoring does not veto every early sidestep into paralysis.
+        return out;
+    };
+    const auto pick_near_best = [&](const std::vector<Scored>& scored) -> std::optional<Scored> {
+        if (scored.empty()) {
+            return std::nullopt;
+        }
+        int best = scored.front().score;
+        for (const Scored& c : scored) {
+            best = std::max(best, c.score);
+        }
+        std::vector<Scored> near_best;
+        for (const Scored& c : scored) {
+            if (c.score >= best - kNearBestBand) {
+                near_best.push_back(c);
+            }
+        }
+        std::uniform_int_distribution<std::size_t> pick(0, near_best.size() - 1);
+        return near_best[pick(rng_)];
+    };
+
+    const int w = std::min(widget_width_, screen_width_);
+    const int h = std::min(widget_height_, screen_height_);
+    const int current_score = score_of(current_).score;
+    // Tiered hysteresis: imminent contact or being inside the avoid
+    // region escapes on ANY improvement; mild threats keep the margin.
     const int hysteresis =
-        (inside || clear_pred < kEmergencyClearancePx) ? 0 : kHysteresisScore;
-    if (best_score < current_score + hysteresis) {
-        return std::nullopt; // nowhere meaningfully better; stay (no oscillation)
-    }
-    std::vector<Scored> near_best;
-    for (const Scored& c : scored) {
-        if (c.score >= best_score - kNearBestBand) {
-            near_best.push_back(c);
+        (inside || avoid_threat || clear_pred < kEmergencyClearancePx) ? 0 : kHysteresisScore;
+
+    // Full-size refuge first.
+    if (const auto full = pick_near_best(collect(w, h));
+        full.has_value() && full->score >= current_score + hysteresis &&
+        full->clearance >= kComfortClearancePx && !full->hits_avoid) {
+        dir_x_ = static_cast<double>(full->rect.x - current_.x);
+        dir_y_ = static_cast<double>(full->rect.y - current_.y);
+        has_dir_ = dir_x_ != 0.0 || dir_y_ != 0.0;
+        if (now_ms > 0) {
+            last_move_ms_ = now_ms;
         }
+        dot_mode_ = false;
+        current_ = full->rect;
+        return current_;
     }
-    if (near_best.empty()) {
-        return std::nullopt;
+
+    // No full-size refuge: shrink to a dot that fits the gaps.
+    if (const auto dot = pick_near_best(collect(kDotSize, kDotSize));
+        dot.has_value() && (dot_mode_ || dot->score >= current_score + hysteresis)) {
+        dir_x_ = static_cast<double>(dot->rect.x - current_.x);
+        dir_y_ = static_cast<double>(dot->rect.y - current_.y);
+        has_dir_ = dir_x_ != 0.0 || dir_y_ != 0.0;
+        if (now_ms > 0) {
+            last_move_ms_ = now_ms;
+        }
+        dot_mode_ = true;
+        current_ = dot->rect;
+        return current_;
     }
-    std::uniform_int_distribution<std::size_t> pick(0, near_best.size() - 1);
-    const EvadeRect chosen = near_best[pick(rng_)].rect;
-    dir_x_ = static_cast<double>(chosen.x - current_.x);
-    dir_y_ = static_cast<double>(chosen.y - current_.y);
-    has_dir_ = dir_x_ != 0.0 || dir_y_ != 0.0;
-    if (now_ms > 0) {
-        last_move_ms_ = now_ms;
-    }
-    current_ = chosen;
-    return chosen;
+    return std::nullopt;
 }
 
 } // namespace realmheart::services::companion

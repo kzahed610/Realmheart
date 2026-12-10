@@ -226,6 +226,46 @@ int main() {
         require(ok, "avoid: landings stay out of the forbidden rect");
     }
 
+    // --- v2.1: avoid-region threat + dot shrink ------------------------
+    {
+        const auto intersects = [](const EvadeRect& a, const EvadeRect& b) {
+            return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height &&
+                   b.y < a.y + a.height;
+        };
+        // Avoid rect covering the home spot: widget must leave even with
+        // the cursor far away (drag-quadrant threat, not cursor threat).
+        {
+            CursorEvader evader;
+            evader.set_seed(21);
+            evader.reset(1920, 1080, 560, 360);
+            evader.set_avoid_rect(EvadeRect{600, 0, 720, 400});
+            const auto moved = evader.update(100, 900, 1000);
+            require(moved.has_value(), "avoid-threat: occupying drag box forces a move");
+            require(!intersects(evader.current_rect(), EvadeRect{600, 0, 720, 400}),
+                    "avoid-threat: landing clears the drag box");
+        }
+        // Screen mostly forbidden: no full-size refuge -> dot form.
+        {
+            CursorEvader evader;
+            evader.set_seed(9);
+            evader.reset(1920, 1080, 560, 360);
+            evader.set_avoid_rect(EvadeRect{0, 0, 1800, 1080});
+            const auto moved = evader.update(960, 540, 1000);
+            require(moved.has_value(), "dot: cramped screen still answers");
+            require(evader.is_dot(), "dot: enters dot mode when no full refuge exists");
+            require(evader.current_rect().width == 28 && evader.current_rect().height == 28,
+                    "dot: rect is dot-sized");
+            require(!intersects(evader.current_rect(), EvadeRect{0, 0, 1800, 1080}),
+                    "dot: fits in the remaining gap");
+            // Space frees up -> grow back to full size.
+            evader.set_avoid_rect(std::nullopt);
+            const auto regrown = evader.update(100, 1000, 2000);
+            require(regrown.has_value() && !evader.is_dot() &&
+                        evader.current_rect().width == 560,
+                    "dot: regrows when space frees");
+        }
+    }
+
     if (failures == 0) {
         std::printf("CursorEvader tests passed (%d checks)\n", checks);
         return 0;
