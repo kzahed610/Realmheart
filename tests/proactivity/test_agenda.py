@@ -1,0 +1,89 @@
+"""Slice 7: agenda store + rejected-file gate integration tests."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(
+        name, REPO / "assets/proactivity/scripts/gate" / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+agenda = _load("agenda", "agenda.py")
+gate = _load("gate_route_agenda", "gate_route.py")
+
+
+class AgendaTests(unittest.TestCase):
+    def test_add_demote_and_dedupe(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            r = agenda.add_item(root, "Fix backup failure", "rsync exit 23",
+                                "backup-sync", "escalate", "auto", now=lambda: 10)
+            self.assertTrue(r["created"])
+            self.assertEqual(r["safety"], "auto")
+            # sensitive word demotes auto -> consult
+            r = agenda.add_item(root, "Delete old snapshots", "cleanup payment archive",
+                                "manual", "manual", "auto", now=lambda: 11)
+            self.assertTrue(r["created"])
+            self.assertEqual(r["safety"], "consult")
+            self.assertTrue(r["demoted"])
+            # duplicate open item refused
+            r = agenda.add_item(root, "Fix backup failure", "rsync exit 23",
+                                "backup-sync", "escalate", "auto", now=lambda: 12)
+            self.assertFalse(r["created"])
+            self.assertEqual(r["reason"], "duplicate-open")
+
+    def test_reject_blocks_readd_and_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config").mkdir(parents=True)
+            (root / "config" / "gate-rules.yaml").write_text(
+                "dedupe_hours: 12\ndrop_patterns: []\npass_routes: []\n", encoding="utf-8")
+            agenda.add_item(root, "Weekly report", "digest", "manual-test",
+                            "manual", "consult", now=lambda: 10)
+            out = agenda.reject(root, "manual-test", "Weekly report", "digest",
+                                "user-never-again", now=lambda: 11)
+            self.assertTrue(out["rejected"])
+            # agenda item dropped by rejection
+            items = agenda._read_array(root / "state" / "agenda.json")
+            self.assertEqual(items[0]["status"], "dropped")
+            # re-add refused
+            r = agenda.add_item(root, "Weekly report", "digest", "manual-test",
+                                "manual", "consult", now=lambda: 12)
+            self.assertFalse(r["created"])
+            self.assertEqual(r["reason"], "rejected")
+            # gate drops the identical payload as rejected, no ledger
+            gr = gate.process({"route": "manual-test", "title": "Weekly report", "body": "digest"},
+                              root, now=lambda: 1_700_000_000)
+            self.assertEqual((gr["verdict"], gr["reason"]), ("SILENT", "rejected"))
+            self.assertFalse((root / "state" / "ledger.json").exists())
+
+    def test_status_transitions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            r = agenda.add_item(root, "Task one", "", "manual", "manual", "consult",
+                                now=lambda: 10)
+            out = agenda.set_status(root, r["id"], "done")
+            self.assertEqual(out["status"], "done")
+            items = agenda._read_array(root / "state" / "agenda.json")
+            self.assertEqual(items[0]["status"], "done")
+
+    def test_hash_matches_gate_formula(self) -> None:
+        self.assertEqual(
+            agenda.content_hash("backup-sync", "Backup FAILED", "rsync  exit   23"),
+            gate.content_hash("backup-sync", "Backup FAILED", "rsync  exit   23"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

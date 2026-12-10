@@ -133,6 +133,23 @@ class BriefingTests(unittest.TestCase):
                 r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
                 self.assertEqual(r["wake"], "wake_posted", blob)
 
+    def test_marker_write_failure_surfaced(self) -> None:
+        # Round-40 MINOR fold-in: marker write failure must be
+        # visible in the result, not silently swallowed.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed_state(root)
+            env = root / "companion.env"
+            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
+            today = bb.time.strftime("%Y-%m-%d", bb.time.localtime(NOW))
+            marker_dir = root / "state" / f"briefing-{today}.json"
+            marker_dir.mkdir(parents=True)  # a directory where the file goes
+            def opener(req, timeout=None):
+                return FakeResponse()
+            r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+            self.assertIn("marker_error", r)
+
     def test_pause_skips_everything(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

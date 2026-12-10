@@ -239,13 +239,33 @@ def context_snapshot_text(root: Path) -> str:
         ctx = json.loads((root / "state" / "context.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return "unknown"
-    focused = (ctx.get("focused") or {}).get("class") or "none"
+    if not isinstance(ctx, dict):
+        ctx = {}
+    focused_raw = ctx.get("focused")
+    focused = (focused_raw.get("class") if isinstance(focused_raw, dict) else None) or "none"
     classes = []
-    for w in (ctx.get("windows") or [])[:12]:
-        cls = w.get("class")
+    windows_raw = ctx.get("windows")
+    for w in (windows_raw if isinstance(windows_raw, list) else [])[:12]:
+        cls = w.get("class") if isinstance(w, dict) else None
         if cls and cls not in classes:
             classes.append(cls)
-    return f"workspace={ctx.get('workspace')} focused={focused} windows={','.join(classes) or 'none'}"
+    agenda_open = 0
+    rejected_count = 0
+    try:
+        agenda = json.loads((root / "state" / "agenda.json").read_text(encoding="utf-8"))
+        if isinstance(agenda, list):
+            agenda_open = sum(1 for a in agenda if isinstance(a, dict) and a.get("status") == "open")
+    except (OSError, ValueError):
+        pass
+    try:
+        rej = json.loads((root / "state" / "rejected.json").read_text(encoding="utf-8"))
+        if isinstance(rej, list):
+            rejected_count = len(rej)
+    except (OSError, ValueError):
+        pass
+    return (f"workspace={ctx.get('workspace')} focused={focused} "
+            f"windows={','.join(classes) or 'none'} "
+            f"agenda_open={agenda_open} rejected={rejected_count}")
 
 
 def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
@@ -502,6 +522,14 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                  if _deny_search(pat, f"{title} {body}")]
     if deny_hits:
         result.update(verdict="SILENT", reason="denylist")
+        _append_audit(root, {"ts": ts, **result})
+        return result
+
+    # Rejected-file check (slice 7): content the user has refused
+    # before never surfaces again. Audit-only, no ledger poison.
+    rejected = _read_json_array(root / "state" / "rejected.json")
+    if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
+        result.update(verdict="SILENT", reason="rejected")
         _append_audit(root, {"ts": ts, **result})
         return result
 

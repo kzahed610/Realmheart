@@ -21,6 +21,7 @@ manually or from a future login hook once enabled.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import hmac as _hmac
 import json
@@ -200,6 +201,30 @@ def post_wake(envelope: dict, secret: str, ts: int, opener=None) -> str:
 
 def run_briefing(root: Path, simulate: bool = False, now=time.time,
                  env_file: Path | None = None, opener=None) -> dict:
+    """Locked wrapper (round-40 MINOR fold-in): concurrent runs
+    serialize on state/.briefing.lock so marker halves cannot
+    double-fire. Simulate never locks (pure read)."""
+    if simulate:
+        return _run_briefing_locked(root, simulate, now, env_file, opener)
+    lock_path = root / "state" / ".briefing.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = open(lock_path, "a+")
+    except OSError:
+        return _run_briefing_locked(root, simulate, now, env_file, opener)
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        return _run_briefing_locked(root, simulate, now, env_file, opener)
+    finally:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            lock_file.close()
+        except OSError:
+            pass
+
+
+def _run_briefing_locked(root: Path, simulate: bool = False, now=time.time,
+                         env_file: Path | None = None, opener=None) -> dict:
     ts = int(now())
     today = time.strftime("%Y-%m-%d", time.localtime(ts))
     result: dict = {"date": today, "simulate": simulate}
@@ -245,8 +270,10 @@ def run_briefing(root: Path, simulate: bool = False, now=time.time,
     marker["updated_at"] = ts
     try:
         _atomic_write_json(marker_path, marker)
-    except OSError:
-        pass
+    except OSError as exc:
+        # Surfaced, not swallowed (round-40 MINOR): deliveries stand
+        # but the audit/result must show the marker did not persist.
+        result["marker_error"] = type(exc).__name__
     result["action"] = "fired"
     _append_audit(root, {"ts": ts, "route": "boot-briefing", **result})
     return result
