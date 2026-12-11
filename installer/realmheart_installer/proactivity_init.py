@@ -31,8 +31,23 @@ def proactivity_root(config_home: Path) -> Path:
 
 
 def default_templates_dir() -> Path:
-    """Shipped templates dir (repo ``assets/proactivity/``)."""
-    return Path(__file__).resolve().parents[2] / "assets" / "proactivity"
+    """Shipped templates dir, resolved for both layouts (M-32).
+
+    Repo layout: ``<repo>/assets/proactivity`` (parents[2]).
+    Installed layout: the installer package lives under the prefix's
+    site-packages while assets install to ``<prefix>/share/realmheart/
+    assets/proactivity`` — walk ancestors looking for either shape so
+    a packaged install never silently seeds zero templates.
+    """
+    here = Path(__file__).resolve()
+    candidates = [here.parents[2] / "assets" / "proactivity"]
+    for ancestor in here.parents:
+        candidates.append(ancestor / "share" / "realmheart" / "assets" / "proactivity")
+        candidates.append(ancestor / "assets" / "proactivity")
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
 
 
 def init_proactivity_tree(config_home: Path, templates_dir: Path | None = None) -> dict:
@@ -66,12 +81,23 @@ def init_proactivity_tree(config_home: Path, templates_dir: Path | None = None) 
             if "__pycache__" in rel.parts or src.suffix == ".pyc":
                 continue  # bytecode is never a template
             dest = root / rel
-            if dest.exists():
+            # L-20: never write through a symlink — a dangling or
+            # outside-pointing link counts as existing user state.
+            if dest.is_symlink() or dest.exists():
                 report["kept_existing"].append(str(dest))
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dest)
                 report["copied"].append(str(dest))
+    elif not tdir.exists():
+        # M-32: a missing templates dir must surface, never silently
+        # "succeed" with an empty tree (the installed-layout failure).
+        report["warning"] = f"templates dir not found: {tdir}"
+    if not report["copied"] and not report["kept_existing"]:
+        report["warning"] = (
+            "no proactivity templates were copied (templates dir: "
+            f"{tdir}); runtime tree left empty except dirs/logs"
+        )
 
     audit = root / "logs" / "audit.jsonl"
     if not audit.exists():

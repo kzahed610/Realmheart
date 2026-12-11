@@ -70,6 +70,28 @@ class ProactivityInitTests(unittest.TestCase):
             self.assertEqual(second["created_files"], [])
             self.assertEqual(second["copied"], [])
 
+    def test_missing_templates_dir_warns_m32(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config_home = Path(temp)
+            report = init_proactivity_tree(
+                config_home, Path(temp) / "no-such-templates")
+            self.assertIn("warning", report)
+            self.assertEqual(report["copied"], [])
+
+    def test_symlink_destination_never_written_through_l20(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config_home = Path(temp)
+            outside = Path(temp) / "outside-target.yaml"
+            outside.write_text("mine\n", encoding="utf-8")
+            root = proactivity_root(config_home)
+            (root / "config").mkdir(parents=True)
+            link = root / "config" / "general.yaml"
+            link.symlink_to(outside)
+            report = init_proactivity_tree(config_home, default_templates_dir())
+            self.assertEqual(outside.read_text(), "mine\n")
+            self.assertTrue(link.is_symlink())
+            self.assertIn(str(link), report["kept_existing"])
+
 
 if __name__ == "__main__":
     unittest.main()

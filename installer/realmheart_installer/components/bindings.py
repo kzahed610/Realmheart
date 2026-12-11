@@ -149,7 +149,16 @@ def _init_proactivity_best_effort(config_home: Path) -> str:
     try:
         from ..proactivity_init import init_proactivity_tree
 
-        init_proactivity_tree(config_home)
+        report = init_proactivity_tree(config_home)
+        # M-32: zero-copy seeding (e.g. installed layout without the
+        # templates tree) surfaces as a warning, never silent success.
+        warning = report.get("warning") if isinstance(report, dict) else None
+        if warning:
+            return (
+                f"proactivity runtime tree under {config_home} was created "
+                f"without templates: {warning}. Companion plugin files were "
+                "installed; copy assets/proactivity manually or reinstall."
+            )
         return ""
     except Exception as exc:  # never fail the component install
         return (
