@@ -28,6 +28,11 @@ struct VoiceEngineConfig {
 };
 
 struct VoiceConfig {
+    // H-03: consent gate for the always-on microphone. Fresh installs
+    // (no voice.json yet) start disabled/text-only until onboarding or
+    // voice_configure enables voice; a pre-existing voice.json without
+    // the field migrates to enabled (it was explicitly set up).
+    bool enabled = false;
     VoiceEngineConfig wake;
     VoiceEngineConfig stt;
     VoiceEngineConfig tts;

@@ -201,6 +201,11 @@ def _companion_voice_configure(args: dict, **_) -> str:
     if engine not in ("wake", "stt", "tts"):
         return "Error: companion_voice_configure needs engine (wake|stt|tts)"
     payload = {"tool": "voice_configure", "engine": engine}
+    if "enabled" in args:
+        # H-03 consent gate: must be a real bool, not a truthy string.
+        if not isinstance(args["enabled"], bool):
+            return "Error: companion_voice_configure field enabled must be a boolean"
+        payload["enabled"] = args["enabled"]
     for key in ("backend", "command", "model", "voice", "phrase", "endpoint",
                 "cloud_model", "api_key_env"):
         if key in args:
@@ -568,6 +573,7 @@ def register(ctx) -> None:
                 "type": "object",
                 "properties": {
                     "engine": {"type": "string", "enum": ["wake", "stt", "tts"]},
+                    "enabled": {"type": "boolean", "description": "Voice consent gate: false stops the always-on microphone immediately; true (re)starts spotting."},
                     "backend": {"type": "string", "enum": ["local", "cloud"]},
                     "command": {"type": "string", "description": "Local command template."},
                     "model": {"type": "string", "description": "Local model path (for TTS: adapter script path)."},

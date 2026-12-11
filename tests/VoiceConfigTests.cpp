@@ -34,6 +34,7 @@ int main() {
         require(config.stt.local_command.find("parakeet-cli transcribe") != std::string::npos,
                 "default stt command targets parakeet-cli");
         require(config.tts.voice == "linnet-en-f1", "default tts voice is linnet f1");
+        require(!config.enabled, "fresh defaults start voice-disabled (H-03)");
     }
     // JSON roundtrip.
     {
@@ -53,6 +54,23 @@ int main() {
         require(parsed.stt.cloud_api_key_env == "TEST_STT_KEY", "roundtrip keeps env name");
         require(parsed.wake.phrase == "Hey Computer", "roundtrip keeps phrase");
         require(parsed.tts.backend == VoiceBackend::Local, "roundtrip keeps tts local");
+        require(!parsed.enabled, "roundtrip keeps enabled=false");
+    }
+    // H-03: enabled=true roundtrips; legacy JSON without the field migrates on.
+    {
+        VoiceConfig config = VoiceConfig::suggested_defaults();
+        config.enabled = true;
+        VoiceConfig parsed;
+        std::string error;
+        require(parsed.from_json(config.to_json(), error), "enabled roundtrip parses: " + error);
+        require(parsed.enabled, "roundtrip keeps enabled=true");
+        VoiceConfig legacy = VoiceConfig::suggested_defaults();
+        require(legacy.from_json(R"({"tts":{"backend":"cloud"}})", error),
+                "legacy JSON parses: " + error);
+        require(legacy.enabled, "legacy voice.json without enabled migrates to enabled");
+        VoiceConfig bad = VoiceConfig::suggested_defaults();
+        require(!bad.from_json(R"({"enabled":"yes"})", error),
+                "non-boolean enabled rejected");
     }
     // Bad backend rejected, original untouched.
     {

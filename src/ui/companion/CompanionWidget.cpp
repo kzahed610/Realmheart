@@ -1813,6 +1813,9 @@ void on_tts_player_done(GObject* source, GAsyncResult* result, gpointer data) {
 void CompanionController::start_voice_spotting() {
     using namespace services::companion;
     VoiceConfig& config = voice_config();
+    if (!config.enabled) {
+        return; // H-03: voice is opt-in; no mic capture while disabled
+    }
     if (config.wake.backend != VoiceBackend::Local) {
         return; // cloud wake has no spotter in slice 2; status reports it
     }
@@ -2483,6 +2486,7 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         };
         JsonValue::Object root;
         root.emplace_back("config_error", JsonValue(voice_config_load_error_));
+        root.emplace_back("enabled", JsonValue(config.enabled)); // H-03 consent gate state
         // Wake (cloud wake slots are probe-only in slice 1; local is the path).
         {
             bool ready = false;
@@ -2576,12 +2580,33 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
             !voice_endpoint_valid(engine.cloud_endpoint)) {
             return "Error: endpoint must be an http(s) URL with a host";
         }
+        // H-03: optional top-level consent gate (applies to all engines).
+        std::optional<bool> enabled_override;
+        if (parsed->find("enabled") != nullptr) {
+            if (!parsed->find("enabled")->is_bool()) {
+                return "Error: enabled must be a boolean";
+            }
+            enabled_override = parsed->find("enabled")->as_bool();
+            candidate.enabled = *enabled_override;
+        }
         if (!candidate.save_to(companion_voice_config_path(), voice_config_load_error_)) {
             return "Error: cannot save voice config: " + voice_config_load_error_;
         }
         voice_config_load_error_.clear();
         voice_config_ = std::move(candidate);
         core_.set_wake_phrase(voice_config_.wake.phrase); // H-05: keep reflex matcher in sync
+        if (enabled_override.has_value()) {
+            // H-03: apply the consent gate immediately, not at restart.
+            if (voice_config_.enabled) {
+                start_voice_spotting();
+            } else {
+                wake_spotter_.stop();
+                voice_capture_.stop();
+                if (voice_phase_ == VoicePhase::Spotting) {
+                    voice_phase_ = VoicePhase::Idle;
+                }
+            }
+        }
         return "voice " + std::string(voice_engine_name(kind)) + " backend=" +
                voice_backend_name(engine.backend) + " (saved)";
     }

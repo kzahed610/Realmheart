@@ -137,6 +137,7 @@ VoiceEngineConfig& VoiceConfig::for_kind(VoiceEngineKind kind) {
 
 VoiceConfig VoiceConfig::suggested_defaults() {
     VoiceConfig config;
+    config.enabled = false; // H-03: text-only until explicitly enabled
     config.wake.phrase = "Hey Assistant";
     config.wake.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Wake) / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01").string();
@@ -157,6 +158,7 @@ std::string VoiceConfig::to_json() const {
     engine_to_json(wake, wake_json);
     engine_to_json(stt, stt_json);
     engine_to_json(tts, tts_json);
+    root.emplace_back("enabled", JsonValue(enabled));
     root.emplace_back("wake", JsonValue(std::move(wake_json)));
     root.emplace_back("stt", JsonValue(std::move(stt_json)));
     root.emplace_back("tts", JsonValue(std::move(tts_json)));
@@ -182,6 +184,17 @@ bool VoiceConfig::from_json(const std::string& text, std::string& error) {
     };
     if (!apply("wake", next.wake) || !apply("stt", next.stt) || !apply("tts", next.tts)) {
         return false;
+    }
+    if (const JsonValue* enabled_field = parsed->find("enabled"); enabled_field != nullptr) {
+        if (!enabled_field->is_bool()) {
+            error = "voice enabled must be a boolean";
+            return false;
+        }
+        next.enabled = enabled_field->as_bool();
+    } else {
+        // Migration: a voice.json predating the flag was explicitly set
+        // up by its owner — keep voice on rather than silently muting it.
+        next.enabled = true;
     }
     *this = std::move(next);
     return true;
