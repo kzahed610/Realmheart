@@ -730,14 +730,28 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         }
         effects.push_back(std::move(status));
         if (state_ != CompanionState::Dormant) {
+            // H-02: keep core and surface in sync across an outage. A
+            // revealed widget must hide on Dormant entry (mirrors the
+            // pause handler above) — otherwise revealed_ stays true
+            // while Dormant/IdleHidden ignore UserClosedWidget and the
+            // toggle can never close it again. The outstanding normal
+            // token is deliberately RETAINED: the bridge synthesizes a
+            // failed completion for it on disconnect, and the Dormant
+            // arm routes that to ReplyFailed (entry restore) instead of
+            // silently dropping the user's prompt.
+            const bool was_hidden = state_ == CompanionState::IdleHidden;
             emit_outstanding_cancels(effects, false); // quiet generation only; normal turn outcome is bridge-owned
             exit_voice(effects, state_ == CompanionState::Speaking);
             clear_annotation_state();
-            outstanding_normal_token_.clear();
             clear_quiet_hold();
             quiet_active_ = false;
             quiet_reason_ = QuietReason::None;
             state_ = CompanionState::Dormant;
+            if (!was_hidden) {
+                Effect hide;
+                hide.kind = EffectKind::HideWidget;
+                effects.push_back(std::move(hide));
+            }
         }
         return effects;
     }
@@ -1004,11 +1018,41 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 status.gateway_reachable = false;
                 status.text = "gateway unreachable";
                 effects.push_back(std::move(status));
+            } else if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
+                // H-02: a dormant-opened widget must be closable.
+                Effect hide;
+                hide.kind = EffectKind::HideWidget;
+                effects.push_back(std::move(hide));
+            } else if (event.kind == CompanionEvent::Kind::ReplyCompleted &&
+                       !event.token.empty() && event.token == outstanding_normal_token_) {
+                // H-02: terminal completion for the turn retained across
+                // gateway loss. Failed -> ReplyFailed so the prompt is
+                // restored, never silently dropped. A success that beat
+                // the disconnect is dropped here; transcript seeding on
+                // reconnect recovers it.
+                outstanding_normal_token_.clear();
+                const std::string sent_text = last_sent_text_;
+                last_sent_text_.clear();
+                if (event.failed) {
+                    Effect failure;
+                    failure.kind = EffectKind::ReplyFailed;
+                    failure.text = event.text;
+                    failure.user_text = sent_text;
+                    effects.push_back(std::move(failure));
+                }
             }
             break;
 
         case CompanionState::IdleHidden:
-            if (event.kind == CompanionEvent::Kind::UserOpenedWidget) {
+            if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
+                // H-02 resync backstop: core believes the widget is
+                // hidden, but the surface fired a close (toggle) — it
+                // must actually be revealed. Emit HideWidget so the two
+                // can never stay desynced (post-flap landed here).
+                Effect hide;
+                hide.kind = EffectKind::HideWidget;
+                effects.push_back(std::move(hide));
+            } else if (event.kind == CompanionEvent::Kind::UserOpenedWidget) {
                 state_ = CompanionState::IdleVisible;
                 Effect show;
                 show.kind = EffectKind::ShowWidget;

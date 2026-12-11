@@ -155,6 +155,30 @@ void test_enable_gateway_lifecycle() {
     require_state(dormant, CompanionState::Dormant, "open in dormant stays dormant");
     require(has(opened, EffectKind::ShowWidget), "dormant open shows status widget");
     require(has(opened, EffectKind::SetGatewayStatus), "dormant open states unreachable plainly");
+
+    // H-02 regressions: gateway loss hides a revealed widget, dormant
+    // is closable, post-flap close resyncs, and a mid-turn failure after
+    // the flap routes to ReplyFailed (prompt restored, not dropped).
+    {
+        std::string token;
+        BehaviourCore flap = thinking_core(&token);
+        const auto loss = flap.handle(CompanionEvent::gateway_reachability(false));
+        require(has(loss, EffectKind::HideWidget), "gateway loss hides revealed widget");
+        const auto settled = flap.handle(CompanionEvent::reply_completed(
+            "gateway unreachable", token, /*failed=*/true));
+        const Effect* failure = find_kind(settled, EffectKind::ReplyFailed);
+        require(failure != nullptr, "mid-turn failure after flap emits ReplyFailed");
+        require(failure != nullptr && failure->user_text == "hello there",
+                "ReplyFailed carries the sent prompt for entry restore");
+        require_state(flap, CompanionState::Dormant, "failure settle stays dormant");
+        const auto closed = flap.handle(CompanionEvent::user_closed_widget());
+        require(has(closed, EffectKind::HideWidget), "dormant-opened widget is closable");
+        flap.handle(CompanionEvent::gateway_reachability(true));
+        require_state(flap, CompanionState::IdleHidden, "flap return lands idle-hidden");
+        const auto resync = flap.handle(CompanionEvent::user_closed_widget());
+        require(has(resync, EffectKind::HideWidget),
+                "post-flap close in IdleHidden resyncs surface");
+    }
 }
 
 void test_open_close_and_text_turn() {
