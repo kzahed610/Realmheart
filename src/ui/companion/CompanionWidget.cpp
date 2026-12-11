@@ -774,6 +774,15 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
                 enqueue_bridge_command(std::move(submit_command));
                 if (!effect.attachments.empty()) {
+                    // M-10: unlink strip paths the core did not take into
+                    // this send (dropped extras / diverged state) instead
+                    // of orphaning them in the cache until the 24h sweep.
+                    for (const std::string& path : pending_attachment_paths_) {
+                        if (std::find(effect.attachments.begin(), effect.attachments.end(),
+                                      path) == effect.attachments.end()) {
+                            ::unlink(path.c_str());
+                        }
+                    }
                     clear_attachment_strip(false);
                 }
                 break;
@@ -1429,6 +1438,19 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
         }
     }
     if (outcome.ok && !outcome.image_path.empty()) {
+        // M-10: the strip mirrors the core's 8-attachment cap. Beyond
+        // the cap the new capture is unlinked and dropped with a notice
+        // (an empty batch completion flushes any held send with the
+        // kept subset — the core's established acknowledgment path).
+        constexpr std::size_t kMaxAttachments = 8;
+        if (pending_attachment_paths_.size() >= kMaxAttachments) {
+            ::unlink(outcome.image_path.c_str());
+            set_subtitle("Attachment limit reached (8) — extra capture dropped");
+            auto completed = services::companion::CompanionEvent::annotation_completed_batch({});
+            completed.generation = generation;
+            fire_core(completed);
+            return;
+        }
         pending_attachment_paths_.push_back(outcome.image_path);
         refresh_attachment_strip();
         auto completed = services::companion::CompanionEvent::annotation_completed_batch(
