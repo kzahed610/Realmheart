@@ -32,24 +32,48 @@ CaptureServiceOutcome run_capture(const CaptureServiceRequest& request);
 
 // Blunt browser-focus predicate for agent-initiated annotation: the
 // agent never points into a browser window on its own initiative
-// (payments/API/personal pages live there). Case-insensitive substring
-// match over the Hyprland window class; deliberately no title
-// heuristics — if the user wants a web page seen, they mark or
-// fullscreen it themselves.
+// (payments/API/personal pages live there). Case-insensitive match
+// over the Hyprland window class; deliberately no title heuristics —
+// if the user wants a web page seen, they mark or fullscreen it
+// themselves. M-09: matching is token-boundary based (split on
+// - . _ / and whitespace, compare whole tokens) so short needles like
+// "tor"/"arc"/"zen" cannot false-positive inside "TextEditor",
+// "searchd", or "zenity"; glued browser names keep whole-token
+// entries (qutebrowser, floorp, torbrowser).
 [[nodiscard]] inline bool window_class_is_browser(std::string_view window_class) {
-    static constexpr std::string_view kBrowsers[] = {
-        "firefox", "librewolf", "waterfox", "zen",     "chromium",
-        "chrome",  "brave",     "edge",     "vivaldi", "opera",
-        "arc",     "tor",       "falkon",   "epiphany",
+    static constexpr std::string_view kBrowserTokens[] = {
+        "firefox",     "librewolf", "waterfox",  "zen",        "chromium",
+        "chrome",      "brave",     "edge",      "vivaldi",    "opera",
+        "arc",         "tor",       "torbrowser", "falkon",    "epiphany",
+        "qutebrowser", "floorp",    "konqueror", "midori",     "palemoon",
+        "web",
+    };
+    const auto is_separator = [](char c) {
+        return c == '-' || c == '.' || c == '_' || c == '/' || c == ' ' ||
+               c == '\t';
     };
     std::string lowered(window_class);
     for (char& c : lowered) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    for (const std::string_view needle : kBrowsers) {
-        if (lowered.find(needle) != std::string::npos) {
-            return true;
+    std::size_t begin = 0;
+    while (begin < lowered.size()) {
+        while (begin < lowered.size() && is_separator(lowered[begin])) {
+            ++begin;
         }
+        std::size_t end = begin;
+        while (end < lowered.size() && !is_separator(lowered[end])) {
+            ++end;
+        }
+        if (end > begin) {
+            const std::string_view token(lowered.data() + begin, end - begin);
+            for (const std::string_view needle : kBrowserTokens) {
+                if (token == needle) {
+                    return true;
+                }
+            }
+        }
+        begin = end;
     }
     return false;
 }

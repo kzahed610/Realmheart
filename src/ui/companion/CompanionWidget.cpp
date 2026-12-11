@@ -1216,6 +1216,11 @@ std::optional<std::string> CompanionController::focused_window_class() const {
     if (klass == nullptr || !klass->is_string()) {
         return std::nullopt;
     }
+    // M-09: an empty class means "unknown focus" — fail closed (the
+    // point_at deny treats nullopt as blocked), never fail open.
+    if (klass->as_string().empty()) {
+        return std::nullopt;
+    }
     return klass->as_string();
 }
 

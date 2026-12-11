@@ -49,6 +49,20 @@ int main() {
     require(!window_class_is_browser(""), "empty allowed");
     require(!window_class_is_browser("wezterm"), "wezterm allowed");
 
+    // M-09 false positives: short needles inside unrelated tokens.
+    require(!window_class_is_browser("org.gnome.TextEditor"), "TextEditor allowed (tor)");
+    require(!window_class_is_browser("searchd"), "searchd allowed (arc)");
+    require(!window_class_is_browser("zenity"), "zenity allowed (zen)");
+    require(!window_class_is_browser("ledger-wallet"), "ledger allowed (edge)");
+    require(!window_class_is_browser("org.example.webstorm"), "webstorm allowed (web glued)");
+
+    // M-09 false negatives: glued/compound browser classes.
+    require(window_class_is_browser("qutebrowser"), "qutebrowser denied");
+    require(window_class_is_browser("floorp"), "floorp denied");
+    require(window_class_is_browser("konqueror"), "konqueror denied");
+    require(window_class_is_browser("org.torproject.torbrowser"), "torbrowser denied");
+    require(window_class_is_browser("arc"), "bare arc token denied");
+
     if (failures == 0) {
         std::printf("CaptureContext tests passed (%d checks)\n", checks);
         return 0;
