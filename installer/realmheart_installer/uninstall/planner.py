@@ -138,6 +138,68 @@ class UninstallPlanner:
                 privileged=False,
             ))
 
+        # Proactivity runtime tree (SS13): seeded by the companion
+        # binding via copy-if-absent init, so it is not in the
+        # install receipt. Synthesize footprint entries: runtime
+        # state/logs are removed outright (one-command uninstall
+        # deletes the state dir); shipped config/script files are
+        # removed only when byte-identical to their template,
+        # user-edited files are preserved as conflicts.
+        proactivity_root = self.paths.config_home / "realmheart" / "proactivity"
+        if proactivity_root.is_symlink():
+            blockers.append("proactivity runtime root is a symlink; refusing to plan its removal")
+        elif proactivity_root.is_dir():
+            templates_root = self.source_root / "assets" / "proactivity"
+            seen = 0
+            for target in sorted(proactivity_root.rglob("*")):
+                seen += 1
+                if seen > 1000:
+                    blockers.append("proactivity runtime tree exceeds 1000 entries; refusing to guess its removal scope")
+                    break
+                rel = target.relative_to(proactivity_root)
+                if target.is_symlink():
+                    footprint.append(FootprintEntry(
+                        artifact_id=f"proactivity.tree.{rel.as_posix()}",
+                        target=str(target), artifact_type="file",
+                        ownership="shared", current_exists=True,
+                        baseline_existed=False, baseline_backup_path=None,
+                        baseline_source_type=None, baseline_source_mode=None,
+                        baseline_source_uid=None, baseline_source_gid=None,
+                        last_managed_fingerprint=None,
+                        current_fingerprint=fingerprint_path(target),
+                        diverged=True,
+                        keep_current_action=FootprintAction.PRESERVE_CONFLICT,
+                        reason="proactivity tree symlink preserved (never followed on uninstall)",
+                        privileged=False,
+                    ))
+                    continue
+                if not target.is_file():
+                    continue
+                runtime_data = rel.parts[0] in {"state", "logs"} or rel.parts[:2] == ("memory", "session-handoffs")
+                template = templates_root / rel
+                pristine = template.is_file() and fingerprint_path(target) == fingerprint_path(template)
+                remove = runtime_data or pristine
+                footprint.append(FootprintEntry(
+                    artifact_id=f"proactivity.tree.{rel.as_posix()}",
+                    target=str(target), artifact_type="file",
+                    ownership="shared", current_exists=True,
+                    baseline_existed=False, baseline_backup_path=None,
+                    baseline_source_type=None, baseline_source_mode=None,
+                    baseline_source_uid=None, baseline_source_gid=None,
+                    last_managed_fingerprint=None,
+                    current_fingerprint=fingerprint_path(target),
+                    diverged=not remove,
+                    keep_current_action=(FootprintAction.REMOVE if remove else FootprintAction.PRESERVE_CONFLICT),
+                    reason=(
+                        "proactivity runtime data; one-command uninstall deletes the state tree"
+                        if runtime_data else
+                        "pristine proactivity template file safe to remove"
+                        if pristine else
+                        "user-edited proactivity file differs from shipped template; preserve it"
+                    ),
+                    privileged=False,
+                ))
+
         comparisons = self._build_config_comparisons(baseline_entries)
 
         preserved = (

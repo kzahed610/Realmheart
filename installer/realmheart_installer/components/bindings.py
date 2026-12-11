@@ -129,6 +129,36 @@ def _run_hermes_plugin_command(hermes: str, verb: str) -> tuple[bool, str]:
     return True, detail
 
 
+
+
+def _proactivity_config_home() -> Path:
+    """XDG config home (same rule the proactivity scripts use)."""
+    import os as _os
+
+    cfg = _os.environ.get("XDG_CONFIG_HOME")
+    return Path(cfg) if cfg else Path.home() / ".config"
+
+
+def _init_proactivity_best_effort(config_home: Path) -> str:
+    """Seed the proactivity runtime tree (SS13 install wiring).
+
+    Copy-if-absent via proactivity_init: user edits are never
+    overwritten, nothing is started. Best-effort like the plugin
+    enable step: failures degrade to a warning string ("" = ok).
+    """
+    try:
+        from ..proactivity_init import init_proactivity_tree
+
+        init_proactivity_tree(config_home)
+        return ""
+    except Exception as exc:  # never fail the component install
+        return (
+            f"proactivity runtime tree could not be initialized under "
+            f"{config_home}: {exc}. Companion plugin files were installed; "
+            "run proactivity_init.init_proactivity_tree manually or reinstall."
+        )
+
+
 def _companion_binding() -> InstallerComponentBinding:
     """hermes-companion: generic artifact install + plugin enable step.
 
@@ -150,6 +180,9 @@ def _companion_binding() -> InstallerComponentBinding:
                 f"installer binding for hermes-companion received context for {context.spec.component.id}"
             )
         result = install_component(context)
+        init_warning = _init_proactivity_best_effort(_proactivity_config_home())
+        if init_warning:
+            result.warnings += (init_warning,)
         hermes = _find_hermes()
         if hermes is None:
             result.warnings += (
