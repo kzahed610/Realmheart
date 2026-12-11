@@ -24,7 +24,20 @@ user-verified.
 
 Step 4 — Remaining boundaries. Ask: window titles on/off;
 what may happen without asking vs always ask first; daily
-AI-call budget; record retention.
+AI-call budget; record retention; and consent classes for
+agent-created hooks (config/consent-classes.yaml): walk
+each class (hypr_socket_hooks, cron_jobs, webhook_routes,
+file_watchers) in plain words and record approved yes/no
+per class. Also review the signal inventory
+(config/signal-inventory.yaml) together: it is the hard
+allowlist of concrete sources the agent may ever wire;
+add only sources the user explicitly names here. Write
+both files and read them back for confirmation. From then
+on, before creating ANY hook/watcher/job/route, run
+scripts/gate/scaffold_gate.py: approved class + inventoried
+source may install directly (every decision is logged to
+the reports feed); anything else becomes a consult agenda
+with the exact path, command, and permissions spelled out.
 
 Autonomy doctrine (state this to the user and follow it):
 be as proactive as possible without being invasive.

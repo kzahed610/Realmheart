@@ -1,0 +1,19 @@
+# Consent classes (SS5): category-level approval for agent-created
+# hooks, watchers, cron jobs and webhook routes. The agent may
+# install directly ONLY when the class is approved here AND the
+# concrete source is in config/signal-inventory.yaml. Everything
+# else becomes a consult agenda. The onboarding wizard walks the
+# user through these choices at first heartbeat.
+classes:
+  hypr_socket_hooks:
+    approved: false
+    description: "Local Hyprland socket2 event hooks."
+  cron_jobs:
+    approved: false
+    description: "Agent-scheduled no_agent cron jobs."
+  webhook_routes:
+    approved: false
+    description: "Hermes webhook routes the agent registers."
+  file_watchers:
+    approved: false
+    description: "Local path watchers (inotify-class)."

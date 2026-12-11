@@ -1,0 +1,10 @@
+# Signal inventory (SS5 hard allowlist): the ONLY concrete sources
+# the agent may ever wire up, regardless of class approval.
+# Changes require explicit user action (edit this file yourself or
+# via the onboarding wizard) — the agent never edits it.
+# selector: exact match, or trailing "*" for prefix match.
+sources:
+  - kind: hypr_event
+    selector: "workspace"
+  - kind: cron_job
+    selector: "proactivity-*"
