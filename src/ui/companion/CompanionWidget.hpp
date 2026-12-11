@@ -97,6 +97,11 @@ private:
         services::companion::CompanionEvent event;
     };
 
+    struct MarshaledSeeded {
+        CompanionController* self = nullptr;
+        std::vector<std::pair<std::string, bool>>* rows = nullptr;
+    };
+
     struct TimeoutPayload {
         CompanionController* self = nullptr;
         services::companion::TimeoutKind kind = services::companion::TimeoutKind::SilenceAfterWake;
@@ -123,6 +128,10 @@ private:
     void handle_bridge_event(services::companion::BridgeEvent&& event);
     static gboolean on_marshaled_bridge_event(gpointer data);
     static gboolean on_marshaled_core_event(gpointer data);
+    static gboolean on_seeded_transcript_idle(gpointer data);
+    void marshal_seeded_transcript(
+        std::vector<std::pair<std::string, bool>> rows);
+    void flush_inflight_reply();
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
     void present_inbox_card(const std::string& notice_id, const std::string& summary);
@@ -328,6 +337,8 @@ private:
 
     std::string transcript_text_;
     bool current_turn_hidden_ = false; // HCW-028: suppress hidden-turn transcript
+    std::string inflight_reply_buffer_; // deltas seen while hidden (Bug B)
+    bool inflight_buffering_ = false;
     bool revealed_ = false;
     double docked_fraction_ = 1.0;
     std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;

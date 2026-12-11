@@ -389,7 +389,14 @@ private:
                                    {"revision", JsonValue(7)},
                                    {"execution_generation", JsonValue(3)},
                                    {"running", JsonValue(false)},
-                                   {"message_count", JsonValue(4)}}));
+                                   {"message_count", JsonValue(4)},
+                                   {"messages", JsonValue(JsonValue::Array{
+                                       object_of({{"role", JsonValue("user")},
+                                                  {"text", JsonValue("earlier q")}}),
+                                       object_of({{"role", JsonValue("assistant")},
+                                                  {"text", JsonValue("earlier a")}}),
+                                       object_of({{"role", JsonValue("tool")},
+                                                  {"text", JsonValue("skip me")}})})}}));
         } else if (method == "session.mutate") {
             respond(id, object_of({{"deleted_ids", JsonValue(JsonValue::Array{JsonValue("local-fake-session-1")})},
                                    {"operation", JsonValue("delete")}}));
@@ -492,6 +499,11 @@ void test_pinned_resume_skips_create() {
     const std::string text{std::istreambuf_iterator<char>(in),
                            std::istreambuf_iterator<char>()};
     require(text.find("local-fake-session-1") != std::string::npos, "pin updated with live id");
+    const auto seeded = rig.bridge.take_seeded_transcript();
+    require(seeded.size() == 2, "seed keeps user+assistant rows only");
+    require(seeded[0].first == "earlier q" && seeded[0].second, "seed user row first");
+    require(seeded[1].first == "earlier a" && !seeded[1].second, "seed assistant row second");
+    require(rig.bridge.take_seeded_transcript().empty(), "seed drains once");
 }
 
 void test_connect_and_bind() {

@@ -88,6 +88,9 @@ public:
     bool bind_session(std::string& error); // resume pinned HOME or create it; stores session_id
     bool bind_new_session(std::string& error); // numbered successor (HOME-1, HOME-2, ...)
     bool is_pinned_session(const std::string& id) const; // pin-file membership check
+    // History rows seeded at bind (text, from_user), last 50 max.
+    // Drained once by the widget worker after a successful bind.
+    std::vector<std::pair<std::string, bool>> take_seeded_transcript();
     bool delete_session(std::string& error); // session.mutate delete with bind-time fences
     // Delete an arbitrary (e.g. orphaned by a rebind) session by id: refreshes
     // its fences via resume, then mutates. Does not touch bound-session state.
@@ -174,6 +177,7 @@ private:
     std::string outstanding_token_;
     std::string outstanding_admission_;
     bool outstanding_hidden_ = false; // HCW-028: reply frames stamp this
+    std::vector<std::pair<std::string, bool>> seeded_transcript_; // bind-time history seed
     // Last settled admission (completed or cancel-synthesized): late events
     // carrying it are dropped even while the next turn's admission is not
     // yet assigned. Cleared when a new admission is assigned at submit.

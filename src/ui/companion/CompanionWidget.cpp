@@ -623,6 +623,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
     for (const auto& effect : effects) {
         switch (effect.kind) {
             case EffectKind::ShowWidget:
+                if (!proactivity_paused()) {
+                    flush_inflight_reply(); // hidden-streamed text lands before reveal
+                }
                 // Global proactivity pause sentinel gates EVERY open
                 // path (wake word, urgent notices, nudges), not just
                 // user gestures. Already-revealed widgets are left
@@ -2839,6 +2842,53 @@ void CompanionController::marshal_core_event(services::companion::CompanionEvent
         MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledCoreEvent*>(p); }});
 }
 
+gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
+    auto* heap = static_cast<MarshaledSeeded*>(data);
+    CompanionController* self = heap->self;
+    std::vector<std::pair<std::string, bool>>* rows = heap->rows;
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    if (rows != nullptr) {
+        for (const auto& [text, from_user] : *rows) {
+            self->append_transcript(text, from_user);
+        }
+        delete rows;
+    }
+    delete heap;
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::marshal_seeded_transcript(
+    std::vector<std::pair<std::string, bool>> rows) {
+    if (rows.empty()) {
+        return;
+    }
+    auto* heap = new MarshaledSeeded{this, new std::vector<std::pair<std::string, bool>>(std::move(rows))};
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_seeded_transcript_idle, heap);
+    marshaled_calls_.push_back(
+        MarshaledCall{id, heap, [](void* p) {
+                          auto* h = static_cast<MarshaledSeeded*>(p);
+                          delete h->rows;
+                          delete h;
+                      }});
+}
+
+void CompanionController::flush_inflight_reply() {
+    if (!inflight_buffering_) {
+        return;
+    }
+    inflight_buffering_ = false;
+    if (!inflight_reply_buffer_.empty()) {
+        append_transcript(inflight_reply_buffer_, false);
+    }
+    inflight_reply_buffer_.clear();
+}
+
 gboolean CompanionController::on_marshaled_bridge_event(gpointer data) {
     auto* heap = static_cast<MarshaledBridgeEvent*>(data);
     CompanionController* self = heap->self;
@@ -2908,10 +2958,18 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
     switch (event.kind) {
         case BridgeEvent::Kind::ReplyDelta:
             current_turn_hidden_ = event.hidden;
+            if (!revealed_ && !event.hidden) {
+                // Buffer deltas streamed while hidden: core drops them
+                // in IdleHidden, so without this the reopened widget
+                // shows no reply text (Bug B). Flushed on show/complete.
+                inflight_reply_buffer_ += event.text;
+                inflight_buffering_ = true;
+            }
             fire_core(services::companion::CompanionEvent::reply_delta(event.text, event.core_token));
             break;
         case BridgeEvent::Kind::ReplyCompleted:
             current_turn_hidden_ = event.hidden;
+            flush_inflight_reply();
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status != "complete"));
             settle_outstanding_token(event.core_token, event.status != "complete");
@@ -3019,6 +3077,7 @@ void CompanionController::bridge_worker_loop() {
                 bound = true;
                 first_submit = true;
                 delete_orphans();
+                marshal_seeded_transcript(bridge.take_seeded_transcript());
                 set_reachable(true);
                 if (new_session_pending) {
                     new_session_pending = false;

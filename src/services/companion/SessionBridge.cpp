@@ -944,22 +944,61 @@ bool SessionBridge::bind_session(std::string& error) {
     // missing fences, resume refused) falls through to create.
     const SessionPin pin = load_session_pin(config_.pin_path);
     if (!pin.stored_id.empty()) {
-        JsonValue::Object params;
-        params.emplace_back("session_id", JsonValue(pin.stored_id));
-        params.emplace_back("source", JsonValue("desktop"));
-        params.emplace_back("omit_messages", JsonValue(true));
-        if (!config_.profile.empty()) {
-            params.emplace_back("profile", JsonValue(config_.profile));
-        }
-        std::string resume_error;
-        if (const auto resumed =
+        auto try_resume = [&](bool omit_messages, JsonValue& resumed_out) {
+            JsonValue::Object params;
+            params.emplace_back("session_id", JsonValue(pin.stored_id));
+            params.emplace_back("source", JsonValue("desktop"));
+            params.emplace_back("omit_messages", JsonValue(omit_messages));
+            params.emplace_back("inline_images", JsonValue(false));
+            if (!config_.profile.empty()) {
+                params.emplace_back("profile", JsonValue(config_.profile));
+            }
+            std::string resume_error;
+            const auto resumed =
                 rpc_call("session.resume", JsonValue(std::move(params)), resume_error);
-            resumed.has_value()) {
-            const std::string live_id = json_string_field(*resumed, "session_id");
+            if (!resumed.has_value()) {
+                return false;
+            }
+            resumed_out = *resumed;
+            return true;
+        };
+        JsonValue resumed;
+        // History-carrying resume first (seeds the widget transcript);
+        // the server refuses runaway transcripts gracefully, and any
+        // failure falls back to the omit-messages resume (binds with
+        // an empty transcript, today's behavior).
+        bool have_resume = try_resume(false, resumed);
+        if (!have_resume) {
+            have_resume = try_resume(true, resumed);
+        }
+        if (have_resume) {
+            const std::string live_id = json_string_field(resumed, "session_id");
             long long revision = 0;
             long long generation = 0;
-            if (!live_id.empty() && read_fences(*resumed, revision, generation)) {
+            if (!live_id.empty() && read_fences(resumed, revision, generation)) {
                 accept_bound(live_id, revision, generation);
+                // Seed: last 50 user/assistant rows ({role, text} rows;
+                // hidden display rows already excluded server-side).
+                seeded_transcript_.clear();
+                if (const JsonValue* messages = resumed.find("messages");
+                    messages != nullptr && messages->is_array()) {
+                    const auto* all = messages->as_array();
+                    const std::size_t begin = all->size() > 50 ? all->size() - 50 : 0;
+                    for (std::size_t i = begin; i < all->size(); ++i) {
+                        const JsonValue& m = (*all)[i];
+                        if (!m.is_object()) {
+                            continue;
+                        }
+                        const std::string role = json_string_field(m, "role");
+                        if (role != "user" && role != "assistant") {
+                            continue;
+                        }
+                        const std::string text = json_string_field(m, "text");
+                        if (!text.empty()) {
+                            seeded_transcript_.emplace_back(text, role == "user");
+                        }
+                    }
+                }
                 save_session_pin(config_.pin_path,
                                  SessionPin{pin.stored_id, live_id,
                                             config_.session_title, config_.profile,
@@ -1058,6 +1097,12 @@ bool SessionBridge::is_pinned_session(const std::string& id) const {
     }
     const SessionPin pin = load_session_pin(config_.pin_path);
     return id == pin.stored_id || id == pin.live_id;
+}
+
+std::vector<std::pair<std::string, bool>> SessionBridge::take_seeded_transcript() {
+    std::vector<std::pair<std::string, bool>> out;
+    out.swap(seeded_transcript_);
+    return out;
 }
 
 bool SessionBridge::delete_session(std::string& error) {
