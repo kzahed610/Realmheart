@@ -3076,6 +3076,17 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             enabled_override = parsed->find("enabled")->as_bool();
             candidate.enabled = *enabled_override;
         }
+        // M-21: validate the FULL resulting engine config before saving
+        // (switching backend=cloud with a stale/empty endpoint used to
+        // save silently broken). Command-template installs are flagged
+        // in the result + log: they execute on the next voice job.
+        if (engine.backend == VoiceBackend::Cloud &&
+            !voice_endpoint_valid(engine.cloud_endpoint)) {
+            return "Error: cloud backend needs a valid http(s) endpoint with a host";
+        }
+        const bool command_changed =
+            engine.local_command != voice_config_.for_kind(kind).local_command;
+        const std::string backend_name = voice_backend_name(engine.backend);
         if (!candidate.save_to(companion_voice_config_path(), voice_config_load_error_)) {
             return "Error: cannot save voice config: " + voice_config_load_error_;
         }
@@ -3095,8 +3106,25 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                 }
             }
         }
-        return "voice " + std::string(voice_engine_name(kind)) + " backend=" +
-               voice_backend_name(engine.backend) + " (saved)";
+        // M-20: wake-engine changes rewire the RUNNING spotter now
+        // (phrase/backend previously applied only at restart while
+        // status reported the new values).
+        if (kind == VoiceEngineKind::Wake && !enabled_override.has_value()) {
+            wake_spotter_.stop();
+            voice_capture_.stop();
+            if (voice_phase_ == VoicePhase::Spotting) {
+                voice_phase_ = VoicePhase::Idle;
+            }
+            start_voice_spotting();
+        }
+        std::string result_text = "voice " + std::string(voice_engine_name(kind)) +
+                                  " backend=" + backend_name + " (saved)";
+        if (command_changed) {
+            result_text += " — command template changed; it runs on the next voice job";
+            g_warning("companion voice: local command template changed for %s",
+                      voice_engine_name(kind));
+        }
+        return result_text;
     }
     if (tool == "voice_setup") {
         using namespace services::companion;
