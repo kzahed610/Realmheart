@@ -85,7 +85,9 @@ public:
     // responses/events. Returns false when the transport closed or faulted.
     bool pump(int timeout_ms);
 
-    bool bind_session(std::string& error); // create hidden titled session; stores session_id
+    bool bind_session(std::string& error); // resume pinned HOME or create it; stores session_id
+    bool bind_new_session(std::string& error); // numbered successor (HOME-1, HOME-2, ...)
+    bool is_pinned_session(const std::string& id) const; // pin-file membership check
     bool delete_session(std::string& error); // session.mutate delete with bind-time fences
     // Delete an arbitrary (e.g. orphaned by a rebind) session by id: refreshes
     // its fences via resume, then mutates. Does not touch bound-session state.
@@ -122,6 +124,7 @@ public:
     [[nodiscard]] const std::string& last_error() const { return last_error_; }
 
 private:
+    bool create_and_bind(const std::string& title, long long counter, std::string& error);
     bool resolve_endpoint(std::string& url, std::vector<std::string>& subprotocols, std::string& error);
     bool run_attach(std::string& url, std::vector<std::string>& subprotocols, std::string& error);
     bool dial_and_handshake(const WsUrl& url, const std::vector<std::string>& subprotocols,

@@ -925,6 +925,12 @@ void CompanionController::present_inbox_card(const std::string& notice_id, const
     if (inbox_box_ == nullptr || notice_id.empty()) {
         return;
     }
+    if (proactivity_paused()) {
+        // HCW-007(a): pause suppresses card presentation even while
+        // revealed (open path was already gated at ShowWidget).
+        note_proactivity_paused();
+        return;
+    }
     dismiss_inbox_card(notice_id); // re-presenting an id replaces its card
     auto* card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(card, "realmheart-companion-inbox-card");
@@ -1334,6 +1340,9 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
 }
 
 void CompanionController::pump_hidden_queue() {
+    if (proactivity_paused()) {
+        return; // HCW-007(a): hidden queue holds while paused (resumes on next pump trigger after unpause)
+    }
     // Self-heal wedged EXTERNAL tokens (worker disconnect emits no
     // completions): on expiry the entry becomes a BLOCKER placeholder —
     // it keeps its outstanding slot (refreshed deadline, marked
@@ -2925,6 +2934,7 @@ void CompanionController::bridge_worker_loop() {
     if (const char* state_dir = g_get_user_state_dir(); state_dir != nullptr) {
         config.pin_path = std::string(state_dir) + "/realmheart/companion/session-pin.json";
     }
+    const bool pinned = !config.pin_path.empty();
     std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
     std::map<std::string, std::vector<std::string>> flight_paths; // token -> capture files
     const auto unlink_flight_paths = [&](const std::string& token) {
@@ -2982,6 +2992,10 @@ void CompanionController::bridge_worker_loop() {
     std::vector<OrphanSession> orphans;
     const auto delete_orphans = [&]() {
         for (auto it = orphans.begin(); it != orphans.end();) {
+            if (pinned && bridge.is_pinned_session(it->id)) {
+                it = orphans.erase(it); // pinned HOME survives; stop tracking
+                continue;
+            }
             std::string delete_error;
             if (bridge.delete_session_id(it->id, it->revision, it->generation, delete_error)) {
                 it = orphans.erase(it);
@@ -3118,6 +3132,22 @@ void CompanionController::bridge_worker_loop() {
                                 bridge.pump(50);
                             }
                         }
+                        if (pinned) {
+                            // Numbered successor (HOME-1, HOME-2...); the
+                            // previous session stays in Desktop history.
+                            std::string bind_error;
+                            settle_admissions("(session replaced)");
+                            if (bridge.bind_new_session(bind_error)) {
+                                bound = true;
+                                first_submit = true;
+                                set_reachable(true);
+                                marshal_core_event(services::companion::CompanionEvent::session_renewed(true));
+                            } else {
+                                bound = false;
+                                new_session_pending = true; // retry loop resumes the pin (safe fallback)
+                            }
+                            break;
+                        }
                         std::string delete_error;
                         if (!bridge.delete_session(delete_error) && !bridge.session_id().empty()) {
                             orphans.push_back({bridge.session_id(), bridge.session_revision(),
@@ -3171,7 +3201,7 @@ void CompanionController::bridge_worker_loop() {
             }
         }
         std::string ignored;
-        if (!bridge.delete_session(ignored) && !bridge.session_id().empty()) {
+        if (!pinned && !bridge.delete_session(ignored) && !bridge.session_id().empty()) {
             g_warning("companion-worker: session %.16s orphaned at shutdown (delete failed)",
                       bridge.session_id().c_str());
         }

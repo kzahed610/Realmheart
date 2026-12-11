@@ -510,6 +510,34 @@ void test_connect_and_bind() {
             "session titled HOME");
 }
 
+void test_bind_new_session_numbering() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind HOME: " + error);
+    require(rig.bridge.bind_new_session(error), "bind HOME-1: " + error);
+    require(rig.bridge.bind_new_session(error), "bind HOME-2: " + error);
+    // Collect create titles in order.
+    std::vector<std::string> titles;
+    for (const auto& req : rig.gateway->requests()) {
+        if (req.method == "session.create") {
+            titles.push_back(req.params.find("title")->as_string());
+        }
+    }
+    require(titles.size() == 3, "three creates recorded");
+    require(titles[0] == "HOME" && titles[1] == "HOME-1" && titles[2] == "HOME-2",
+            "numbered HOME titles in order");
+    // Pin persists the counter so restarts continue the sequence.
+    std::ifstream in(rig.pin_path_);
+    const std::string text{std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>()};
+    require(text.find("\"counter\":2") != std::string::npos ||
+                text.find("\"counter\": 2") != std::string::npos,
+            "pin counter persisted at 2");
+    require(rig.bridge.is_pinned_session(rig.bridge.session_id()),
+            "bound session recognised as pinned");
+}
+
 void test_submit_stream_and_complete() {
     Rig rig;
     std::string error;
@@ -1178,6 +1206,7 @@ void test_attach_interrupt_fast() {
 int main() {
     std::signal(SIGPIPE, SIG_IGN); // socketpair teardowns race the fake gateway thread
     test_pinned_resume_skips_create();
+    test_bind_new_session_numbering();
     test_connect_and_bind();
     test_submit_stream_and_complete();
     test_hidden_submit_shape();

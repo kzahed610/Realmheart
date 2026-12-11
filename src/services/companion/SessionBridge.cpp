@@ -841,6 +841,7 @@ struct SessionPin {
     std::string live_id;
     std::string title;
     std::string profile;
+    long long counter = 0; // HOME-0 == base title; New Session increments
 };
 
 SessionPin load_session_pin(const std::string& path) {
@@ -865,6 +866,10 @@ SessionPin load_session_pin(const std::string& path) {
     pin.live_id = json_string_field(*parsed, "live_session_id");
     pin.title = json_string_field(*parsed, "title");
     pin.profile = json_string_field(*parsed, "profile");
+    if (const JsonValue* counter = parsed->find("counter");
+        counter != nullptr && counter->is_number()) {
+        pin.counter = counter->as_int(0);
+    }
     return pin;
 }
 
@@ -882,6 +887,7 @@ void save_session_pin(const std::string& path, const SessionPin& pin) {
     obj.emplace_back("live_session_id", JsonValue(pin.live_id));
     obj.emplace_back("title", JsonValue(pin.title));
     obj.emplace_back("profile", JsonValue(pin.profile));
+    obj.emplace_back("counter", JsonValue(pin.counter));
     const std::string tmp = path + ".tmp";
     {
         std::ofstream out(tmp);
@@ -956,17 +962,45 @@ bool SessionBridge::bind_session(std::string& error) {
                 accept_bound(live_id, revision, generation);
                 save_session_pin(config_.pin_path,
                                  SessionPin{pin.stored_id, live_id,
-                                            config_.session_title, config_.profile});
+                                            config_.session_title, config_.profile,
+                                            pin.counter});
                 return true;
             }
         }
         error.clear();
     }
 
+    return create_and_bind(config_.session_title, pin.counter, error);
+}
+
+bool SessionBridge::create_and_bind(const std::string& title, long long counter,
+                                    std::string& error) {
+    auto read_fences = [](const JsonValue& result, long long& revision,
+                          long long& generation) {
+        const JsonValue* rev = result.find("revision");
+        const JsonValue* gen = result.find("execution_generation");
+        if ((rev == nullptr || gen == nullptr)) {
+            if (const JsonValue* info = result.find("info");
+                info != nullptr && info->is_object()) {
+                if (rev == nullptr) {
+                    rev = info->find("revision");
+                }
+                if (gen == nullptr) {
+                    gen = info->find("execution_generation");
+                }
+            }
+        }
+        if (rev == nullptr || gen == nullptr || !rev->is_number() || !gen->is_number()) {
+            return false;
+        }
+        revision = rev->as_int(0);
+        generation = gen->as_int(0);
+        return true;
+    };
     JsonValue::Object params;
     params.emplace_back("request_id", JsonValue(unique_request_id("companion-create-")));
     params.emplace_back("source", JsonValue("cli"));
-    params.emplace_back("title", JsonValue(config_.session_title));
+    params.emplace_back("title", JsonValue(title));
     if (!config_.profile.empty()) {
         params.emplace_back("profile", JsonValue(config_.profile));
     }
@@ -989,14 +1023,41 @@ bool SessionBridge::bind_session(std::string& error) {
         last_error_ = error;
         return false;
     }
-    accept_bound(id, revision, generation);
+    session_id_ = id;
+    session_revision_ = revision;
+    session_generation_ = generation;
+    outstanding_token_.clear();
+    outstanding_hidden_ = false;
+    outstanding_admission_.clear();
     std::string stored = json_string_field(*result, "stored_session_id");
     if (stored.empty()) {
         stored = id;
     }
     save_session_pin(config_.pin_path,
-                     SessionPin{stored, id, config_.session_title, config_.profile});
+                     SessionPin{stored, id, title, config_.profile, counter});
     return true;
+}
+
+bool SessionBridge::bind_new_session(std::string& error) {
+    CallGuard guard(this);
+    if (!connected()) {
+        error = "not connected";
+        return false;
+    }
+    // Numbered successor: HOME -> HOME-1 -> HOME-2 ... The previous
+    // session stays in Desktop history (never deleted when pinned).
+    const SessionPin pin = load_session_pin(config_.pin_path);
+    const long long next = pin.counter + 1;
+    const std::string title = config_.session_title + "-" + std::to_string(next);
+    return create_and_bind(title, next, error);
+}
+
+bool SessionBridge::is_pinned_session(const std::string& id) const {
+    if (id.empty() || config_.pin_path.empty()) {
+        return false;
+    }
+    const SessionPin pin = load_session_pin(config_.pin_path);
+    return id == pin.stored_id || id == pin.live_id;
 }
 
 bool SessionBridge::delete_session(std::string& error) {
