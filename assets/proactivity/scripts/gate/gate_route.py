@@ -1120,6 +1120,14 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     if pending_verdict == "ESCALATE" and quiet_now:
         # H-01: no autonomous wake into a quiet context either.
         result["escalate"] = "skipped:quiet"
+    elif pending_verdict == "ESCALATE" and friction_decayed:
+        # M-24: a route the user keeps dismissing must not keep waking
+        # the main agent after its cards sink to reports — the wake is
+        # the most invasive surface, so decay restrains it too.
+        result["escalate"] = "skipped:friction-decay"
+    elif pending_verdict == "ESCALATE" and _card_budget_used(root, now) >= max_cards:
+        # M-24: interrupt budget exhausted — defer the wake like cards.
+        result["escalate"] = "skipped:budget"
     elif pending_verdict == "ESCALATE":
         # Autonomous wake (Option A): main-agent webhook route.
         # Failure here never un-passes the alert (card already sent).

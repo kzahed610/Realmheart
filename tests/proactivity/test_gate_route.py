@@ -588,6 +588,36 @@ class DeciderTests(unittest.TestCase):
             pending = json.loads((root / "state/pending-approvals.json").read_text())
             self.assertEqual(pending[0]["verdict"], "ESCALATE")  # recorded, deferred
 
+    def test_decayed_route_never_escalates_m24(self) -> None:
+        # M-24: friction-decayed routes sink cards AND suppress wakes.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            hashes = [f"hash{i:03d}" for i in range(5)]
+            (root / "state" / "ledger.json").write_text(json.dumps(
+                [{"hash": h, "ts": 1_700_000_000 - 1000, "route": "manual-test",
+                  "verdict": "PASS"} for h in hashes]), encoding="utf-8")
+            (root / "state" / "rejected.json").write_text(json.dumps(
+                [{"hash": hashes[i], "route": "manual-test",
+                  "ts": 1_700_000_000 - 500, "reason": "noise", "title": "x"}
+                 for i in range(4)]), encoding="utf-8")
+            fn, _calls = fake_transport(
+                [(200, "VERDICT: ESCALATE\nREASON: r\nCONFIDENCE: 0.9")])
+            escalated = []
+
+            def poster(payload, root_, tier, now, env_file=None):
+                escalated.append(payload)
+                return "wake_posted"
+
+            r = gate.process({"route": "manual-test", "title": "Decayed escalate", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env,
+                             escalate_poster=poster)
+            self.assertEqual(r.get("card"), "skipped:friction-decay")
+            self.assertEqual(r.get("escalate"), "skipped:friction-decay")
+            self.assertEqual(escalated, [])
+
     def test_circuit_corrupt_state_fails_closed_m30(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
