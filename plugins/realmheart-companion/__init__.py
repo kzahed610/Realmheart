@@ -28,6 +28,7 @@ parses them with the same sanitised-subset rules as panel payloads.
 """
 
 import json
+import math
 import os
 import secrets
 import socket
@@ -289,16 +290,26 @@ def _reminder_update(mutator) -> object:
 
 
 def _parse_due_ts(args: dict) -> int | None:
+    # M-22: never raise. bool is an int subclass (reject explicitly);
+    # inf/nan and out-of-range timestamps raise OverflowError/OSError
+    # from int()/timestamp() — all turn into a clean None ("needs due").
     raw = args.get("due_ts")
+    if isinstance(raw, bool):
+        return None
     if isinstance(raw, (int, float)):
-        return int(raw)
+        try:
+            if isinstance(raw, float) and not math.isfinite(raw):
+                return None
+            return int(raw)
+        except (OverflowError, ValueError, OSError):
+            return None
     iso = args.get("due")
     if isinstance(iso, str) and iso.strip():
         try:
             from datetime import datetime as _dt
 
             return int(_dt.fromisoformat(iso.strip()).timestamp())
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             return None
     return None
 
@@ -339,7 +350,13 @@ def _reminder_add(args: dict, **_) -> str:
         "source": "manual",
         "created_ts": int(_time.time()),
     }
-    _reminder_update(lambda store: store.append(entry) or True)
+    # M-22: never-raise parity with the UDS handlers — store failures
+    # (unwritable dir, flock errors) become bounded Error: strings.
+    try:
+        _reminder_update(lambda store: store.append(entry) or True)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError,
+            RuntimeError) as exc:
+        return f"Error: reminder store unavailable: {exc}"[:220]
     return f"reminder added: {rid} due {due_ts} ({title.strip()[:80]})"
 
 
@@ -356,7 +373,12 @@ def _reminder_delete(args: dict, **_) -> str:
         store[:] = kept
         return True
 
-    if not _reminder_update(_drop):
+    try:
+        removed = _reminder_update(_drop)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError,
+            RuntimeError) as exc:
+        return f"Error: reminder store unavailable: {exc}"[:220]
+    if not removed:
         return f"Error: no such reminder: {rid}"
     return f"reminder deleted: {rid}"
 
