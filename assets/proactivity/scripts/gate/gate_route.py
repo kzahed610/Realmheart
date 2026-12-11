@@ -86,6 +86,13 @@ DECIDE_DEFAULTS = {
     "allowed_models": [],
     "allow_paid_override": False,
 }
+
+# H-08 (Proactivity §0.3/§11): the one shipped free-tier pin, kept as a
+# code constant so editing gate-rules.yaml can never redefine what
+# "trusted free" means. DECIDE_DEFAULTS["model"] merely *starts* from
+# this value; trust comes from here.
+TRUSTED_FREE_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+FREE_MODEL_CACHE_SECONDS = 24 * 3600
 RETRYABLE_STATUSES = {500, 502, 503, 504}
 LOW_CONFIDENCE = 0.4
 
@@ -521,24 +528,87 @@ def _circuit_notify(root: Path, ts: int, dec: dict) -> None:
         pass
 
 
-def _allowed_models_blocked(model: str, allowed: list, override: bool) -> bool:
-    """Mechanical free-model guard (P8-F10): True when the configured
-    model must NOT be dispatched. :free-suffixed ids always pass;
-    otherwise the model must be allowlisted (empty allowlist =
-    only the shipped free-tier default), unless the user set
-    allow_paid_override."""
+def _fetch_openrouter_models() -> list | None:
+    """Metadata-only GET (never a prompt POST): OpenRouter's public
+    model list carries per-token pricing; genuine :free variants
+    report "0" for prompt and completion. Returns None on any
+    transport/parse failure (callers deny — fail-closed)."""
+    try:
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/models",
+            headers={"User-Agent": "realmheart-proactivity"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    models = data.get("data") if isinstance(data, dict) else None
+    return models if isinstance(models, list) else None
+
+
+def _model_is_free_by_metadata(model: str, models: list) -> bool:
+    for entry in models or []:
+        if isinstance(entry, dict) and entry.get("id") == model:
+            pricing = entry.get("pricing") or {}
+            return (str(pricing.get("prompt", "")) == "0"
+                    and str(pricing.get("completion", "")) == "0")
+    return False
+
+
+def _verify_free_model(model: str, root: Path, now, fetcher) -> bool:
+    """§11 metadata verification for :free ids, cached 24h in
+    state/model-free-cache.json. The :free suffix alone is never
+    sufficient; absent/stale/unverifiable metadata denies."""
+    ts = int(now())
+    cache_path = root / "state" / "model-free-cache.json"
+    cache: dict = {}
+    try:
+        loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cache = loaded
+    except (OSError, ValueError):
+        pass
+    verified = cache.get("models") if isinstance(cache.get("models"), dict) else {}
+    verified_at = cache.get("verified_at", 0)
+    cache_fresh = (isinstance(verified_at, (int, float))
+                   and ts - int(verified_at) < FREE_MODEL_CACHE_SECONDS)
+    if model in verified and cache_fresh:
+        return bool(verified[model])
+    models = fetcher()
+    if models is None:
+        return False  # deny on absence of metadata
+    free = _model_is_free_by_metadata(model, models)
+    verified[model] = free
+    try:
+        _atomic_write_json(cache_path, {"verified_at": ts, "models": verified})
+    except OSError:
+        pass
+    return free
+
+
+def _allowed_models_blocked(model: str, allowed: list, override: bool,
+                            root: Path | None = None, now=time.time,
+                            fetcher=None) -> bool:
+    """Mechanical free-model guard (Proactivity §0.3/§11, H-08): True
+    when the configured model must NOT be dispatched. Dispatch is
+    allowed only when (a) the user explicitly set allow_paid_override,
+    (b) the model is the pinned shipped free-tier default constant, or
+    (c) the model is a :free id whose cost:0 metadata verifies.
+    `allowed` no longer grants trust by itself — an allowlist entry is
+    a naming convention, not a cost check — and the config-editable
+    default no longer defines the trusted pin."""
     if override:
         return False
-    if model.endswith(":free"):
+    if model == TRUSTED_FREE_DEFAULT_MODEL:
         return False
-    if allowed:
-        return model not in allowed
-    return model != DECIDE_DEFAULTS["model"]
+    if model.endswith(":free") and root is not None:
+        return not _verify_free_model(model, root, now,
+                                      fetcher or _fetch_openrouter_models)
+    return True
 
 
 def consult_decider(payload: dict, root: Path, tier: dict, now,
                     transport=gemini_transport, sleep=time.sleep,
-                    env_file: Path | None = None) -> dict:
+                    env_file: Path | None = None, models_fetcher=None) -> dict:
     """Returns {outcome: verdict|None, detail: str, attempts: int}.
     outcome None = tier unavailable/failed; caller falls back to
     the rules verdict. 503/500-class: up to max_retries retries
@@ -560,7 +630,8 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
     # dispatch (zero calls); rules verdict carries the event.
     if _allowed_models_blocked(str(tier.get("model", "")),
                                 tier.get("allowed_models") or [],
-                                bool(tier.get("allow_paid_override"))):
+                                bool(tier.get("allow_paid_override")),
+                                root=root, now=now, fetcher=models_fetcher):
         return {"outcome": None, "detail": "paid_model_blocked", "attempts": 0}
     api_key = read_env_value(env_file or companion_env_file(), tier.get("api_key_env", "GEMINI_API_KEY"))
     if not api_key:
@@ -766,7 +837,7 @@ def _safe_search(pattern: str, text: str) -> bool:
 # ---------------------------------------------------------------- core
 def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
             force_decide: bool = False, transport=None, sleep_fn=None, env_file=None,
-            escalate_poster=None, audit_simulate: bool = True) -> dict:
+            escalate_poster=None, audit_simulate: bool = True, models_fetcher=None) -> dict:
     """Compute verdict and (unless simulate) persist. Returns verdict dict."""
     route = str(payload.get("route") or "manual-test")
     title = str(payload.get("title") or "")
@@ -870,6 +941,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
             transport=transport or gemini_transport,
             sleep=sleep_fn or time.sleep,
             env_file=env_file,
+            models_fetcher=models_fetcher,
         )
         result["decider_attempts"] = dec["attempts"]
         if dec["outcome"] == "SILENT":

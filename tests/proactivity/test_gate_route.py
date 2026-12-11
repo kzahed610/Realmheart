@@ -459,6 +459,7 @@ class DeciderTests(unittest.TestCase):
             self.assertEqual(calls, [])  # zero dispatches
 
     def test_free_suffix_model_passes_guard(self) -> None:
+        # H-08: :free passes only with cost:0 metadata verification.
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             rules = DEFAULT_RULES + (
@@ -468,9 +469,94 @@ class DeciderTests(unittest.TestCase):
             env = self._setup(root, rules)
             fn, calls = fake_transport(
                 [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            fetches = []
+
+            def fetcher():
+                fetches.append(1)
+                return [{"id": "some/model:free",
+                         "pricing": {"prompt": "0", "completion": "0"}}]
+
             r = gate.process({"route": "manual-test", "title": "Free event", "body": ""},
                              root, now=lambda: 1_700_000_000, transport=fn,
-                             sleep_fn=lambda s: None, env_file=env)
+                             sleep_fn=lambda s: None, env_file=env,
+                             models_fetcher=fetcher)
+            self.assertEqual(r.get("model_verdict"), "INBOX")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(fetches), 1)  # metadata verified, cached
+
+    def test_free_suffix_unverified_blocked_h08(self) -> None:
+        # H-08 regressions: :free with nonzero/absent metadata, and a
+        # merely allowlisted paid model, never dispatch.
+        cases = [
+            ("unverified :free (fetch fails)", "some/model:free", None, []),
+            ("unverified :free (nonzero pricing)", "some/model:free",
+             [{"id": "some/model:free",
+               "pricing": {"prompt": "0.0000001", "completion": "0"}}], []),
+            ("allowlisted paid model", "some-paid-model", None,
+             ["some-paid-model"]),
+        ]
+        for label, model, models, allowed in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                allowed_yaml = ""
+                if allowed:
+                    allowed_yaml = ("  allowed_models:\n"
+                                    "    - some-paid-model\n")
+                rules = DEFAULT_RULES + (
+                    "decision_tier:\n  enabled: true\n"
+                    f"  model: {model}\n"
+                    "  api_key_env: GATE_TEST_KEY\n  daily_limit: 20\n"
+                    "  max_retries: 0\n" + allowed_yaml)
+                env = self._setup(root, rules)
+                fn, calls = fake_transport(
+                    [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+                r = gate.process({"route": "manual-test", "title": "Guard event", "body": ""},
+                                 root, now=lambda: 1_700_000_000, transport=fn,
+                                 sleep_fn=lambda s: None, env_file=env,
+                                 models_fetcher=lambda: models)
+                self.assertEqual(r.get("decider_error"), "paid_model_blocked")
+                self.assertEqual(calls, [])
+
+    def test_free_model_cache_reuse_and_expiry_h08(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = []
+
+            def fetcher():
+                calls.append(1)
+                return [{"id": "a/b:free",
+                         "pricing": {"prompt": "0", "completion": "0"}}]
+
+            now = lambda: 1_700_000_000
+            self.assertTrue(gate._verify_free_model("a/b:free", root, now, fetcher))
+            self.assertTrue(gate._verify_free_model("a/b:free", root, now, fetcher))
+            self.assertEqual(len(calls), 1)  # cached within TTL
+            later = lambda: 1_700_000_000 + gate.FREE_MODEL_CACHE_SECONDS + 1
+            self.assertTrue(gate._verify_free_model("a/b:free", root, later, fetcher))
+            self.assertEqual(len(calls), 2)  # re-verified after TTL
+            # Absent metadata denies even for a :free id (fresh root: no cache).
+            fresh_root = Path(temp) / "fresh"
+            self.assertFalse(gate._verify_free_model("a/b:free", fresh_root, now, lambda: None))
+
+    def test_trusted_pin_passes_without_metadata_h08(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = DEFAULT_RULES + (
+                "decision_tier:\n  enabled: true\n"
+                f"  model: {gate.TRUSTED_FREE_DEFAULT_MODEL}\n"
+                "  api_key_env: GATE_TEST_KEY\n  daily_limit: 20\n"
+                "  max_retries: 0\n")
+            env = self._setup(root, rules)
+            fn, calls = fake_transport(
+                [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+
+            def exploding_fetcher():
+                raise AssertionError("pin must not need metadata")
+
+            r = gate.process({"route": "manual-test", "title": "Pin event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env,
+                             models_fetcher=exploding_fetcher)
             self.assertEqual(r.get("model_verdict"), "INBOX")
             self.assertEqual(len(calls), 1)
 

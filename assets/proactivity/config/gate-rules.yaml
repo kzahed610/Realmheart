@@ -33,5 +33,8 @@ decision_tier:
   escalate_daily_limit: 6
   circuit_threshold: 5
   circuit_cooldown_hours: 24
-  # allowed_models: []  # empty = only the shipped default model
+  # Dispatch guard (H-08): only the pinned shipped free default, a
+  # metadata-verified :free model (cost:0), or allow_paid_override
+  # may dispatch. allowed_models alone no longer grants trust.
+  # allowed_models: []
   # allow_paid_override: false
