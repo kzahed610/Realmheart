@@ -695,6 +695,12 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 if (current_turn_hidden_) {
                     break; // hidden turn: core logic runs, transcript stays clean (HCW-028)
                 }
+                // M-07: streamed deltas are live appends too — bump the
+                // seed generation or a reconnect seed landing in the
+                // marshal window would wipe the just-streamed reply.
+                if (!effect.text.empty()) {
+                    ++transcript_generation_;
+                }
                 transcript_text_ += effect.text;
                 if (transcript_label_ != nullptr) {
                     gtk_label_set_text(GTK_LABEL(transcript_label_), transcript_text_.c_str());

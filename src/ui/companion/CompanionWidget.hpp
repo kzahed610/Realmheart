@@ -377,7 +377,7 @@ private:
     std::uint64_t panel_notice_seq_ = 0;
 
     std::string transcript_text_;
-    long long transcript_generation_ = 0; // bumped per append; seed-clear guard
+    std::atomic<long long> transcript_generation_ = 0; // bumped per append; seed-clear guard (read on worker thread: M-07)
     bool current_turn_hidden_ = false; // HCW-028: suppress hidden-turn transcript
     std::string inflight_reply_buffer_; // deltas seen while hidden (Bug B)
     bool inflight_buffering_ = false;
