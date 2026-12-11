@@ -4,10 +4,9 @@
 Re-runs recorded pending events through TODAY's gate rules
 (tier 0 only; the model tier is never consulted in simulate)
 and reports what would have fired. Tune sensitivity without
-living through false alarms. Note: gate simulate appends
-audit lines by its own long-standing contract — replay
-audits are marked route=replay via the payload route keep,
-so they stay distinguishable in the log.
+living through false alarms. Replay passes
+audit_simulate=False: re-judging history writes NO audit
+lines and touches no state (round-53).
 """
 
 from __future__ import annotations
@@ -44,7 +43,8 @@ def run_replay(root: Path, simulate_gate=None, now=time.time,
                    "title": str(entry.get("title") or ""),
                    "body": str(entry.get("body") or ""),
                    "urgency": entry.get("urgency", "normal")}
-        verdict = process(payload, root, simulate=True, now=now)
+        verdict = process(payload, root, simulate=True, now=now,
+                          audit_simulate=False)
         v = verdict.get("verdict", "?") if isinstance(verdict, dict) else "?"
         r = verdict.get("reason", "") if isinstance(verdict, dict) else ""
         counts[v] = counts.get(v, 0) + 1

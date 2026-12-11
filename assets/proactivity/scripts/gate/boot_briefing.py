@@ -99,7 +99,7 @@ def assemble_envelope(root: Path, now) -> dict:
         try:
             schedule_text = hyp.read_text(encoding="utf-8")[:1200]
             schedule_age_days = max(0, int((ts - hyp.stat().st_mtime) // 86400))
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             pass
     # Confidence decay (slice 14): stale hypotheses surface for
     # confirm/correct instead of silently rotting (SS12).

@@ -734,7 +734,7 @@ def _safe_search(pattern: str, text: str) -> bool:
 # ---------------------------------------------------------------- core
 def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
             force_decide: bool = False, transport=None, sleep_fn=None, env_file=None,
-            escalate_poster=None) -> dict:
+            escalate_poster=None, audit_simulate: bool = True) -> dict:
     """Compute verdict and (unless simulate) persist. Returns verdict dict."""
     route = str(payload.get("route") or "manual-test")
     title = str(payload.get("title") or "")
@@ -747,11 +747,18 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     rules = load_rules(root)
     result: dict = {"route": route, "hash": occurrence_digest[:12], "simulate": simulate}
 
+    def _audit(entry: dict) -> None:
+        # Replay callers pass audit_simulate=False so re-judging
+        # history never pollutes the live audit log (round-53).
+        if simulate and not audit_simulate:
+            return
+        _append_audit(root, entry)
+
     paused = (root / "pause").exists()
     if paused:
         # Audit only: a paused drop must not poison the dedupe ledger.
         result.update(verdict="SILENT", reason="paused")
-        _append_audit(root, {"ts": ts, **result})
+        _audit({"ts": ts, **result})
         return result
 
     # Denylist (slice 5): payloads referencing denied paths drop
@@ -760,7 +767,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                  if _deny_search(pat, f"{title} {body}")]
     if deny_hits:
         result.update(verdict="SILENT", reason="denylist")
-        _append_audit(root, {"ts": ts, **result})
+        _audit({"ts": ts, **result})
         return result
 
     # Rejected-file check (slice 7): content the user has refused
@@ -770,7 +777,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     # text applies to every occurrence (slice 11).
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
         result.update(verdict="SILENT", reason="rejected")
-        _append_audit(root, {"ts": ts, **result})
+        _audit({"ts": ts, **result})
         return result
 
     ledger_path = root / "state" / "ledger.json"
@@ -780,7 +787,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     for entry in ledger:
         if entry.get("hash") == occurrence_digest and ts - _entry_ts(entry) < window:
             result.update(verdict="SILENT", reason="duplicate")
-            _append_audit(root, {"ts": ts, **result})
+            _audit({"ts": ts, **result})
             return result
 
     haystack = f"{title} {body}"
@@ -798,7 +805,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                             _atomic_write_json(ledger_path, ledger)
                         except OSError:
                             pass
-                    _append_audit(root, {"ts": ts, **result})
+                    _audit({"ts": ts, **result})
                     return result
             except re.error:
                 continue  # broken pattern never drops: fail-open to PASS
@@ -806,7 +813,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     result.update(verdict="PASS", reason="rules-pass")
     if simulate:
         # Simulation never consults the model tier (purity).
-        _append_audit(root, {"ts": ts, **result})
+        _audit({"ts": ts, **result})
         return result
 
     # Tier-2 decider (only on rules-PASS). Any tier failure falls
@@ -829,7 +836,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                 _atomic_write_json(ledger_path, ledger)
             except OSError:
                 pass
-            _append_audit(root, {"ts": ts, **result})
+            _audit({"ts": ts, **result})
             return result
         if dec["outcome"] in ("INBOX", "APPROVAL", "ESCALATE"):
             pending_verdict = dec["outcome"]
@@ -869,7 +876,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         _atomic_write_json(pending_path, pending)
     except OSError as exc:
         result["state_error"] = f"pending:{type(exc).__name__}"
-        _append_audit(root, {"ts": ts, **result})
+        _audit({"ts": ts, **result})
         return result
 
     try:
@@ -919,7 +926,7 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
             )
         except Exception as exc:
             result["escalate"] = f"escalate_error:{type(exc).__name__}"
-    _append_audit(root, {"ts": ts, **result})
+    _audit({"ts": ts, **result})
     return result
 
 

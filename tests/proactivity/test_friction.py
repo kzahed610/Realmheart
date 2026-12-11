@@ -84,6 +84,21 @@ class FrictionSinkTests(unittest.TestCase):
             deliver.assert_called_once()
 
 
+class FrictionPruneTests(unittest.TestCase):
+    def test_old_entries_pruned_like_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _seed_decay(root, "noisy", shown=5, dismissed=4)
+            ledger = json.loads((root / "state" / "ledger.json").read_text())
+            for e in ledger:
+                e["ts"] = NOW - 8 * 86400  # beyond the 7d prune window
+            (root / "state" / "ledger.json").write_text(
+                json.dumps(ledger), encoding="utf-8")
+            stats = friction.compute_friction(root, rules={}, now=lambda: NOW)
+            self.assertEqual(stats["routes"]["noisy"]["shown"], 0)
+            self.assertFalse(stats["routes"]["noisy"]["decayed"])
+
+
 class BriefingStaleTests(unittest.TestCase):
     def test_stale_schedule_surfaces(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -97,6 +112,14 @@ class BriefingStaleTests(unittest.TestCase):
             self.assertTrue(env["schedule_stale"])
             self.assertGreaterEqual(env["schedule_age_days"], 20)
             self.assertIn("stale", briefing.envelope_card_text(env))
+
+    def test_corrupt_hypothesis_bytes_do_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            (root / "state" / "schedule-hypothesis.md").write_bytes(b"\xff\xfe junk")
+            env = briefing.assemble_envelope(root, now=lambda: NOW)
+            self.assertEqual(env["schedule_excerpt"], "")
 
     def test_fresh_schedule_not_stale(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -128,6 +151,9 @@ class ReplayTests(unittest.TestCase):
             (root / "state" / "pending-approvals.json").write_text(
                 json.dumps(pending), encoding="utf-8")
             summary = replay.run_replay(root, now=lambda: NOW)
+            # replay must not pollute the live audit log
+            audit_path = root / "logs" / "audit.jsonl"
+            self.assertFalse(audit_path.exists() and audit_path.read_text().strip())
             self.assertEqual(summary["replayed"], 3)
             self.assertEqual(summary["verdicts"].get("PASS"), 2)
             self.assertEqual(summary["verdicts"].get("SILENT"), 1)

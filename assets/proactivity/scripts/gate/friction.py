@@ -84,6 +84,24 @@ def compute_friction(root: Path, rules: dict | None = None,
     ratio, min_shown = friction_params(rules)
     ledger = _read_json(root / "state" / "ledger.json", [])
     ledger = ledger if isinstance(ledger, list) else []
+    # Same 7-day prune window the gate applies in-memory, so
+    # CLI stats and the live sink agree (round-53).
+    try:
+        import gate_route as _gate
+
+        _window = _gate.LEDGER_PRUNE_SECONDS
+    except Exception:
+        _window = 7 * 24 * 3600
+    _now_ts = int(now())
+
+    def _entry_ts(entry) -> int:
+        try:
+            return int(entry.get("ts", 0))
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    ledger = [e for e in ledger
+              if isinstance(e, dict) and _now_ts - _entry_ts(e) <= _window]
     rejected = _read_json(root / "state" / "rejected.json", [])
     rejected = rejected if isinstance(rejected, list) else []
     outcomes = {"done": 0, "absent": 0, "ambiguous": 0, "unverifiable": 0}
