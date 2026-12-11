@@ -507,9 +507,15 @@ public:
             }
             break;
         }
-        if (first_run > 0 || last_run < runs.size()) {
-            runs.erase(runs.begin() + static_cast<long>(first_run),
-                       runs.begin() + static_cast<long>(last_run));
+        // Disjoint ranges only: erasing [first_run, last_run) as one
+        // range deleted real content between trimmed edges (HCW-029,
+        // e.g. runs ["x", " "] lost the "x").
+        if (last_run < runs.size()) {
+            runs.erase(runs.begin() + static_cast<long>(last_run), runs.end());
+        }
+        if (first_run > 0) {
+            runs.erase(runs.begin(),
+                       runs.begin() + static_cast<long>(first_run));
         }
         last_was_space_ = false;
     }

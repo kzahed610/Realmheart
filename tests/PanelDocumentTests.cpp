@@ -34,6 +34,19 @@ const PanelBlock* block_at(const PanelDocument& doc, std::size_t index) {
     return index < doc.blocks.size() ? &doc.blocks[index] : nullptr;
 }
 
+void test_trim_edges_keeps_content() {
+    // HCW-029: disjoint leading/trailing trims must not erase the
+    // content between them (runs ["x", " "] deleted the "x").
+    const auto doc = parse_panel_html("<p>x<b> </b></p>");
+    const PanelBlock* block = block_at(doc, 0);
+    require(block != nullptr, "trim: block exists");
+    require(runs_text(block->runs) == "x", "trim: content survives trailing ws run");
+    const auto doc2 = parse_panel_html("<p>  <b> </b> y <i> </i> </p>");
+    const PanelBlock* block2 = block_at(doc2, 0);
+    require(block2 != nullptr, "trim2: block exists");
+    require(runs_text(block2->runs) == "y", "trim2: both edges trimmed, content kept");
+}
+
 void test_html_basic_styles_and_entities() {
     const auto doc = parse_panel_html(
         "<p>Hello <b>bold <i>both</i></b> &amp; <code>x = 1</code> &lt;tag&gt;</p>");
@@ -626,6 +639,7 @@ void test_aggregate_budgets_and_layers() {
 } // namespace
 
 int main() {
+    test_trim_edges_keeps_content();
     test_html_basic_styles_and_entities();
     test_html_strip_tags_and_attrs();
     test_html_links_and_images_policy();

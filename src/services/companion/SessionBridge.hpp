@@ -55,6 +55,7 @@ struct BridgeEvent {
     Kind kind = Kind::ReplyDelta;
     std::string core_token; // BehaviourCore turn token this event belongs to ("" if none outstanding)
     std::string text;       // delta/completed reply text
+    bool hidden = false;    // HCW-028: turn was submitted hidden-display
     std::string status;     // completed: turn status (complete/error/interrupted)
     long long compressions = -1; // usage tick / completed usage when present
 };
@@ -167,6 +168,7 @@ private:
     long long session_generation_ = 0;
     std::string outstanding_token_;
     std::string outstanding_admission_;
+    bool outstanding_hidden_ = false; // HCW-028: reply frames stamp this
     // Last settled admission (completed or cancel-synthesized): late events
     // carrying it are dropped even while the next turn's admission is not
     // yet assigned. Cleared when a new admission is assigned at submit.

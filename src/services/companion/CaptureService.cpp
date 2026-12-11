@@ -102,7 +102,10 @@ bool save_png(GdkPixbuf* pixbuf, const std::string& path) {
             }
             written += static_cast<std::size_t>(n);
         }
-        ok = ok && ::close(fd) == 0;
+        // Always close: short-circuiting close on the error path
+        // leaked the descriptor (HCW-019).
+        const bool closed = ::close(fd) == 0;
+        ok = ok && closed;
         if (!ok) {
             ::unlink(path.c_str()); // never leave a truncated PNG behind
         }

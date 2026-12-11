@@ -166,8 +166,14 @@ void panel_text_clicked(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, g
         return;
     }
     GtkTextIter iter;
-    if (!gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(widget), &iter, static_cast<int>(x),
-                                            static_cast<int>(y))) {
+    // Gesture coordinates are widget coords; the iter API wants
+    // buffer coords (HCW-030: scrolled/bordered views mis-hit).
+    gint bx = static_cast<gint>(x);
+    gint by = static_cast<gint>(y);
+    gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(widget),
+                                          GTK_TEXT_WINDOW_TEXT,
+                                          bx, by, &bx, &by);
+    if (!gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(widget), &iter, bx, by)) {
         return;
     }
     launch_link_at_iter(&iter);

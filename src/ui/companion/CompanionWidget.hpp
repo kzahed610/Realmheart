@@ -327,6 +327,7 @@ private:
     std::uint64_t panel_notice_seq_ = 0;
 
     std::string transcript_text_;
+    bool current_turn_hidden_ = false; // HCW-028: suppress hidden-turn transcript
     bool revealed_ = false;
     double docked_fraction_ = 1.0;
     std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;

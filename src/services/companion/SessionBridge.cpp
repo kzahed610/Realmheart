@@ -545,6 +545,7 @@ void SessionBridge::disconnect() {
     saw_ready_ = false;
     transport_dead_ = false;
     outstanding_token_.clear();
+        outstanding_hidden_ = false;
     outstanding_admission_.clear();
     session_id_.clear();
     session_revision_ = 0;
@@ -712,6 +713,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         BridgeEvent event;
         event.kind = BridgeEvent::Kind::ReplyDelta;
         event.core_token = outstanding_token_;
+        event.hidden = outstanding_hidden_;
         event.text = text->as_string();
         queue_event(std::move(event));
         return;
@@ -720,6 +722,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         BridgeEvent event;
         event.kind = BridgeEvent::Kind::ReplyCompleted;
         event.core_token = outstanding_token_;
+        event.hidden = outstanding_hidden_;
         if (const JsonValue* text = body.is_object() ? body.find("text") : nullptr) {
             event.text = text->is_string() ? text->as_string() : text->dump();
         }
@@ -748,6 +751,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
             settled_admission_ = outstanding_admission_;
         }
         outstanding_token_.clear();
+        outstanding_hidden_ = false;
         outstanding_admission_.clear();
         queue_event(std::move(event));
         return;
@@ -858,6 +862,7 @@ bool SessionBridge::bind_session(std::string& error) {
     session_revision_ = revision->as_int(0);
     session_generation_ = generation->as_int(0);
     outstanding_token_.clear();
+        outstanding_hidden_ = false;
     outstanding_admission_.clear();
     return true;
 }
@@ -881,6 +886,7 @@ bool SessionBridge::delete_session(std::string& error) {
     session_revision_ = 0;
     session_generation_ = 0;
     outstanding_token_.clear();
+        outstanding_hidden_ = false;
     outstanding_admission_.clear();
     return true;
 }
@@ -959,6 +965,7 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
     // previous turn's admission is cleared here so an early completion for
     // THIS turn is not dropped as a stale-admission mismatch.
     outstanding_token_ = core_token;
+    outstanding_hidden_ = hidden_display;
     outstanding_admission_.clear();
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
@@ -984,6 +991,7 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
     const auto result = rpc_call("prompt.submit", JsonValue(std::move(params)), outcome.error);
     if (!result.has_value()) {
         outstanding_token_.clear();
+        outstanding_hidden_ = false;
         return outcome;
     }
     outcome.admission_id = json_string_field(*result, "admission_id");
@@ -991,6 +999,7 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
         outcome.error = "submit returned no admission_id";
         last_error_ = outcome.error;
         outstanding_token_.clear();
+        outstanding_hidden_ = false;
         return outcome;
     }
     outcome.ok = true;
@@ -1036,10 +1045,12 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
         BridgeEvent synthesized;
         synthesized.kind = BridgeEvent::Kind::ReplyCompleted;
         synthesized.core_token = outstanding_token_;
+        synthesized.hidden = outstanding_hidden_;
         synthesized.status = "interrupted";
         queue_event(std::move(synthesized));
         settled_admission_ = admission_id;
         outstanding_token_.clear();
+        outstanding_hidden_ = false;
         outstanding_admission_.clear();
     }
     return true;
