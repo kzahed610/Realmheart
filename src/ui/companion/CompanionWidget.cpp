@@ -148,6 +148,9 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     return ok;
 }
 
+// M-13 (§7.4 named constant): chunks synthesized before first playback.
+constexpr std::size_t kTtsStartupBufferChunks = 2;
+
 // M-19: voice wavs carry the user's microphone audio / spoken replies.
 // Create them 0600 inside a private 0700 per-process temp dir instead
 // of predictable world-readable /tmp names (counter restarted per
@@ -2744,6 +2747,8 @@ void CompanionController::start_tts_playback(const std::string& text) {
     session->wavs.assign(chunks.size(), std::nullopt);
     tts_session_ = session;
     tts_play_index_ = 0;
+    tts_started_ = false;
+    tts_underruns_ = 0;
     tts_playing_ = false;
     voice_phase_ = VoicePhase::Speaking;
     const std::uint64_t generation = tts_generation_;
@@ -2812,6 +2817,30 @@ void CompanionController::tts_try_play_next() {
     if (!tts_session_ || tts_playing_) {
         return;
     }
+    // M-13 (§7.4): deliberate startup buffer — first playback waits
+    // until the named chunk depth is synthesized (or every chunk has
+    // settled). Startup delay is acceptable; mid-sentence underrun is
+    // the defect class, counted in tts_underruns_.
+    if (!tts_started_) {
+        std::size_t ready = 0;
+        bool all_settled = true;
+        {
+            std::lock_guard<std::mutex> lock(tts_session_->mutex);
+            for (const auto& wav : tts_session_->wavs) {
+                if (!wav.has_value()) {
+                    all_settled = false;
+                } else if (!wav->empty()) {
+                    ++ready;
+                }
+            }
+        }
+        const std::size_t target =
+            std::min(kTtsStartupBufferChunks, tts_session_->chunks.size());
+        if (!all_settled && ready < target) {
+            return; // synth still filling the startup buffer
+        }
+        tts_started_ = true;
+    }
     while (tts_session_ && tts_play_index_ < tts_session_->chunks.size()) {
         std::optional<std::string> wav;
         {
@@ -2819,7 +2848,15 @@ void CompanionController::tts_try_play_next() {
             wav = tts_session_->wavs[tts_play_index_];
         }
         if (!wav.has_value()) {
-            return; // synth still pending
+            // M-13: playback already started and the next chunk is not
+            // synthesized yet — a mid-sentence underrun (§7.4 defect).
+            ++tts_underruns_;
+            if (voice_debug_enabled()) {
+                g_message("voice-debug: TTS underrun #%llu at chunk %zu",
+                          static_cast<unsigned long long>(tts_underruns_),
+                          tts_play_index_);
+            }
+            return; // synth still pending; retry on its completion
         }
         if (wav->empty()) {
             ++tts_play_index_; // synth failed for this chunk; skip it
@@ -3079,6 +3116,11 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         root.emplace_back("last_setup", JsonValue(last_voice_setup_));
         root.emplace_back("setup_running", JsonValue(voice_setup_running_.load()));
+        // M-13: §7.4 buffer accounting (named depth + underrun count).
+        root.emplace_back("tts_startup_buffer_chunks",
+                          JsonValue(static_cast<long long>(kTtsStartupBufferChunks)));
+        root.emplace_back("tts_underruns",
+                          JsonValue(static_cast<long long>(tts_underruns_)));
         return JsonValue(std::move(root)).dump();
     }
     if (tool == "voice_configure") {

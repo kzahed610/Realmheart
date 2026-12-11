@@ -327,6 +327,8 @@ private:
     struct TtsSession;
     std::shared_ptr<TtsSession> tts_session_;
     std::size_t tts_play_index_ = 0;
+    bool tts_started_ = false; // M-13: startup buffer satisfied for this session
+    std::uint64_t tts_underruns_ = 0; // M-13: mid-playback synth stalls (§7.4 defect class)
     gint64 playback_ended_ms_ = 0; // M-17: echo guard window anchor
     bool tts_playing_ = false;
     bool tts_canned_ = false;
