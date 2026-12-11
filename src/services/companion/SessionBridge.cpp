@@ -4,7 +4,9 @@
 #include <glib.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -844,11 +846,36 @@ struct SessionPin {
     long long counter = 0; // HOME-0 == base title; New Session increments
 };
 
+// M-03: cross-process pin serialization. The shell and the standalone
+// surface are both supported entry points; without a lock their
+// load/save pairs interleave into split-brain HOME sessions. The lock
+// covers each load/save individually (the bind-time load->save span
+// across a gateway round-trip is intentionally not held — flock
+// timeouts there would stall real work; writers still cannot tear).
+struct PinFileLock {
+    int fd = -1;
+    explicit PinFileLock(const std::string& path) {
+        fd = ::open((path + ".lock").c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd >= 0) {
+            ::flock(fd, LOCK_EX);
+        }
+    }
+    PinFileLock(const PinFileLock&) = delete;
+    PinFileLock& operator=(const PinFileLock&) = delete;
+    ~PinFileLock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+};
+
 SessionPin load_session_pin(const std::string& path) {
     SessionPin pin;
     if (path.empty()) {
         return pin;
     }
+    const PinFileLock lock(path); // M-03: consistent snapshot
     std::ifstream in(path);
     if (!in) {
         return pin;
@@ -873,14 +900,19 @@ SessionPin load_session_pin(const std::string& path) {
     return pin;
 }
 
-void save_session_pin(const std::string& path, const SessionPin& pin) {
+bool save_session_pin(const std::string& path, const SessionPin& pin,
+                      std::string& error) {
     if (path.empty()) {
-        return;
+        return true; // unpinned bridge: nothing to persist
     }
     std::error_code ec;
     const std::filesystem::path target(path);
     if (target.has_parent_path()) {
         std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) {
+            error = "cannot create pin dir: " + ec.message();
+            return false;
+        }
     }
     JsonValue::Object obj;
     obj.emplace_back("session_id", JsonValue(pin.stored_id));
@@ -888,15 +920,50 @@ void save_session_pin(const std::string& path, const SessionPin& pin) {
     obj.emplace_back("title", JsonValue(pin.title));
     obj.emplace_back("profile", JsonValue(pin.profile));
     obj.emplace_back("counter", JsonValue(pin.counter));
+    const std::string payload = JsonValue(std::move(obj)).dump() + "\n";
+
+    const PinFileLock lock(path); // M-03: serialize writers
     const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp);
-        if (!out) {
-            return;
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        error = std::string("cannot open pin temp: ") + std::strerror(errno);
+        return false;
+    }
+    ::fchmod(fd, 0600); // tighten a pre-existing tmp from an older build
+    bool written = true;
+    std::size_t offset = 0;
+    while (written && offset < payload.size()) {
+        const ssize_t n = ::write(fd, payload.data() + offset, payload.size() - offset);
+        written = n > 0;
+        if (written) {
+            offset += static_cast<std::size_t>(n);
         }
-        out << JsonValue(std::move(obj)).dump() << '\n';
+    }
+    if (written && ::fsync(fd) != 0) {
+        written = false;
+    }
+    if (::close(fd) != 0) {
+        written = false;
+    }
+    if (!written) {
+        error = "pin write failed";
+        std::filesystem::remove(tmp, ec);
+        return false;
     }
     std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        error = "pin rename failed: " + ec.message();
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    if (target.has_parent_path()) {
+        const int dir_fd = ::open(target.parent_path().string().c_str(), O_RDONLY);
+        if (dir_fd >= 0) {
+            ::fsync(dir_fd);
+            ::close(dir_fd);
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -1023,10 +1090,16 @@ bool SessionBridge::bind_session(std::string& error) {
                         }
                     }
                 }
-                save_session_pin(config_.pin_path,
-                                 SessionPin{pin.stored_id, live_id,
-                                            config_.session_title, config_.profile,
-                                            pin.counter});
+                std::string pin_error;
+                if (!save_session_pin(config_.pin_path,
+                                      SessionPin{pin.stored_id, live_id,
+                                                 config_.session_title, config_.profile,
+                                                 pin.counter},
+                                      pin_error)) {
+                    // Bound session works; a lost pin only costs the next
+                    // restart its continuity — surface it, don't fail bind.
+                    last_error_ = "session pin save failed: " + pin_error;
+                }
                 return true;
             }
         }
@@ -1096,8 +1169,14 @@ bool SessionBridge::create_and_bind(const std::string& title, long long counter,
     if (stored.empty()) {
         stored = id;
     }
-    save_session_pin(config_.pin_path,
-                     SessionPin{stored, id, title, config_.profile, counter});
+    std::string pin_error;
+    if (!save_session_pin(config_.pin_path,
+                          SessionPin{stored, id, title, config_.profile, counter},
+                          pin_error)) {
+        // See bind_session: surface via last_error_, keep the bound
+        // session (failing here would mint duplicates on retry).
+        last_error_ = "session pin save failed: " + pin_error;
+    }
     return true;
 }
 
@@ -1110,7 +1189,11 @@ bool SessionBridge::bind_new_session(std::string& error) {
     // Numbered successor: HOME -> HOME-1 -> HOME-2 ... The previous
     // session stays in Desktop history (never deleted when pinned).
     const SessionPin pin = load_session_pin(config_.pin_path);
-    const long long next = pin.counter + 1;
+    // M-03: with an empty pin_path the loaded counter is always 0, which
+    // reused HOME-1 forever; the in-memory counter keeps successors
+    // unique within this bridge's lifetime.
+    const long long next = std::max(pin.counter, memory_counter_) + 1;
+    memory_counter_ = next;
     const std::string title = config_.session_title + "-" + std::to_string(next);
     return create_and_bind(title, next, error);
 }

@@ -2,6 +2,8 @@
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -572,6 +574,10 @@ void test_bind_new_session_numbering() {
             "pin counter persisted at 2");
     require(rig.bridge.is_pinned_session(rig.bridge.session_id()),
             "bound session recognised as pinned");
+    // M-03: pin file is owner-only (0600) after save.
+    struct stat pin_st {};
+    require(::stat(rig.pin_path_.c_str(), &pin_st) == 0, "pin file exists");
+    require((pin_st.st_mode & 0777) == 0600, "pin file mode is 0600");
 }
 
 void test_submit_stream_and_complete() {

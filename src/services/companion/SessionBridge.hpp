@@ -189,6 +189,7 @@ private:
     // yet assigned. Cleared when a new admission is assigned at submit.
     std::string settled_admission_;
     std::string last_error_;
+    long long memory_counter_ = 0; // M-03: successor counter fallback when pin_path empty
 };
 
 } // namespace realmheart::services::companion
