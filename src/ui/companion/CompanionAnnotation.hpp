@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/LayerSurface.hpp"
+
 #include <gtk/gtk.h>
 
 #include <functional>
@@ -54,6 +56,7 @@ public:
 private:
     void build_window();
     void apply_input_region_now();
+    void set_keyboard_mode(LayerKeyboardMode mode); // M-12: Exclusive while selecting
     void finish_selection(bool has_rect, int x, int y, int width, int height);
     void cancel_hide_timeout();
     static void draw_shapes(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data);

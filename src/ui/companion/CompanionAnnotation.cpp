@@ -2,6 +2,8 @@
 
 #include "ui/LayerSurface.hpp"
 
+#include <gtk4-layer-shell/gtk4-layer-shell.h>
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -94,6 +96,19 @@ bool CompanionAnnotation::visible() const {
     return window_ != nullptr && gtk_widget_get_mapped(window_) != FALSE;
 }
 
+void CompanionAnnotation::set_keyboard_mode(LayerKeyboardMode mode) {
+    if (window_ == nullptr) {
+        return;
+    }
+    const GtkLayerShellKeyboardMode gtk_mode =
+        mode == LayerKeyboardMode::Exclusive
+            ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
+            : mode == LayerKeyboardMode::OnDemand
+                  ? GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND
+                  : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE;
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(window_), gtk_mode);
+}
+
 void CompanionAnnotation::cancel_hide_timeout() {
     if (hide_source_ != 0) {
         g_source_remove(hide_source_);
@@ -144,6 +159,11 @@ void CompanionAnnotation::begin_selection(SelectionCallback callback) {
     // A selection left open forever would wedge the core hold: 30s cap.
     hide_source_ = g_timeout_add_seconds(30, on_selection_timeout, this);
     gtk_widget_realize(window_);
+    // M-12: Exclusive keyboard while selecting so ESC reaches the key
+    // controller even before the first pointer press (OnDemand focus
+    // follows pointer interaction only — ESC would fall through to the
+    // user's app and the held send would wedge until the 30s cap).
+    set_keyboard_mode(LayerKeyboardMode::Exclusive);
     apply_input_region_now();
     gtk_window_present(GTK_WINDOW(window_));
     gtk_widget_queue_draw(area_);
@@ -159,6 +179,8 @@ void CompanionAnnotation::finish_selection(bool has_rect, int x, int y, int widt
     }
     cancel_hide_timeout();
     shapes_.clear();
+    // M-12: passive marks must never hold keyboard focus.
+    set_keyboard_mode(LayerKeyboardMode::OnDemand);
     if (window_ != nullptr) {
         gtk_widget_set_visible(window_, FALSE);
     }
