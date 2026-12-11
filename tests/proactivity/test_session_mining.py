@@ -74,17 +74,28 @@ class MiningScopeTests(unittest.TestCase):
             self.assertEqual(r1["marked"], 2)
             ledger = json.loads(
                 (root / "state" / "session-mining-ledger.json").read_text())
-            self.assertEqual(ledger["entries"]["s-recent"]["state"], "reviewed")
-            # second pass: unchanged sessions not re-selected
+            # M-29: scope marks "scoped"; reviewed is earned by --record.
+            self.assertEqual(ledger["entries"]["s-recent"]["state"], "scoped")
+            # Abandoned pass (no record): sessions re-offer next pass.
             r2 = scope.run_scope(root, db, now=lambda: NOW + 60)
-            self.assertEqual(r2["eligible"], [])
+            self.assertEqual({e["session_id"] for e in r2["eligible"]},
+                             {"s-recent", "s-second"})
+            rec = root / "rec.json"
+            rec.write_text(json.dumps({"results": [
+                {"session_id": "s-recent", "status": "ok", "candidates": []},
+                {"session_id": "s-second", "status": "ok", "candidates": []},
+            ]}), encoding="utf-8")
+            scope.run_record(root, rec, now=lambda: NOW + 90)
+            # Recorded + unchanged: no longer eligible.
+            r3 = scope.run_scope(root, db, now=lambda: NOW + 120)
+            self.assertEqual(r3["eligible"], [])
             # new message in s-recent -> changed -> eligible again
             con = sqlite3.connect(db)
             con.execute("INSERT INTO messages (session_id) VALUES ('s-recent')")
             con.commit()
             con.close()
-            r3 = scope.run_scope(root, db, now=lambda: NOW + 120)
-            self.assertEqual([e["session_id"] for e in r3["eligible"]], ["s-recent"])
+            r4 = scope.run_scope(root, db, now=lambda: NOW + 180)
+            self.assertEqual([e["session_id"] for e in r4["eligible"]], ["s-recent"])
 
     def test_record_validation_and_parking(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -124,6 +135,47 @@ class MiningScopeTests(unittest.TestCase):
             self.assertEqual(ledger["entries"]["s-second"]["state"], "parked")
             r = scope.run_scope(root, db, now=lambda: NOW + 60)
             self.assertEqual(r["eligible"], [])
+
+    def test_leaf_guard_and_candidate_type_enum_m29(self) -> None:
+        eligible = [{"session_id": "s1", "message_count": 9}]
+        base = {"window_days": 30}
+        # Merely naming a (possibly paid) leaf model authorizes nothing.
+        wake = scope.render_wake("p1", eligible,
+                                 {**base, "leaf_model": "some/paid-model"})
+        self.assertIn("STOP and report", wake)
+        # :free / local: leaves are trusted by name.
+        wake = scope.render_wake("p1", eligible,
+                                 {**base, "leaf_model": "some/model:free"})
+        self.assertIn("free/local by name", wake)
+        wake = scope.render_wake("p1", eligible,
+                                 {**base, "leaf_model": "local:parakeet"})
+        self.assertIn("free/local by name", wake)
+        # Explicit paid override still works.
+        wake = scope.render_wake(
+            "p1", eligible,
+            {**base, "leaf_model": "some/paid-model",
+             "allow_paid_override": True})
+        self.assertIn("paid override enabled", wake)
+
+    def test_record_drops_unknown_candidate_type_m29(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root, db = Path(temp) / "root", Path(temp) / "state.db"
+            self._setup(root, db)
+            scope.run_scope(root, db, now=lambda: NOW)
+            rec = root / "rec.json"
+            rec.write_text(json.dumps({"results": [
+                {"session_id": "s-recent", "status": "ok", "candidates": [
+                    {"type": "bogus_type", "title": "Bad", "why": "x",
+                     "message_ref": "1"},
+                    {"type": "open_question", "title": "Good", "why": "y",
+                     "message_ref": "2"}]},
+            ]}), encoding="utf-8")
+            out = scope.run_record(root, rec, now=lambda: NOW + 10)
+            self.assertEqual(out["action"], "recorded")
+            ledger = json.loads(
+                (root / "state" / "session-mining-ledger.json").read_text())
+            cands = ledger["entries"]["s-recent"]["candidates"]
+            self.assertEqual([c["type"] for c in cands], ["open_question"])
 
     def test_bad_record_shape(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

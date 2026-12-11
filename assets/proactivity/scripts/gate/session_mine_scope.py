@@ -39,7 +39,7 @@ import uuid
 from pathlib import Path
 
 WAKE_TEMPLATE = """[PROACTIVITY MINING — session review pass {pass_id}]
-Eligible sessions (script-selected; already marked reviewed): {session_list}. Budget this pass: <= {max_calls} helper calls.
+Eligible sessions (script-selected; marked scoped — record outcomes with --record, unrecorded sessions reappear next pass): {session_list}. Budget this pass: <= {max_calls} helper calls.
 Window: sessions ended within {window_days} days; depth chosen at first heartbeat.
 For each session: delegate_task ONE disposable leaf, pinned to a verified :free/local model, with the extraction prompt (scripts/gate/mining_extract_prompt.md).
 {model_rule}
@@ -51,6 +51,12 @@ FREE_RULE = ("If no free leaf model is configured, STOP and report — "
              "never spend paid calls on mining.")
 OVERRIDE_RULE = ("Leaf model per user config ({leaf_model}); paid override "
                  "enabled by user choice.")
+# M-29: a configured leaf is only trusted when it is explicitly free by
+# name (:free suffix) or local (local: prefix) — mere presence of a
+# leaf_model string no longer authorizes anything.
+FREE_LEAF_RULE = ("Leaf model per user config ({leaf_model}); free/local "
+                  "by name — never substitute a paid model.")
+CANDIDATE_TYPES = {"open_question", "pending_decision", "dropped_thread"}
 
 
 def _read_json(path: Path, default):
@@ -163,8 +169,11 @@ def select_sessions(db_path: Path, ledger: dict, cfg: dict,
             ).fetchone()
             last_msg = int(row[0]) if row and row[0] is not None else 0
             if isinstance(entry, dict) and entry.get("last_message_id") == last_msg \
-                    and state != "review_failed":
-                continue  # unchanged and already reviewed (failed = retry)
+                    and state == "reviewed":
+                continue  # unchanged and properly reviewed (recorded)
+            # M-29: "scoped" (selected by an earlier pass that never
+            # recorded) and "review_failed" both stay eligible — an
+            # abandoned pass must not permanently skip sessions.
             eligible.append({
                 "session_id": sid,
                 "title": (title or "")[:80],
@@ -182,9 +191,14 @@ def select_sessions(db_path: Path, ledger: dict, cfg: dict,
 def render_wake(pass_id: str, eligible: list[dict], cfg: dict) -> str:
     listing = "; ".join(
         f"{e['session_id']} ({e['message_count']} msgs)" for e in eligible)
-    if cfg.get("leaf_model") or cfg.get("allow_paid_override"):
-        rule = OVERRIDE_RULE.format(leaf_model=cfg.get("leaf_model") or "(configured)")
+    leaf = str(cfg.get("leaf_model") or "")
+    if cfg.get("allow_paid_override"):
+        rule = OVERRIDE_RULE.format(leaf_model=leaf or "(configured)")
+    elif leaf.endswith(":free") or leaf.startswith("local:"):
+        rule = FREE_LEAF_RULE.format(leaf_model=leaf)
     else:
+        # M-29: unconfigured OR merely-named (possibly paid) leaf_model
+        # falls back to the stop-and-report rule.
         rule = FREE_RULE
     return (WAKE_TEMPLATE
             .replace("{pass_id}", pass_id)
@@ -230,10 +244,13 @@ def run_scope(root: Path, db_path: Path, simulate: bool = False,
         entries = ledger.setdefault("entries", {})
         for e in eligible:
             prev = entries.get(e["session_id"], {}) if isinstance(entries.get(e["session_id"]), dict) else {}
+            # M-29: scope marks "scoped", NOT "reviewed" — reviewed is
+            # earned only when run_record lands the pass outcome. An
+            # abandoned pass therefore re-offers its sessions next time.
             entries[e["session_id"]] = {
-                "state": "reviewed",
+                "state": "scoped",
                 "last_message_id": e["last_message_id"],
-                "reviewed_at": ts,
+                "scoped_at": ts,
                 "attempts": int(prev.get("attempts", 0)),
                 "candidates": prev.get("candidates", []),
             }
@@ -283,12 +300,19 @@ def run_record(root: Path, record_path: Path, now=time.time) -> dict:
                     for c in cands[:5]:
                         if not isinstance(c, dict):
                             continue
+                        # M-29: candidate types are a closed enum (the
+                        # extraction prompt's three values); anything
+                        # else is dropped, never stored.
+                        ctype = str(c.get("type", "dropped_thread"))[:32]
+                        if ctype not in CANDIDATE_TYPES:
+                            dropped += 1
+                            continue
                         title = str(c.get("title", ""))[:80]
                         if any(s in title.lower() for s in denied):
                             dropped += 1
                             continue
                         clean.append({
-                            "type": str(c.get("type", "dropped_thread"))[:32],
+                            "type": ctype,
                             "title": title,
                             "why": str(c.get("why", ""))[:200],
                             "message_ref": str(c.get("message_ref", ""))[:64],
