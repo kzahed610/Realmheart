@@ -380,6 +380,7 @@ void CompanionController::toggle() {
         note_proactivity_paused();
     } else {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
+        flush_paused_cards(); // M-06: opening after unpause shows queued cards
         evader_.go_home();
         evade_concealed_ = false;
         if (evade_screen_width_ > 0) {
@@ -674,6 +675,12 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 set_revealed(true);
                 break;
             case EffectKind::HideWidget:
+                // M-05: a core-driven hide invalidates any in-flight
+                // capture flight (it settles stale in finish, unlinking
+                // its PNG) and drops our conceal pairing — late flights
+                // must never resurrect a widget the user hid.
+                ++annotation_gen_;
+                capture_concealed_ = false;
                 clear_attachment_strip(true);
                 set_voice_strip(false);
                 voice_expanded_ = false;
@@ -796,6 +803,16 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", false});
                 break;
             case EffectKind::StartListening:
+                // M-06: never start a mic session in the same batch the
+                // pause correction is about to tear down (transient mic
+                // open while paused). Speech while revealed+paused is
+                // unaffected: the pause handler exits voice anyway.
+                if (proactivity_paused()) {
+                    if (effect_hook_) {
+                        effect_hook_(effect);
+                    }
+                    break;
+                }
                 if (voice_phase_ != VoicePhase::Listening) {
                     voice_phase_ = VoicePhase::Listening;
                     ++stt_generation_;
@@ -870,7 +887,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
     }
 }
 
-void CompanionController::set_revealed(bool revealed) {
+void CompanionController::set_revealed(bool revealed, bool grab_focus) {
     if (revealed_ == revealed || reveal_ == nullptr) {
         return;
     }
@@ -880,7 +897,9 @@ void CompanionController::set_revealed(bool revealed) {
         gtk_window_present(GTK_WINDOW(window_));
         if (entry_ != nullptr) {
             gtk_widget_set_can_focus(entry_, TRUE);
-            gtk_widget_grab_focus(entry_);
+            if (grab_focus) {
+                gtk_widget_grab_focus(entry_);
+            }
         }
     } else {
         // Concealed: release keyboard focus so keystrokes cannot land in the
@@ -965,11 +984,36 @@ void CompanionController::present_inbox_card(const std::string& notice_id, const
         return;
     }
     if (proactivity_paused()) {
-        // HCW-007(a): pause suppresses card presentation even while
-        // revealed (open path was already gated at ShowWidget).
+        // HCW-007(a) + M-06: pause suppresses presentation even while
+        // revealed, but the card is RE-QUEUED (deduped by id) and
+        // flushed on unpause instead of vanishing without trace.
+        const auto already = std::find_if(
+            paused_cards_.begin(), paused_cards_.end(),
+            [&notice_id](const std::pair<std::string, std::string>& queued) {
+                return queued.first == notice_id;
+            });
+        if (already == paused_cards_.end()) {
+            paused_cards_.emplace_back(notice_id, summary);
+        }
         note_proactivity_paused();
         return;
     }
+    flush_paused_cards(); // M-06: unpause flushes anything queued
+    present_inbox_card_now(notice_id, summary);
+}
+
+void CompanionController::flush_paused_cards() {
+    if (proactivity_paused() || paused_cards_.empty()) {
+        return;
+    }
+    auto queued = std::move(paused_cards_);
+    paused_cards_.clear();
+    for (const auto& [notice_id, summary] : queued) {
+        present_inbox_card_now(notice_id, summary);
+    }
+}
+
+void CompanionController::present_inbox_card_now(const std::string& notice_id, const std::string& summary) {
     dismiss_inbox_card(notice_id); // re-presenting an id replaces its card
     auto* card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(card, "realmheart-companion-inbox-card");
@@ -1331,6 +1375,7 @@ void CompanionController::begin_fullscreen_capture() {
     auto started = services::companion::CompanionEvent::annotation_mark_started();
     started.generation = generation;
     fire_core(started);
+    capture_concealed_ = revealed_; // M-05: remember whether WE hid it
     if (revealed_) {
         set_revealed(false);
     }
@@ -1353,6 +1398,7 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
                                                 std::uint64_t generation) {
     if (generation != annotation_gen_) {
         // Stale flight (widget closed / re-marked since): drop + unlink.
+        capture_concealed_ = false; // M-05: never reshow from a stale flight
         if (!outcome.image_path.empty()) {
             ::unlink(outcome.image_path.c_str());
         }
@@ -1365,8 +1411,22 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
                   static_cast<unsigned long long>(annotation_gen_));
     }
     evade_concealed_ = false;
-    if (!revealed_) {
-        set_revealed(true);
+    // M-05: undo ONLY our own fullscreen conceal, through the core open
+    // path (never a bare set_revealed that desyncs core/surface or
+    // resurrects a widget the user hid mid-flight). No entry focus
+    // grab on the way back.
+    if (capture_concealed_) {
+        capture_concealed_ = false;
+        if (!revealed_ && !proactivity_paused()) {
+            const auto effects =
+                core_.handle(services::companion::CompanionEvent::user_opened_widget());
+            apply_effects(effects);
+            if (!revealed_) {
+                // Core was already IdleVisible (conceal was surface-only):
+                // restore our own conceal directly, without focus grab.
+                set_revealed(true, /*grab_focus=*/false);
+            }
+        }
     }
     if (outcome.ok && !outcome.image_path.empty()) {
         pending_attachment_paths_.push_back(outcome.image_path);
@@ -1385,8 +1445,9 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
 
 void CompanionController::pump_hidden_queue() {
     if (proactivity_paused()) {
-        return; // HCW-007(a): hidden queue holds while paused (resumes on next pump trigger after unpause)
+        return; // HCW-007(a): hidden queue holds while paused
     }
+    flush_paused_cards(); // M-06: unpause flushes queued cards + queue pumps below
     // Self-heal wedged EXTERNAL tokens (worker disconnect emits no
     // completions): on expiry the entry becomes a BLOCKER placeholder —
     // it keeps its outstanding slot (refreshed deadline, marked

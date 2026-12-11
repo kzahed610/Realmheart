@@ -121,7 +121,7 @@ private:
     static void on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data);
     static gboolean on_panel_read_timeout(gpointer data);
     void apply_effects(const std::vector<services::companion::Effect>& effects);
-    void set_revealed(bool revealed);
+    void set_revealed(bool revealed, bool grab_focus = true);
     void start_bridge_worker();
     void stop_bridge_worker();
     void bridge_worker_loop();
@@ -194,6 +194,12 @@ private:
     GtkWidget* footer_row_ = nullptr;
     GtkWidget* attachment_box_ = nullptr;
     bool evade_concealed_ = false;
+    bool capture_concealed_ = false; // M-05: fullscreen capture hid us; undo only our own conceal
+    // M-06: cards presented while paused are re-queued here and flushed
+    // on unpause (previously dropped without trace).
+    std::vector<std::pair<std::string, std::string>> paused_cards_;
+    void flush_paused_cards();
+    void present_inbox_card_now(const std::string& notice_id, const std::string& summary);
     services::companion::CursorEvader evader_;
     int evade_screen_width_ = 0;
     int evade_screen_height_ = 0;
