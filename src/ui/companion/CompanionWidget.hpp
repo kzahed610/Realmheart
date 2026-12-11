@@ -100,6 +100,7 @@ private:
     struct MarshaledSeeded {
         CompanionController* self = nullptr;
         std::vector<std::pair<std::string, bool>>* rows = nullptr;
+        long long transcript_generation = 0;
     };
 
     struct TimeoutPayload {
@@ -336,6 +337,7 @@ private:
     std::uint64_t panel_notice_seq_ = 0;
 
     std::string transcript_text_;
+    long long transcript_generation_ = 0; // bumped per append; seed-clear guard
     bool current_turn_hidden_ = false; // HCW-028: suppress hidden-turn transcript
     std::string inflight_reply_buffer_; // deltas seen while hidden (Bug B)
     bool inflight_buffering_ = false;

@@ -907,6 +907,7 @@ void CompanionController::set_subtitle(const std::string& text) {
 }
 
 void CompanionController::append_transcript(const std::string& text, bool from_user) {
+    ++transcript_generation_;
     if (!transcript_text_.empty() && transcript_text_.back() != '\n') {
         transcript_text_ += "\n";
     }
@@ -2853,16 +2854,22 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
                       [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
     }
     if (rows != nullptr) {
-        if (!rows->empty()) {
-            // Replace, not append: reconnect rebinds re-seed the same
-            // history (round-58 MINOR 1 — duplicates otherwise).
+        // Replace, not append: reconnect rebinds re-seed the same
+        // history (round-58 MINOR 1 — duplicates otherwise). But if
+        // live appends landed since the marshal (prompt echoes,
+        // flushed replies), the snapshot is stale — keep live text
+        // and skip seeding this round (round-60 MINOR).
+        const bool generation_unchanged =
+            self->transcript_generation_ == heap->transcript_generation;
+        if (!rows->empty() && (generation_unchanged || self->transcript_text_.empty())) {
             self->transcript_text_.clear();
             if (self->transcript_label_ != nullptr) {
                 gtk_label_set_text(GTK_LABEL(self->transcript_label_), "");
             }
-        }
-        for (const auto& [text, from_user] : *rows) {
-            self->append_transcript(text, from_user);
+            ++self->transcript_generation_;
+            for (const auto& [text, from_user] : *rows) {
+                self->append_transcript(text, from_user);
+            }
         }
         delete rows;
     }
@@ -2875,7 +2882,8 @@ void CompanionController::marshal_seeded_transcript(
     if (rows.empty()) {
         return;
     }
-    auto* heap = new MarshaledSeeded{this, new std::vector<std::pair<std::string, bool>>(std::move(rows))};
+    auto* heap = new MarshaledSeeded{this, new std::vector<std::pair<std::string, bool>>(std::move(rows)),
+                                     transcript_generation_};
     std::lock_guard<std::mutex> lock(marshaled_mutex_);
     const guint id = g_idle_add(&CompanionController::on_seeded_transcript_idle, heap);
     marshaled_calls_.push_back(
