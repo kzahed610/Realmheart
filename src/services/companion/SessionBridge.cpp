@@ -949,7 +949,9 @@ bool SessionBridge::bind_session(std::string& error) {
             params.emplace_back("session_id", JsonValue(pin.stored_id));
             params.emplace_back("source", JsonValue("desktop"));
             params.emplace_back("omit_messages", JsonValue(omit_messages));
-            params.emplace_back("inline_images", JsonValue(false));
+            // NOTE: no inline_images param — the WS authority contract
+            // (CanonicalResumeParams) rejects unknown keys; image-heavy
+            // histories fall back to omit-resume via the server guard.
             if (!config_.profile.empty()) {
                 params.emplace_back("profile", JsonValue(config_.profile));
             }
@@ -993,7 +995,29 @@ bool SessionBridge::bind_session(std::string& error) {
                         if (role != "user" && role != "assistant") {
                             continue;
                         }
-                        const std::string text = json_string_field(m, "text");
+                        // Rows arrive as {role, text} (stdio projection) or
+                        // {role, content} (authority display rows; content is
+                        // a string or OpenAI text parts). Accept both.
+                        std::string text = json_string_field(m, "text");
+                        if (text.empty()) {
+                            if (const JsonValue* content = m.find("content")) {
+                                if (content->is_string()) {
+                                    text = content->as_string();
+                                } else if (content->is_array()) {
+                                    for (const JsonValue& part : *content->as_array()) {
+                                        if (part.is_string()) {
+                                            text += part.as_string();
+                                        } else if (part.is_object()) {
+                                            const std::string ptype =
+                                                json_string_field(part, "type");
+                                            if (ptype == "text" || ptype.empty()) {
+                                                text += json_string_field(part, "text");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (!text.empty()) {
                             seeded_transcript_.emplace_back(text, role == "user");
                         }
