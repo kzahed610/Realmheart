@@ -137,15 +137,19 @@ class _StoreLock:
 
 
 def add_item(root: Path, title: str, body: str, route: str, source: str,
-             safety: str, now=time.time, expected_outcome: str = "") -> dict:
+             safety: str, now=time.time, expected_outcome: str = "",
+             horizon: str = "", cost_estimate: str = "",
+             checkpoint: str = "") -> dict:
     with _StoreLock(root):
         return _add_item_locked(root, title, body, route, source, safety, now,
-                                expected_outcome)
+                                expected_outcome, horizon, cost_estimate,
+                                checkpoint)
 
 
 def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
                      safety: str, now=time.time,
-                     expected_outcome: str = "") -> dict:
+                     expected_outcome: str = "", horizon: str = "",
+                     cost_estimate: str = "", checkpoint: str = "") -> dict:
     # M-27: provenance is mandatory — no provenance, no agenda item.
     digest = content_hash(route, title, body)
     if not _source_inventoried(source) or not route.strip():
@@ -170,6 +174,11 @@ def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
         "title": title, "body": body[:2000], "route": route,
         "provenance": {"source": source, "route": route, "hash": digest[:12]},
         "expected_outcome": expected_outcome[:500],
+        # §21A long-horizon seeding fields (M-26): note-first items carry
+        # horizon/cost/checkpoint so a later resumed pass can pick them
+        # up; empty for ordinary items.
+        "horizon": horizon[:40], "cost_estimate": cost_estimate[:200],
+        "checkpoint": checkpoint[:500],
         "safety": final_safety, "demoted_from": "auto" if demoted else None,
         "status": "open",
     }
@@ -268,6 +277,9 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("--source", default="manual")
     p_add.add_argument("--safety", choices=("auto", "consult", "never"), default="consult")
     p_add.add_argument("--expected-outcome", default="")
+    p_add.add_argument("--horizon", default="")
+    p_add.add_argument("--cost-estimate", default="")
+    p_add.add_argument("--checkpoint", default="")
 
     p_list = sub.add_parser("list")
     p_list.add_argument("--status", default="open")
@@ -302,7 +314,10 @@ def _dispatch(args) -> int:
     if args.cmd == "add":
         print(json.dumps(add_item(args.root, args.title, args.body, args.route,
                                   args.source, args.safety,
-                                  expected_outcome=args.expected_outcome)))
+                                  expected_outcome=args.expected_outcome,
+                                  horizon=args.horizon,
+                                  cost_estimate=args.cost_estimate,
+                                  checkpoint=args.checkpoint)))
     elif args.cmd == "list":
         items = [i for i in _read_array(args.root / "state" / "agenda.json")
                  if isinstance(i, dict) and i.get("status") == args.status]
