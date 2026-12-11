@@ -110,6 +110,18 @@ def titles_enabled(root: Path) -> bool:
     return False
 
 
+def _fullscreen_flag(value) -> bool:
+    """H-01: hyprctl reports fullscreen as bool (older) or int mode
+    (newer); socket2's fullscreen event carries text 0/1. Accept all."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true")
+    return False
+
+
 def _addr(value: str) -> str:
     """Normalize window addresses: hyprctl uses 0x-prefixed hex,
     socket2 events use bare hex — one canonical form (bare)."""
@@ -148,6 +160,7 @@ class Collector:
                 "class": clean_cls,
                 "workspace": str(ws.get("name")) if isinstance(ws, dict) and ws.get("name") is not None else None,
                 "title": clean_title,
+                "fullscreen": _fullscreen_flag(entry.get("fullscreen")),
             }
         if focused_address:
             self.focused_address = _addr(focused_address)
@@ -180,14 +193,23 @@ class Collector:
 
     def snapshot(self) -> dict:
         focused = self.windows.get(self.focused_address or "")
+        # H-01 quiet verdict for gate/briefing readers (widget-side
+        # producer is the §6.3 authority; this mirrors fullscreen/game).
+        quiet = {"active": False, "reason": None}
+        if focused is not None and focused.get("fullscreen"):
+            cls = str(focused.get("class") or "")
+            quiet = {"active": True,
+                     "reason": "game" if cls.startswith("steam_app_") else "fullscreen"}
         return {
             "ts": int(self.now()),
             "workspace": self.workspace,
+            "quiet": quiet,
             "focused": (
                 {
                     "address": focused["address"],
                     "class": focused["class"],
                     "title": focused.get("title"),
+                    "fullscreen": bool(focused.get("fullscreen", False)),
                 }
                 if focused
                 else None
@@ -198,6 +220,7 @@ class Collector:
                     "class": w["class"],
                     "workspace": w.get("workspace"),
                     "title": w.get("title"),
+                    "fullscreen": bool(w.get("fullscreen", False)),
                 }
                 for w in sorted(self.windows.values(), key=lambda r: r["address"])
             ],
@@ -325,6 +348,14 @@ class Collector:
             if len(parts) == 2 and parts[1].strip() != self.workspace:
                 self.workspace = parts[1].strip()
                 changed = True
+        elif kind == "fullscreen":
+            # socket2: fullscreen>>0|1 for the focused window (H-01).
+            rec = self.windows.get(self.focused_address or "")
+            if rec is not None:
+                want = _fullscreen_flag(rest.strip())
+                if bool(rec.get("fullscreen", False)) != want:
+                    rec["fullscreen"] = want
+                    changed = True
         if changed:
             event_kind = kind
             self.emit({"event": event_kind, "workspace": self.workspace,

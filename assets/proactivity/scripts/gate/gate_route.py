@@ -356,6 +356,21 @@ def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
     return 200, "\n".join(parts)
 
 
+def _quiet_active(root: Path, now) -> bool:
+    """H-01: collector snapshot quiet verdict (fullscreen/game). The
+    widget-side §6.3 producer is authoritative for surfacing; the gate
+    mirrors it so wakes/cards are never *sent* into a quiet context
+    either (Proactivity §10: alert tier never in quiet contexts)."""
+    try:
+        ctx = json.loads((root / "state" / "context.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(ctx, dict):
+        return False
+    quiet = ctx.get("quiet")
+    return isinstance(quiet, dict) and quiet.get("active") is True
+
+
 def _budget_state(root: Path, now) -> dict:
     path = root / "state" / "decision-budget.json"
     today = time.strftime("%Y-%m-%d", time.gmtime(now()))
@@ -1009,7 +1024,12 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         footer += f" · {pending_reason}"
     summary = f"{summary} — {footer}"
     max_cards = int(rules.get("interrupt_budget", {}).get("max_cards_per_day", 10))
-    if friction_decayed:
+    quiet_now = _quiet_active(root, now)  # H-01: never surface into quiet
+    if quiet_now:
+        # Recorded in pending/ledger above; surfacing deferred until
+        # the quiet context clears (widget holds queued cards likewise).
+        result["card"] = "skipped:quiet"
+    elif friction_decayed:
         result["card"] = "skipped:friction-decay"
         if _reports_mod is not None:
             try:
@@ -1029,7 +1049,10 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         result["card"] = deliver_card(f"gate-{occurrence_digest[:12]}", summary[:300], urgency)
         if result["card"] == "delivered":
             _card_budget_charge(root, now)
-    if pending_verdict == "ESCALATE":
+    if pending_verdict == "ESCALATE" and quiet_now:
+        # H-01: no autonomous wake into a quiet context either.
+        result["escalate"] = "skipped:quiet"
+    elif pending_verdict == "ESCALATE":
         # Autonomous wake (Option A): main-agent webhook route.
         # Failure here never un-passes the alert (card already sent).
         poster = escalate_poster or post_escalate

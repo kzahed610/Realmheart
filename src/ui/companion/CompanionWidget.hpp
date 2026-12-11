@@ -1,5 +1,6 @@
 #pragma once
 
+#include "services/HyprlandEventMonitor.hpp"
 #include "services/companion/BehaviourCore.hpp"
 #include "services/companion/CaptureService.hpp"
 #include "services/companion/CursorEvader.hpp"
@@ -217,6 +218,43 @@ private:
     };
     std::map<std::string, OutstandingInfo> outstanding_tokens_;
     bool gateway_reachable_ = false;
+    // H-01 quiet-context producer (Architecture §6.3): Hyprland events +
+    // logind lock state -> CompanionEvent::quiet_context_changed on
+    // transitions. User app/game lists come from quiet.json in the
+    // companion state dir ({apps:[...], games:[...]}, both optional).
+    void start_quiet_producer();
+    void stop_quiet_producer();
+    void refresh_quiet_state();
+    void schedule_quiet_refresh();
+    void load_quiet_config();
+    struct QuietWatchState {
+        std::shared_ptr<std::atomic_bool> alive;
+        CompanionController* self = nullptr;
+        GCancellable* cancellable = nullptr;
+        GDBusConnection* bus = nullptr;
+        std::string session_path;
+        guint poll_source = 0;
+        bool stopped = false;
+    };
+    struct QuietWatchHolder {
+        std::shared_ptr<QuietWatchState> state;
+    };
+    static void quiet_poll_locked(const std::shared_ptr<QuietWatchState>& state);
+    static void on_quiet_bus(GObject* source, GAsyncResult* result, gpointer data);
+    static void on_quiet_session_path(GObject* source, GAsyncResult* result, gpointer data);
+    static void on_quiet_locked(GObject* source, GAsyncResult* result, gpointer data);
+    static gboolean on_quiet_refresh_timeout(gpointer data);
+    static gboolean on_quiet_idle(gpointer data);
+    std::shared_ptr<QuietWatchState> quiet_watch_;
+    std::unique_ptr<services::HyprlandEventMonitor> quiet_monitor_;
+    guint quiet_refresh_source_ = 0;
+    bool quiet_locked_ = false;
+    bool quiet_fired_active_ = false;
+    services::companion::QuietReason quiet_fired_reason_ =
+        services::companion::QuietReason::None;
+    bool quiet_config_loaded_ = false;
+    std::vector<std::string> quiet_apps_;
+    std::vector<std::string> quiet_games_;
     services::companion::VoiceConfig voice_config_;
     bool voice_config_loaded_ = false;
     std::thread voice_setup_thread_;

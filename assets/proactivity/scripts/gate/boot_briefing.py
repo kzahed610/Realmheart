@@ -43,6 +43,17 @@ def _read_json(path: Path, default):
         return default
 
 
+def _quiet_active(root: Path) -> bool:
+    """H-01: collector snapshot quiet verdict. Briefing alert tier
+    never fires into a quiet context (§10); the per-day marker is left
+    untouched so a later run the same day can still deliver."""
+    ctx = _read_json(root / "state" / "context.json", {})
+    if not isinstance(ctx, dict):
+        return False
+    quiet = ctx.get("quiet")
+    return isinstance(quiet, dict) and quiet.get("active") is True
+
+
 def _atomic_write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -260,6 +271,11 @@ def _run_briefing_locked(root: Path, simulate: bool = False, now=time.time,
                           ("pending_count", "rate_limit_notes", "last_workspace")}
     if simulate:
         result.update(action="would_fire", card_text=envelope_card_text(envelope))
+        return result
+
+    if _quiet_active(root):
+        result.update(action="skipped", reason="quiet")
+        _append_audit(root, {"ts": ts, "route": "boot-briefing", **result})
         return result
 
     marker.setdefault("date", today)

@@ -100,6 +100,33 @@ TEST(HyprlandSessionTest, ParsesMappedClientsAndActiveWindow) {
     EXPECT_FALSE(snapshot.windows[1].active);
 }
 
+TEST(HyprlandSessionTest, ParsesFullscreenBoolAndIntForms) {
+    // H-01: older Hyprland emits bool, newer emits int mode.
+    const auto snapshot = HyprlandSession::parse(
+        R"json([
+          {"address":"0xabc","mapped":true,"class":"game","fullscreen":true},
+          {"address":"0xdef","mapped":true,"class":"steam_app_123","fullscreen":2},
+          {"address":"0x123","mapped":true,"class":"kitty","fullscreen":0},
+          {"address":"0x999","mapped":true,"class":"editor"}
+        ])json",
+        R"json({"address":"0xabc"})json"
+    );
+
+    ASSERT_TRUE(snapshot.available);
+    ASSERT_EQ(snapshot.windows.size(), 4U);
+    // parse() sorts active-first, then by address — look up by class.
+    const auto by_class = [&snapshot](const char* cls) {
+        for (const auto& w : snapshot.windows) {
+            if (w.app_id == cls) return w.fullscreen;
+        }
+        return false;
+    };
+    EXPECT_TRUE(by_class("game"));
+    EXPECT_TRUE(by_class("steam_app_123"));
+    EXPECT_FALSE(by_class("kitty"));
+    EXPECT_FALSE(by_class("editor"));
+}
+
 TEST(HyprlandSessionTest, SkipsUnmappedAndMalformedClients) {
     const auto snapshot = HyprlandSession::parse(
         R"json([

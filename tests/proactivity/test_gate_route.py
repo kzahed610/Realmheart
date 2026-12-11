@@ -560,6 +560,34 @@ class DeciderTests(unittest.TestCase):
             self.assertEqual(r.get("model_verdict"), "INBOX")
             self.assertEqual(len(calls), 1)
 
+    def test_quiet_suppresses_card_and_escalate_h01(self) -> None:
+        # H-01: collector quiet verdict suppresses surfacing + wakes,
+        # records stay in pending (deferred, not lost).
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True)
+            (root / "state" / "context.json").write_text(
+                json.dumps({"quiet": {"active": True, "reason": "game"}}),
+                encoding="utf-8")
+            env = self._setup(root)
+            fn, calls = fake_transport(
+                [(200, "VERDICT: ESCALATE\nREASON: r\nCONFIDENCE: 0.9")])
+            escalated = []
+
+            def poster(payload, root_, tier, now, env_file=None):
+                escalated.append(payload)
+                return "wake_posted"
+
+            r = gate.process({"route": "manual-test", "title": "Quiet event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env,
+                             escalate_poster=poster)
+            self.assertEqual(r.get("card"), "skipped:quiet")
+            self.assertEqual(r.get("escalate"), "skipped:quiet")
+            self.assertEqual(escalated, [])
+            pending = json.loads((root / "state/pending-approvals.json").read_text())
+            self.assertEqual(pending[0]["verdict"], "ESCALATE")  # recorded, deferred
+
     def test_budget_cap_blocks_tier(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

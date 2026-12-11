@@ -16,6 +16,7 @@ struct HyprlandSessionWindow {
     int workspace_id = 0;
     int focus_history_id = std::numeric_limits<int>::max();
     bool active = false;
+    bool fullscreen = false; // H-01 quiet-policy producer input
 };
 
 struct HyprlandSessionSnapshot {

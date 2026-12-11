@@ -1,6 +1,7 @@
 #include "ui/companion/CompanionWidget.hpp"
 
 #include "ui/LayerSurface.hpp"
+#include "services/HyprlandSession.hpp"
 #include "services/companion/VoiceEngines.hpp"
 #include "services/companion/VoiceSetup.hpp"
 #include "ui/sidebar/VerticalRevealClip.hpp"
@@ -282,6 +283,7 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     start_bridge_worker();
     start_panel_listener();
     start_voice_spotting();
+    start_quiet_producer(); // H-01: §6.3 emitters (fullscreen/game/lock/apps)
     if (std::getenv("REALMHEART_COMPANION_DEMO_STRIP") != nullptr) {
         voice_phase_ = VoicePhase::Listening;
         set_voice_strip(true);
@@ -291,6 +293,7 @@ CompanionController::CompanionController(GtkApplication* application, int monito
 
 CompanionController::~CompanionController() {
     alive_->store(false);
+    stop_quiet_producer(); // H-01: no quiet callbacks past this point
     stop_panel_listener();
     annotation_.reset();
     panel_.reset(); // destroy the panel window before widget teardown
@@ -1777,6 +1780,278 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
         core_.set_wake_phrase(voice_config_.wake.phrase);
     }
     return voice_config_;
+}
+
+// --- Quiet-context producer (H-01, Architecture §6.3) ---------------------
+// Production emitter for CompanionEvent::quiet_context_changed. Sources:
+// Hyprland socket2 events (debounced snapshot reads) for fullscreen /
+// game / user-app contexts, and logind LockedHint polling for the locked
+// context. All callbacks marshal to the main thread and check the watch
+// state's stopped flag, so teardown can never fire into a dead controller.
+// (Watch-state/holder definitions live in CompanionWidget.hpp.)
+
+void CompanionController::on_quiet_locked(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* holder = static_cast<QuietWatchHolder*>(data);
+    const auto state = holder->state;
+    delete holder;
+    GError* error = nullptr;
+    GVariant* variant = g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    bool locked = false;
+    bool have_value = false;
+    if (variant != nullptr) {
+        GVariant* inner = nullptr;
+        g_variant_get(variant, "(v)", &inner);
+        if (inner != nullptr) {
+            locked = g_variant_get_boolean(inner);
+            have_value = true;
+            g_variant_unref(inner);
+        }
+        g_variant_unref(variant);
+    }
+    if (state->stopped || !have_value) {
+        return;
+    }
+    if (state->self != nullptr && state->alive->load() &&
+        locked != state->self->quiet_locked_) {
+        state->self->quiet_locked_ = locked;
+        state->self->refresh_quiet_state();
+    }
+    if (!state->stopped) {
+        auto* poll_holder = new QuietWatchHolder{state};
+        state->poll_source = g_timeout_add_full(
+            G_PRIORITY_DEFAULT, 10000,
+            [](gpointer poll_data) {
+                auto* poll_holder = static_cast<QuietWatchHolder*>(poll_data);
+                const auto poll_state = poll_holder->state;
+                if (!poll_state->stopped) {
+                    poll_state->poll_source = 0;
+                    quiet_poll_locked(poll_state);
+                }
+                return G_SOURCE_REMOVE;
+            },
+            poll_holder,
+            [](gpointer poll_data) {
+                delete static_cast<QuietWatchHolder*>(poll_data);
+            });
+    }
+}
+
+void CompanionController::quiet_poll_locked(
+    const std::shared_ptr<QuietWatchState>& state) {
+    if (state->stopped || state->bus == nullptr || state->session_path.empty()) {
+        return;
+    }
+    GVariant* params = g_variant_new("(ss)", "org.freedesktop.login1.Session",
+                                     "LockedHint");
+    g_dbus_connection_call(state->bus, "org.freedesktop.login1",
+                           state->session_path.c_str(),
+                           "org.freedesktop.DBus.Properties", "Get", params,
+                           g_variant_type_new("(v)"), G_DBUS_CALL_FLAGS_NONE,
+                           10000, state->cancellable, &on_quiet_locked,
+                           new QuietWatchHolder{state});
+}
+
+void CompanionController::on_quiet_session_path(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* holder = static_cast<QuietWatchHolder*>(data);
+    const auto state = holder->state;
+    delete holder;
+    GError* error = nullptr;
+    GVariant* variant = g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (variant == nullptr || state->stopped) {
+        if (variant != nullptr) {
+            g_variant_unref(variant);
+        }
+        return;
+    }
+    const char* path = nullptr;
+    g_variant_get(variant, "(o)", &path);
+    if (path != nullptr) {
+        state->session_path = path;
+    }
+    g_variant_unref(variant);
+    quiet_poll_locked(state);
+}
+
+void CompanionController::on_quiet_bus(GObject* /*source*/, GAsyncResult* result, gpointer data) {
+    auto* holder = static_cast<QuietWatchHolder*>(data);
+    const auto state = holder->state;
+    delete holder;
+    GError* error = nullptr;
+    GDBusConnection* bus = g_bus_get_finish(result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (bus == nullptr || state->stopped) {
+        if (bus != nullptr) {
+            g_object_unref(bus);
+        }
+        return; // no session bus: lock context simply never fires
+    }
+    state->bus = bus;
+    GVariant* params = g_variant_new("(i)", static_cast<gint>(::getpid()));
+    g_dbus_connection_call(bus, "org.freedesktop.login1",
+                           "/org/freedesktop/login1",
+                           "org.freedesktop.login1.Manager", "GetSessionByPID",
+                           params, g_variant_type_new("(o)"),
+                           G_DBUS_CALL_FLAGS_NONE, 10000, state->cancellable,
+                           &on_quiet_session_path, new QuietWatchHolder{state});
+}
+
+gboolean CompanionController::on_quiet_refresh_timeout(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    self->quiet_refresh_source_ = 0;
+    if (self->alive_->load()) {
+        self->refresh_quiet_state();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_quiet_idle(gpointer data) {
+    auto* holder = static_cast<QuietWatchHolder*>(data);
+    const auto state = holder->state;
+    delete holder;
+    if (!state->stopped && state->alive->load() && state->self != nullptr) {
+        state->self->schedule_quiet_refresh();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::load_quiet_config() {
+    quiet_config_loaded_ = true;
+    const auto path = services::companion::companion_voice_dir() / "quiet.json";
+    std::ifstream in(path);
+    if (!in) {
+        return;
+    }
+    const std::string text{std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>()};
+    std::string error;
+    const auto parsed = services::companion::JsonValue::parse(text, &error);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return;
+    }
+    const auto read_list = [&parsed](const char* key, std::vector<std::string>& out) {
+        const auto* field = parsed->find(key);
+        if (field == nullptr || !field->is_array()) {
+            return;
+        }
+        for (const auto& value : *field->as_array()) {
+            if (value.is_string()) {
+                out.push_back(value.as_string());
+            }
+        }
+    };
+    read_list("apps", quiet_apps_);
+    read_list("games", quiet_games_);
+}
+
+void CompanionController::schedule_quiet_refresh() {
+    if (quiet_refresh_source_ != 0) {
+        g_source_remove(quiet_refresh_source_);
+        quiet_refresh_source_ = 0;
+    }
+    quiet_refresh_source_ =
+        g_timeout_add(250, &on_quiet_refresh_timeout, this);
+}
+
+void CompanionController::refresh_quiet_state() {
+    if (!quiet_config_loaded_) {
+        load_quiet_config();
+    }
+    using namespace services::companion;
+    bool active = quiet_locked_;
+    QuietReason reason = quiet_locked_ ? QuietReason::Locked : QuietReason::None;
+    if (!active) {
+        core::CommandOptions options;
+        options.max_output_bytes = 1024 * 1024;
+        const auto snapshot = services::HyprlandSession::read(options);
+        if (snapshot.available) {
+            const auto in_list = [](const std::vector<std::string>& list,
+                                    const std::string& app_id) {
+                return std::find(list.begin(), list.end(), app_id) != list.end();
+            };
+            for (const auto& window : snapshot.windows) {
+                if (!window.active) {
+                    continue;
+                }
+                if (window.fullscreen) {
+                    // Game heuristic: configured list or a Steam app id.
+                    // A non-game fullscreen window still quiets (reason
+                    // only changes the surfaced copy).
+                    const bool game = in_list(quiet_games_, window.app_id) ||
+                                      window.app_id.rfind("steam_app_", 0) == 0;
+                    active = true;
+                    reason = game ? QuietReason::Game : QuietReason::Fullscreen;
+                } else if (in_list(quiet_apps_, window.app_id)) {
+                    active = true;
+                    reason = QuietReason::UserApp;
+                }
+                break;
+            }
+        }
+    }
+    if (active == quiet_fired_active_ &&
+        (!active || reason == quiet_fired_reason_)) {
+        return;
+    }
+    quiet_fired_active_ = active;
+    quiet_fired_reason_ = reason;
+    fire_core(CompanionEvent::quiet_context_changed(active, reason));
+}
+
+void CompanionController::start_quiet_producer() {
+    auto state = std::make_shared<QuietWatchState>();
+    state->alive = alive_;
+    state->self = this;
+    state->cancellable = g_cancellable_new();
+    quiet_watch_ = state;
+
+    quiet_monitor_ = std::make_unique<services::HyprlandEventMonitor>(
+        [state]() {
+            g_idle_add(&on_quiet_idle, new QuietWatchHolder{state});
+        });
+    quiet_monitor_->start();
+
+    g_bus_get(G_BUS_TYPE_SESSION, state->cancellable, &on_quiet_bus,
+              new QuietWatchHolder{state});
+    schedule_quiet_refresh(); // initial evaluation
+}
+
+void CompanionController::stop_quiet_producer() {
+    if (quiet_refresh_source_ != 0) {
+        g_source_remove(quiet_refresh_source_);
+        quiet_refresh_source_ = 0;
+    }
+    if (quiet_monitor_) {
+        quiet_monitor_->stop();
+        quiet_monitor_.reset();
+    }
+    if (quiet_watch_) {
+        quiet_watch_->stopped = true;
+        quiet_watch_->self = nullptr;
+        if (quiet_watch_->poll_source != 0) {
+            g_source_remove(quiet_watch_->poll_source);
+            quiet_watch_->poll_source = 0;
+        }
+        if (quiet_watch_->cancellable != nullptr) {
+            g_cancellable_cancel(quiet_watch_->cancellable);
+            g_object_unref(quiet_watch_->cancellable);
+            quiet_watch_->cancellable = nullptr;
+        }
+        if (quiet_watch_->bus != nullptr) {
+            g_object_unref(quiet_watch_->bus);
+            quiet_watch_->bus = nullptr;
+        }
+        quiet_watch_.reset(); // pending holders keep the state alive, inert
+    }
 }
 
 // --- Voice session (slice 2): spotter -> capture -> STT -> core -> TTS ---

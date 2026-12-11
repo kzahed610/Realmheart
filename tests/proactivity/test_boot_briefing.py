@@ -64,6 +64,29 @@ class BriefingTests(unittest.TestCase):
             self.assertNotIn("wake", r2)
             self.assertEqual(len(posts), 1)
 
+    def test_quiet_skips_briefing_without_marker_h01(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed_state(root)
+            (root / "state" / "context.json").write_text(
+                json.dumps({"quiet": {"active": True, "reason": "fullscreen"}}),
+                encoding="utf-8")
+            env = root / "companion.env"
+            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
+            posts: list = []
+
+            def opener(req, timeout=None):
+                posts.append(req)
+                return FakeResponse()
+
+            r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "skipped")
+            self.assertEqual(r["reason"], "quiet")
+            self.assertEqual(posts, [])
+            import datetime as _dt
+            today = _dt.datetime.utcfromtimestamp(NOW).strftime("%Y-%m-%d")
+            self.assertFalse((root / "state" / f"briefing-{today}.json").exists())
+
     def test_wake_failure_retries_wake_only(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -126,6 +126,16 @@ HyprlandSessionSnapshot HyprlandSession::parse(
                 window.focus_history_id = client["focusHistoryID"].get<int>();
             }
             window.active = !active_address.empty() && window.address == active_address;
+            // hyprctl reports fullscreen as a bool on older Hyprland and
+            // an int mode (0/1/2) on newer ones — accept both.
+            if (client.contains("fullscreen")) {
+                const auto& fs = client["fullscreen"];
+                if (fs.is_boolean()) {
+                    window.fullscreen = fs.get<bool>();
+                } else if (fs.is_number()) {
+                    window.fullscreen = fs.get<double>() != 0.0;
+                }
+            }
             snapshot.windows.push_back(std::move(window));
         }
 

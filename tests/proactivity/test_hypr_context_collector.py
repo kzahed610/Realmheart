@@ -74,6 +74,20 @@ class CollectorTests(unittest.TestCase):
             c.emit({"event": "prime"})
             self.assertTrue((root / "state" / "context.json").exists())
 
+    def test_fullscreen_event_drives_quiet_snapshot_h01(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = self._collector(root)
+            c.feed_hyprland("openwindow>>0xaaa,2,steam_app_570,Game")
+            c.feed_hyprland("activewindowv2>>0xaaa,steam_app_570")
+            c.feed_hyprland("fullscreen>>1")
+            snap = self._read(root, "state/context.json")
+            self.assertEqual(snap["quiet"], {"active": True, "reason": "game"})
+            self.assertTrue(snap["focused"]["fullscreen"])
+            c.feed_hyprland("fullscreen>>0")
+            snap = self._read(root, "state/context.json")
+            self.assertEqual(snap["quiet"], {"active": False, "reason": None})
+
     def test_titles_off_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
