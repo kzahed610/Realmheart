@@ -209,6 +209,12 @@ public:
     // Effects are the return value; callers that only drive transitions may discard them.
     std::vector<Effect> handle(const CompanionEvent& event);
 
+    // Single source of truth for the wake phrase (H-05): the widget syncs
+    // this from VoiceConfig at load and on every voice_configure, so the
+    // reflex matcher's wake-prefix strip can never drift from the phrase
+    // the spotter actually listens for.
+    void set_wake_phrase(std::string phrase);
+
     [[nodiscard]] CompanionState state() const { return state_; }
     [[nodiscard]] bool voice_active() const { return voice_active_; }
     [[nodiscard]] bool quiet_active() const { return quiet_active_; }

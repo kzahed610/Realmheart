@@ -1767,6 +1767,10 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
             g_warning("companion voice config: %s (using suggested defaults)", error.c_str());
             voice_config_ = services::companion::VoiceConfig::suggested_defaults();
         }
+        // H-05: VoiceConfig is the single source of truth for the wake
+        // phrase; sync the core reflex matcher so wake-prefixed reflex
+        // forms match what the spotter actually listens for.
+        core_.set_wake_phrase(voice_config_.wake.phrase);
     }
     return voice_config_;
 }
@@ -2577,6 +2581,7 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         }
         voice_config_load_error_.clear();
         voice_config_ = std::move(candidate);
+        core_.set_wake_phrase(voice_config_.wake.phrase); // H-05: keep reflex matcher in sync
         return "voice " + std::string(voice_engine_name(kind)) + " backend=" +
                voice_backend_name(engine.backend) + " (saved)";
     }

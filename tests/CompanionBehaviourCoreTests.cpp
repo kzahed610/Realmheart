@@ -488,6 +488,18 @@ void test_new_session_reflex_flow() {
     effects = failing.handle(CompanionEvent::session_renewed(false));
     const Effect* failed = find_kind(effects, EffectKind::SpeakCanned);
     require(failed != nullptr && failed->text == "new-session-failed", "failure clip after failed renewal");
+
+    // H-05 regression: after set_wake_phrase, the configured (non-default)
+    // phrase prefixes reflexes and the old default no longer does.
+    BehaviourCore synced = listening_core();
+    synced.set_wake_phrase("hey assistant");
+    effects = synced.handle(CompanionEvent::speech_final("Hey Assistant, make a new session"));
+    require(has(effects, EffectKind::StartNewSession),
+            "configured wake phrase prefixes new-session reflex");
+    BehaviourCore unsynced = listening_core();
+    effects = unsynced.handle(CompanionEvent::speech_final("hey assistant make a new session"));
+    require(!has(effects, EffectKind::StartNewSession),
+            "non-configured phrase does not prefix reflex (goes to LLM as prompt)");
 }
 
 

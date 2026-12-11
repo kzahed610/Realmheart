@@ -185,6 +185,11 @@ CompanionEvent CompanionEvent::user_requested_new_session() {
 BehaviourCore::BehaviourCore(CompanionConfig config)
     : config_(std::move(config)), reflex_matcher_(config_.wake_phrase) {}
 
+void BehaviourCore::set_wake_phrase(std::string phrase) {
+    config_.wake_phrase = phrase;
+    reflex_matcher_ = ReflexMatcher(config_.wake_phrase);
+}
+
 std::string BehaviourCore::next_turn_token() {
     return "turn-" + std::to_string(++turn_seq_);
 }
