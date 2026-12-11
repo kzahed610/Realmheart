@@ -1369,14 +1369,68 @@ void CompanionController::begin_manual_capture() {
             request.connector = monitor_connector();
             request.crop = realmheart::screenshot::PixelRect{
                 x * scale, y * scale, std::max(1, width * scale), std::max(1, height * scale)};
-            auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
-            std::thread([flight, request]() mutable {
-                auto outcome = services::companion::run_capture(request);
-                flight->outcome =
-                    new services::companion::CaptureServiceOutcome(std::move(outcome));
-                g_idle_add(on_capture_flight_done, flight);
-            }).detach();
+            // M-08: conceal the widget itself for the shot (paired via
+            // capture_concealed_, restored by finish_manual_capture),
+            // then launch through the unmap-waiting flight path.
+            capture_concealed_ = revealed_;
+            if (revealed_) {
+                set_revealed(false);
+            }
+            launch_capture_flight(request, generation);
         });
+}
+
+void CompanionController::launch_capture_flight(
+    services::companion::CaptureServiceRequest request, std::uint64_t generation) {
+    // M-08: wait until the annotation overlay has ACTUALLY unmapped
+    // (compositor commit), not a fixed sleep — the old crop path raced
+    // the hide entirely and could shoot its own selection outline and
+    // widget into the capture. 150ms floor stays as a belt; polls cap
+    // at ~1s, then capture proceeds best-effort.
+    auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
+    const auto alive = alive_;
+    std::thread([flight, alive, self = this, request]() mutable {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        struct Probe {
+            std::shared_ptr<std::atomic_bool> alive;
+            CompanionController* self = nullptr;
+            bool mapped = true;
+            std::mutex mutex;
+            std::condition_variable done;
+            bool ran = false;
+        };
+        for (int poll = 0; poll < 50 && alive->load(); ++poll) {
+            auto probe = std::make_shared<Probe>();
+            probe->alive = alive;
+            probe->self = self;
+            g_main_context_invoke(
+                nullptr,
+                [](gpointer data) {
+                    auto* p = static_cast<Probe*>(data);
+                    {
+                        std::lock_guard<std::mutex> lock(p->mutex);
+                        p->mapped = p->alive->load() && p->self->annotation_ != nullptr &&
+                                    p->self->annotation_->visible();
+                        p->ran = true;
+                    }
+                    p->done.notify_one();
+                    return G_SOURCE_REMOVE;
+                },
+                probe.get());
+            {
+                std::unique_lock<std::mutex> lock(probe->mutex);
+                probe->done.wait(lock, [&probe] { return probe->ran; });
+            }
+            if (!probe->mapped) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        auto outcome = services::companion::run_capture(request);
+        flight->outcome =
+            new services::companion::CaptureServiceOutcome(std::move(outcome));
+        g_idle_add(on_capture_flight_done, flight);
+    }).detach();
 }
 
 void CompanionController::begin_fullscreen_capture() {
@@ -1391,16 +1445,8 @@ void CompanionController::begin_fullscreen_capture() {
     services::companion::CaptureServiceRequest request;
     request.connector = monitor_connector();
     request.fullscreen = true;
-    auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
-    std::thread([flight, request]() mutable {
-        // Let the conceal land before screencopy so the widget is not
-        // in the shot. Reshown by finish_manual_capture.
-        std::this_thread::sleep_for(std::chrono::milliseconds(450));
-        auto outcome = services::companion::run_capture(request);
-        flight->outcome =
-            new services::companion::CaptureServiceOutcome(std::move(outcome));
-        g_idle_add(on_capture_flight_done, flight);
-    }).detach();
+    // M-08: unmap-waiting launch replaces the fixed 450ms sleep.
+    launch_capture_flight(request, generation);
 }
 
 void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome,

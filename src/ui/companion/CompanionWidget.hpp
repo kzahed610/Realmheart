@@ -142,6 +142,8 @@ private:
     CompanionAnnotation& ensure_annotation();
     void begin_manual_capture();
     void begin_fullscreen_capture();
+    void launch_capture_flight(services::companion::CaptureServiceRequest request,
+                               std::uint64_t generation); // M-08: conceal-aware launch
     void refresh_attachment_strip();
     void clear_attachment_strip(bool unlink_files);
     void finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
