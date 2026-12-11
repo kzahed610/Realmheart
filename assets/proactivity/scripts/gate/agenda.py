@@ -10,9 +10,12 @@ Mechanical CLI around state/agenda.json and state/rejected.json:
   agenda.py reject --route R --title T [--body B] [--reason X]
   agenda.py is-rejected --route R --title T [--body B]
 
-Safety demotion: items asking for auto handling whose text
-mentions sensitive actions (payment/delete/send/upload/
-external/credentials) are demoted to consult automatically.
+Safety demotion (M-27, inverted to allowlist semantics): an item may
+stay AUTO only when it is provably safe-complete — a safe-intent verb
+(read/review/fix/diagnose/...), no sensitive/mutating language, and
+inventoried provenance. Anything else requested as auto demotes to
+consult. Provenance is mandatory: empty/malformed source or route is
+refused outright (no provenance, no agenda item).
 Rejection is by content hash (same formula as gate_route.py
 content_hash — keep in sync). Nothing here schedules or sends.
 """
@@ -24,6 +27,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -32,6 +36,22 @@ SENSITIVE_WORDS = (
     "payment", "password", "credential", "delete", "upload",
     "send ", "publish", "external", ".env",
 )
+
+# M-27: AUTO requires a positive safe-intent signal. The old
+# denylist-only demotion passed any destructive phrasing that avoided
+# nine words ("wipe the cache", "transmit logs", "chmod +x"); the
+# allowlist inverts the burden of proof. The sensitive-word demotion
+# stays as a belt over mixed intents ("check, then delete ...").
+SAFE_AUTO_RE = re.compile(
+    r"\b(read|review|inspect|check|audit|diagnose|investigate|fix|repair|"
+    r"prepare|draft|note|summarize|summarise|monitor|watch|remind|"
+    r"list|show|explain|organize|organise|sort|tidy)\b"
+)
+_SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]*(:[A-Za-z0-9_.\-]+)?$")
+
+
+def _source_inventoried(source: str) -> bool:
+    return bool(source) and bool(_SOURCE_RE.match(source.strip()))
 
 
 def content_hash(route: str, title: str, body: str) -> str:
@@ -76,11 +96,17 @@ def _write_array(path: Path, items: list) -> None:
     tmp.replace(path)
 
 
-def _demote(title: str, body: str, safety: str) -> tuple[str, bool]:
+def _demote(title: str, body: str, safety: str, source: str = "") -> tuple[str, bool]:
+    """AUTO survives only when provably safe-complete (M-27): safe
+    intent verb present, no sensitive language, inventoried source."""
     if safety != "auto":
         return safety, False
     hay = f"{title} {body}".lower()
     if any(w in hay for w in SENSITIVE_WORDS):
+        return "consult", True
+    if not _source_inventoried(source):
+        return "consult", True
+    if not SAFE_AUTO_RE.search(hay):
         return "consult", True
     return safety, False
 
@@ -111,14 +137,20 @@ class _StoreLock:
 
 
 def add_item(root: Path, title: str, body: str, route: str, source: str,
-             safety: str, now=time.time) -> dict:
+             safety: str, now=time.time, expected_outcome: str = "") -> dict:
     with _StoreLock(root):
-        return _add_item_locked(root, title, body, route, source, safety, now)
+        return _add_item_locked(root, title, body, route, source, safety, now,
+                                expected_outcome)
 
 
 def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
-                     safety: str, now=time.time) -> dict:
+                     safety: str, now=time.time,
+                     expected_outcome: str = "") -> dict:
+    # M-27: provenance is mandatory — no provenance, no agenda item.
     digest = content_hash(route, title, body)
+    if not _source_inventoried(source) or not route.strip():
+        return {"created": False, "reason": "provenance_required",
+                "id": digest[:12]}
     path = root / "state" / "agenda.json"
     items = _read_array(path)
     for it in items:
@@ -132,11 +164,12 @@ def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
                 "id": digest[:12]}
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
         return {"created": False, "reason": "rejected", "id": digest[:12]}
-    final_safety, demoted = _demote(title, body, safety)
+    final_safety, demoted = _demote(title, body, safety, source)
     item = {
         "id": digest[:12], "hash": digest, "ts": int(now()),
         "title": title, "body": body[:2000], "route": route,
         "provenance": {"source": source, "route": route, "hash": digest[:12]},
+        "expected_outcome": expected_outcome[:500],
         "safety": final_safety, "demoted_from": "auto" if demoted else None,
         "status": "open",
     }
@@ -234,11 +267,12 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("--route", default="manual")
     p_add.add_argument("--source", default="manual")
     p_add.add_argument("--safety", choices=("auto", "consult", "never"), default="consult")
+    p_add.add_argument("--expected-outcome", default="")
 
     p_list = sub.add_parser("list")
     p_list.add_argument("--status", default="open")
 
-    for name in ("done", "drop"):
+    for name in ("done", "drop", "consulted"):
         p = sub.add_parser(name)
         p.add_argument("id")
 
@@ -267,14 +301,16 @@ def main(argv: list[str] | None = None) -> int:
 def _dispatch(args) -> int:
     if args.cmd == "add":
         print(json.dumps(add_item(args.root, args.title, args.body, args.route,
-                                  args.source, args.safety)))
+                                  args.source, args.safety,
+                                  expected_outcome=args.expected_outcome)))
     elif args.cmd == "list":
         items = [i for i in _read_array(args.root / "state" / "agenda.json")
                  if isinstance(i, dict) and i.get("status") == args.status]
         print(json.dumps(items, ensure_ascii=False, indent=1))
-    elif args.cmd in ("done", "drop"):
+    elif args.cmd in ("done", "drop", "consulted"):
         print(json.dumps(set_status(args.root, args.id,
-                                    "done" if args.cmd == "done" else "dropped")))
+                                    {"done": "done", "drop": "dropped",
+                                     "consulted": "consulted"}[args.cmd])))
     elif args.cmd == "reject":
         print(json.dumps(reject(args.root, args.route, args.title, args.body, args.reason)))
     elif args.cmd == "reject-by-id":

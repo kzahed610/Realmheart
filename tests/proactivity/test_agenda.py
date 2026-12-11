@@ -58,6 +58,36 @@ class AgendaTests(unittest.TestCase):
             self.assertFalse(r["created"])
             self.assertEqual(r["reason"], "duplicate-open")
 
+    def test_safe_complete_allowlist_and_provenance_m27(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Destructive phrasing with no safe verb: demotes (the old
+            # nine-word denylist passed all of these as AUTO).
+            for title in ("Wipe the cache", "rm old snapshots",
+                          "Transmit the logs", "chmod the script"):
+                r = agenda.add_item(root, title, "details", "manual",
+                                    "manual", "auto", now=lambda: 10)
+                self.assertTrue(r["created"], title)
+                self.assertEqual(r["safety"], "consult", title)
+                self.assertTrue(r["demoted"], title)
+            # Safe verb but malformed provenance: demotes, never AUTO.
+            r = agenda.add_item(root, "Review the build log", "", "manual",
+                                "", "auto", now=lambda: 10)
+            self.assertFalse(r["created"])
+            self.assertEqual(r["reason"], "provenance_required")
+            # Safe verb + inventoried source: stays AUTO.
+            r = agenda.add_item(root, "Review the build log", "", "manual",
+                                "session:abc123", "auto", now=lambda: 10,
+                                expected_outcome="summary posted")
+            self.assertTrue(r["created"])
+            self.assertEqual(r["safety"], "auto")
+            items = agenda._read_array(root / "state" / "agenda.json")
+            item = [i for i in items if i["title"] == "Review the build log"][0]
+            self.assertEqual(item["expected_outcome"], "summary posted")
+            # consulted transition exists.
+            out = agenda.set_status(root, item["id"], "consulted")
+            self.assertEqual(out["status"], "consulted")
+
     def test_reject_blocks_readd_and_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
