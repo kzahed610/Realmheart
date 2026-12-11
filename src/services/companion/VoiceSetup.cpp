@@ -240,6 +240,10 @@ std::optional<std::filesystem::path> spotter_server(const VoiceConfig& config) {
         companion_voice_models_dir(VoiceEngineKind::Stt) / "stt-runtime", "parakeet-server");
 }
 
+VoiceSizeCaps voice_size_caps() {
+    return VoiceSizeCaps{256ull * 1024 * 1024, 512ull * 1024 * 1024};
+}
+
 VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
                                 VoiceFetcher fetcher, VoiceExtractor extractor,
                                 const std::atomic<bool>* cancelled,
@@ -273,7 +277,7 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
         const char* url = is_arm ? kSttRuntimeUrlArm : kSttRuntimeUrlX64;
         const char* digest = is_arm ? kSttRuntimeSha256Arm : kSttRuntimeSha256X64;
         const std::filesystem::path archive = models_dir / "stt-runtime.tar.gz";
-        if (!fetch_verified(url, archive, digest, 256ull * 1024 * 1024, 900, fetcher,
+        if (!fetch_verified(url, archive, digest, voice_size_caps().stt_runtime_max_bytes, 900, fetcher,
                             cancelled, error)) {
             return setup_error("stt", error);
         }
@@ -304,7 +308,7 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
     const bool model_ok = probe_file(model_path, 1) && sha256_file(model_path) == kSttModelSha256;
     if (!model_ok) {
         if (!fetch_verified(kSttModelUrl, model_path, kSttModelSha256,
-                            512ull * 1024 * 1024, 3600, fetcher, cancelled, error)) {
+                            voice_size_caps().stt_model_max_bytes, 3600, fetcher, cancelled, error)) {
             return setup_error("stt", error);
         }
     }

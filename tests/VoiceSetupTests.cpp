@@ -167,6 +167,14 @@ int main() {
         const auto result = setup_engine(VoiceEngineKind::Tts, config, {}, {});
         require(result.engine == "tts", "setup dispatch tts");
     }
+    // H-04: disclosed download caps are the fetcher maxima used above.
+    {
+        const auto caps = voice_size_caps();
+        require(caps.stt_runtime_max_bytes == 256ull * 1024 * 1024,
+                "stt runtime cap disclosed");
+        require(caps.stt_model_max_bytes == 512ull * 1024 * 1024,
+                "stt model cap disclosed");
+    }
 
     fs::remove_all(root, ec);
     std::cout << "VoiceSetup tests passed (" << checks << " checks)\n";

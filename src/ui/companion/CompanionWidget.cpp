@@ -1768,6 +1768,8 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
     if (!voice_config_loaded_) {
         voice_config_loaded_ = true;
         std::string error;
+        voice_config_present_ = std::filesystem::exists(
+            services::companion::companion_voice_config_path()); // H-04
         if (!voice_config_.load_from(services::companion::companion_voice_config_path(),
                                      error)) {
             voice_config_load_error_ = error;
@@ -2766,6 +2768,28 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         JsonValue::Object root;
         root.emplace_back("config_error", JsonValue(voice_config_load_error_));
         root.emplace_back("enabled", JsonValue(config.enabled)); // H-03 consent gate state
+        // H-04 onboarding states (backend half; the visual first-open
+        // surface is UI-phase work): fresh installs report
+        // onboarding_needed + text_only until voice is set up/enabled;
+        // download caps are disclosed before any pull.
+        root.emplace_back("onboarding_needed", JsonValue(!voice_config_present_));
+        root.emplace_back("text_only", JsonValue(!config.enabled));
+        {
+            const auto caps = voice_size_caps();
+            JsonValue::Object caps_json;
+            caps_json.emplace_back("stt_runtime_max_bytes",
+                                   JsonValue(static_cast<long long>(caps.stt_runtime_max_bytes)));
+            caps_json.emplace_back("stt_model_max_bytes",
+                                   JsonValue(static_cast<long long>(caps.stt_model_max_bytes)));
+            root.emplace_back("model_size_caps", JsonValue(std::move(caps_json)));
+        }
+        if (!voice_config_present_) {
+            root.emplace_back("setup_disclosure", JsonValue(
+                "Voice is not set up yet. The suggested local stack downloads a "
+                "speech runtime and model (size caps in model_size_caps). "
+                "Agent-assisted setup may use LLM/API requests. You can also "
+                "stay text-only: leave voice disabled."));
+        }
         // Wake (cloud wake slots are probe-only in slice 1; local is the path).
         {
             bool ready = false;
@@ -2873,6 +2897,7 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
         }
         voice_config_load_error_.clear();
         voice_config_ = std::move(candidate);
+        voice_config_present_ = true; // H-04: a saved config ends fresh-install state
         core_.set_wake_phrase(voice_config_.wake.phrase); // H-05: keep reflex matcher in sync
         if (enabled_override.has_value()) {
             // H-03: apply the consent gate immediately, not at restart.

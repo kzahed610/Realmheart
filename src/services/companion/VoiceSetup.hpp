@@ -58,4 +58,13 @@ using VoiceExtractor = std::function<bool(const std::string& archive_path,
 [[nodiscard]] std::optional<std::filesystem::path> find_stt_binary(
     const std::filesystem::path& models_dir);
 
+// H-04: download size caps for the suggested local stack, disclosed in
+// voice_status/onboarding before any pull. These are hard maxima the
+// fetcher enforces, stated plainly ("up to"), not measured sizes.
+struct VoiceSizeCaps {
+    std::uintmax_t stt_runtime_max_bytes = 0;
+    std::uintmax_t stt_model_max_bytes = 0;
+};
+[[nodiscard]] VoiceSizeCaps voice_size_caps();
+
 } // namespace realmheart::services::companion

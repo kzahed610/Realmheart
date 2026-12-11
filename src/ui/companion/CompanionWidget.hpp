@@ -257,6 +257,7 @@ private:
     std::vector<std::string> quiet_games_;
     services::companion::VoiceConfig voice_config_;
     bool voice_config_loaded_ = false;
+    bool voice_config_present_ = false; // H-04: voice.json existed at first load
     std::thread voice_setup_thread_;
     std::atomic<bool> voice_setup_running_{false};
     std::atomic<bool> voice_setup_cancel_{false};
