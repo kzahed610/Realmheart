@@ -91,7 +91,15 @@ class HypothesisTests(unittest.TestCase):
         self.assertIn("Classes", text)
         self.assertIn("UNVERIFIED", text)
 
-    def test_pause_refuses_sweep_main_h09(self) -> None:
+    def test_short_histogram_does_not_crash_l18(self) -> None:
+        text = hypo_mod.build_hypothesis(
+            {"hour_histogram": [3, 9, 2]}, {"entries": []}, "2026-01-01")
+        self.assertIn("confidence", text)
+        text = hypo_mod.build_hypothesis(
+            {"hour_histogram": ["x", None, True], "totals": {}},
+            {"entries": [{"label": "Gym", "window_text": "07:00"}]},
+            "2026-01-01")
+        self.assertIn("last verified 2026-01-01", text)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "root"
             scan = Path(temp) / "scan"

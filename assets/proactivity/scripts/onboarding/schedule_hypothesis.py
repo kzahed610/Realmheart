@@ -17,7 +17,12 @@ from pathlib import Path
 
 
 def build_hypothesis(digest: dict, answers: dict, now_iso: str) -> str:
-    hist = digest.get("hour_histogram") or [0] * 24
+    # L-18: normalize to exactly 24 numeric hours — a short/non-numeric
+    # histogram used to IndexError (round-39, unfixed until now).
+    raw_hist = digest.get("hour_histogram") or []
+    hist = [int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+            for v in list(raw_hist)[:24]]
+    hist += [0] * (24 - len(hist))
     peak = max(hist) if hist else 0
     lines = [
         "# Schedule hypothesis (UNVERIFIED — correct freely)",
@@ -71,8 +76,11 @@ def build_hypothesis(digest: dict, answers: dict, now_iso: str) -> str:
     if entries:
         for e in entries:
             if isinstance(e, dict) and e.get("label"):
+                # L-18: per-entry last-verified (answer date when the
+                # wizard recorded one; generation date otherwise).
+                verified = e.get("last_verified") or now_iso
                 lines.append(f"- {e['label']}: {e.get('window_text', '')} "
-                             f"(user-stated, unverified)")
+                             f"(user-stated, last verified {verified})")
     else:
         lines.append("- (none recorded yet)")
 
