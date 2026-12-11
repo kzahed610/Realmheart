@@ -3074,11 +3074,22 @@ void CompanionController::bridge_worker_loop() {
         std::string id;
         long long revision = 0;
         long long generation = 0;
+        // M-02: was this the pin target when it was orphaned? Captured at
+        // push time, because a transient resume failure during the next
+        // bind makes create_and_bind overwrite the pin — after which
+        // is_pinned_session(old) is false and the sweep would delete the
+        // previous HOME with its full history.
+        bool was_pinned = false;
     };
     std::vector<OrphanSession> orphans;
     const auto delete_orphans = [&]() {
         for (auto it = orphans.begin(); it != orphans.end();) {
-            if (pinned && bridge.is_pinned_session(it->id)) {
+            if (it->was_pinned || (pinned && bridge.is_pinned_session(it->id))) {
+                if (it->was_pinned) {
+                    g_warning("companion: retaining formerly pinned session %s "
+                              "(pin moved on; never sweep-delete a pin target)",
+                              it->id.c_str());
+                }
                 it = orphans.erase(it); // pinned HOME survives; stop tracking
                 continue;
             }
@@ -3261,8 +3272,13 @@ void CompanionController::bridge_worker_loop() {
         if (bound && !bridge_stop_) {
             if (!bridge.pump(50)) {
                 if (!bridge.session_id().empty()) {
-                    orphans.push_back(
-                        {bridge.session_id(), bridge.session_revision(), bridge.session_generation()});
+                    OrphanSession orphan{bridge.session_id(), bridge.session_revision(),
+                                         bridge.session_generation(), false};
+                    // Snapshot pin membership NOW, while the pin still
+                    // names this session (M-02).
+                    orphan.was_pinned =
+                        pinned && bridge.is_pinned_session(orphan.id);
+                    orphans.push_back(std::move(orphan));
                 }
                 bound = false;
                 set_reachable(false); // before settle: pump must not resubmit into a dead bridge
