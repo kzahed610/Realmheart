@@ -588,6 +588,22 @@ class DeciderTests(unittest.TestCase):
             pending = json.loads((root / "state/pending-approvals.json").read_text())
             self.assertEqual(pending[0]["verdict"], "ESCALATE")  # recorded, deferred
 
+    def test_circuit_corrupt_state_fails_closed_m30(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            (root / "state" / "tier-circuit.json").write_text("{not json", encoding="utf-8")
+            fn, calls = fake_transport(
+                [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Corrupt circuit", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r.get("decider_error"), "circuit_corrupt")
+            self.assertEqual(calls, [])  # zero dispatches while corrupt
+            audit = (root / "logs" / "audit.jsonl").read_text()
+            self.assertIn("corrupt_state", audit)
+
     def test_budget_cap_blocks_tier(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

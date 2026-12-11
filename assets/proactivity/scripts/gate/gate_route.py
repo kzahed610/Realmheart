@@ -439,6 +439,36 @@ def _circuit_load(root: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _circuit_state(root: Path) -> tuple[dict, bool]:
+    """(state, corrupt). M-30: corrupt = the file exists but cannot be
+    read/parsed into a dict — distinct from a legitimately absent file,
+    so callers can fail closed instead of silently resetting the streak."""
+    path = root / "state" / "tier-circuit.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, False
+    except (OSError, ValueError):
+        return {}, True
+    return (data, False) if isinstance(data, dict) else ({}, True)
+
+
+def _pending_append(root: Path, entry: dict) -> None:
+    """Append one pending notice under the pending flock (M-30: the
+    circuit-trip notice and gate PASS writes share this lock so their
+    read-modify-writes cannot lose each other's records). Raises OSError."""
+    import fcntl as _fcntl
+
+    pending_path = root / "state" / "pending-approvals.json"
+    lock_path = root / "state" / "pending-approvals.json.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        pending = _read_json_array(pending_path)
+        pending.append(entry)
+        _atomic_write_json(pending_path, pending)
+
+
 def _circuit_decider(state: dict) -> dict:
     dec = state.get("decider")
     if not isinstance(dec, dict):
@@ -476,6 +506,13 @@ def _circuit_record_failure(root: Path, ts: int, threshold: int,
                 tripped = True
             _circuit_save_locked(root, state)
     except OSError:
+        # M-30: a flock/write failure must not vanish silently.
+        try:
+            _append_audit(root, {"ts": ts, "route": "circuit-breaker",
+                                 "event": "record_failure_failed",
+                                 "error": detail[:120]})
+        except OSError:
+            pass
         return False
     if tripped:
         _append_audit(root, {"ts": ts, "route": "circuit-breaker",
@@ -503,8 +540,11 @@ def _circuit_record_success(root: Path) -> None:
         pass
 
 
-def _circuit_resume(root: Path, ts: int) -> None:
-    """Cooldown elapsed: clear pause + streak under flock, audit once."""
+def _circuit_is_open(root: Path, ts: int) -> str:
+    """Flocked open-check (M-30): 'open' | 'corrupt' | 'closed'.
+    An elapsed cooldown resumes (clear + audit) inside the same lock,
+    so concurrent consults cannot dispatch past a trip that lands
+    between an unlocked read and the transport call."""
     import fcntl as _fcntl
 
     lock_path = root / "state" / "tier-circuit.json.lock"
@@ -512,24 +552,29 @@ def _circuit_resume(root: Path, ts: int) -> None:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "a+", encoding="utf-8") as fh:
             _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
-            state = _circuit_load(root)
+            state, corrupt = _circuit_state(root)
+            if corrupt:
+                return "corrupt"
             dec = _circuit_decider(state)
-            if int(dec.get("paused_until", 0)) > 0 and int(dec.get("paused_until", 0)) <= ts:
+            paused_until = int(dec.get("paused_until", 0))
+            if paused_until > ts:
+                return "open"
+            if paused_until:
                 dec["paused_until"] = 0
                 dec["failures"] = 0
                 _circuit_save_locked(root, state)
                 _append_audit(root, {"ts": ts, "route": "circuit-breaker",
                                      "event": "resume"})
+            return "closed"
     except OSError:
-        pass
+        return "corrupt"  # cannot prove closed -> fail closed (rules carry)
 
 
 def _circuit_notify(root: Path, ts: int, dec: dict) -> None:
-    """One pending notice per trip (surfaces in briefing/heartbeat)."""
+    """One pending notice per trip (surfaces in briefing/heartbeat).
+    M-30: appended under the shared pending flock (_pending_append)."""
     try:
-        pending_path = root / "state" / "pending-approvals.json"
-        pending = _read_json_array(pending_path)
-        pending.append({
+        _pending_append(root, {
             "id": f"circuit-{ts}", "ts": ts, "route": "circuit-breaker",
             "title": "AI decider paused (repeated failures)",
             "body": (f"{dec.get('failures', 0)} consecutive tier failures "
@@ -538,7 +583,6 @@ def _circuit_notify(root: Path, ts: int, dec: dict) -> None:
             "urgency": "normal", "verdict": "PASS",
             "reason": "circuit-trip",
         })
-        _atomic_write_json(pending_path, pending)
     except OSError:
         pass
 
@@ -632,11 +676,14 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
     title = str(payload.get("title") or "")
     body = str(payload.get("body") or "")
     ts = int(now())
-    _paused_until = int(_circuit_decider(_circuit_load(root)).get("paused_until", 0))
-    if _paused_until > ts:
+    # M-30: flocked open-check (also performs elapsed-cooldown resume).
+    circuit = _circuit_is_open(root, ts)
+    if circuit == "open":
         return {"outcome": None, "detail": "circuit_open", "attempts": 0}
-    if _paused_until:
-        _circuit_resume(root, ts)
+    if circuit == "corrupt":
+        _append_audit(root, {"ts": ts, "route": "circuit-breaker",
+                             "event": "corrupt_state"})
+        return {"outcome": None, "detail": "circuit_corrupt", "attempts": 0}
     budget = _budget_state(root, now)
     limit = int(tier.get("daily_limit", 0))
     if budget["calls"] >= limit:
@@ -996,14 +1043,13 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     # after pending succeeds. A failed pending write must NOT poison
     # dedupe (retry stays possible) and must never crash the verdict.
     pending_path = root / "state" / "pending-approvals.json"
-    pending = _read_json_array(pending_path)
-    pending.append({
-        "id": occurrence_digest[:12], "ts": ts, "route": route, "title": title,
-        "body": body[:2000], "urgency": urgency,
-        "verdict": pending_verdict, "reason": pending_reason,
-    })
     try:
-        _atomic_write_json(pending_path, pending)
+        # M-30: flocked append shared with the circuit-trip notice.
+        _pending_append(root, {
+            "id": occurrence_digest[:12], "ts": ts, "route": route, "title": title,
+            "body": body[:2000], "urgency": urgency,
+            "verdict": pending_verdict, "reason": pending_reason,
+        })
     except OSError as exc:
         result["state_error"] = f"pending:{type(exc).__name__}"
         _audit({"ts": ts, **result})
