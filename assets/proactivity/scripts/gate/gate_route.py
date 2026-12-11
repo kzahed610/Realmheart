@@ -65,6 +65,15 @@ Context (metadata only): {context_snapshot}
 Route: {route}
 Payload: {title} :: {body}"""
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import friction as _friction_mod
+    import reports as _reports_mod
+except Exception:  # friction is an enhancement, never a gate dependency
+    _friction_mod = None
+    _reports_mod = None
+
+
 DECIDE_DEFAULTS = {
     "enabled": False,
     "model": "gemini-3.5-flash-lite",
@@ -96,6 +105,7 @@ def load_rules(root: Path) -> dict:
         "never_drop_patterns": list(DEFAULT_NEVER_DROP),
         "decision_tier": dict(DECIDE_DEFAULTS),
         "interrupt_budget": {"max_cards_per_day": 10},
+        "friction": {"decay_ratio": 0.8, "decay_min_shown": 5},
     }
     cfg = root / "config" / "gate-rules.yaml"
     if not cfg.is_file():
@@ -127,6 +137,18 @@ def load_rules(root: Path) -> dict:
                     except ValueError:
                         pass
                 continue
+            if raw.startswith((" ", "\t")) and section == "friction":
+                if key == "decay_ratio":
+                    try:
+                        rules["friction"]["decay_ratio"] = float(value)
+                    except ValueError:
+                        pass
+                elif key == "decay_min_shown":
+                    try:
+                        rules["friction"]["decay_min_shown"] = max(1, int(value))
+                    except ValueError:
+                        pass
+                continue
             if raw.startswith((" ", "\t")) and section == "decision_tier":
                 tier = rules["decision_tier"]
                 if key == "enabled":
@@ -140,7 +162,7 @@ def load_rules(root: Path) -> dict:
                 elif key in ("model", "api_key_env") and value:
                     tier[key] = value
                 continue
-            section = key if key in ("decision_tier", "interrupt_budget") else None
+            section = key if key in ("decision_tier", "interrupt_budget", "friction") else None
             if key == "dedupe_hours":
                 try:
                     rules["dedupe_hours"] = max(0, int(value))
@@ -818,6 +840,21 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         else:
             result["decider_error"] = dec["detail"]
 
+    # Friction decay (slice 14): repeatedly-dismissed routes sink
+    # to the reports feed instead of interrupting. Computed from
+    # prior ledger entries (current event not yet appended).
+    friction_decayed = False
+    friction_stats = {}
+    if _friction_mod is not None:
+        try:
+            _ratio, _min_shown = _friction_mod.friction_params(rules)
+            friction_stats = _friction_mod.route_stats(
+                ledger, rejected, _ratio, _min_shown).get(route, {})
+            friction_decayed = bool(friction_stats.get("decayed")) \
+                and route not in _friction_mod.EXEMPT_ROUTES
+        except Exception:
+            friction_decayed = False
+
     # PASS side-effect order (round-33): pending FIRST, ledger only
     # after pending succeeds. A failed pending write must NOT poison
     # dedupe (retry stays possible) and must never crash the verdict.
@@ -850,7 +887,21 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         footer += f" · {pending_reason}"
     summary = f"{summary} — {footer}"
     max_cards = int(rules.get("interrupt_budget", {}).get("max_cards_per_day", 10))
-    if _card_budget_used(root, now) >= max_cards:
+    if friction_decayed:
+        result["card"] = "skipped:friction-decay"
+        if _reports_mod is not None:
+            try:
+                _reports_mod.append_report(
+                    root, "friction",
+                    f"Decayed to reports: {route}",
+                    f"shown={friction_stats.get('shown')} "
+                    f"dismissed={friction_stats.get('dismissed')} "
+                    f"ratio={friction_stats.get('ratio')}",
+                    ref={"route": route, "pending_id": occurrence_digest[:12]},
+                    now=now)
+            except Exception:
+                pass
+    elif _card_budget_used(root, now) >= max_cards:
         result["card"] = "skipped:budget"
     else:
         result["card"] = deliver_card(f"gate-{occurrence_digest[:12]}", summary[:300], urgency)

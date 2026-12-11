@@ -93,12 +93,17 @@ def assemble_envelope(root: Path, now) -> dict:
     workspace_raw = context.get("workspace")
     workspace = workspace_raw if isinstance(workspace_raw, (str, int)) else None
     schedule_text = ""
+    schedule_age_days = None
     hyp = root / "state" / "schedule-hypothesis.md"
     if hyp.is_file():
         try:
             schedule_text = hyp.read_text(encoding="utf-8")[:1200]
+            schedule_age_days = max(0, int((ts - hyp.stat().st_mtime) // 86400))
         except OSError:
             pass
+    # Confidence decay (slice 14): stale hypotheses surface for
+    # confirm/correct instead of silently rotting (SS12).
+    schedule_stale = schedule_age_days is not None and schedule_age_days >= 14
     pending_titles = [str(p.get("title", ""))[:80] for p in pending[-5:] if isinstance(p, dict)]
     return {
         "ts": ts,
@@ -109,6 +114,8 @@ def assemble_envelope(root: Path, now) -> dict:
         "last_workspace": workspace,
         "last_focused_class": focused.get("class"),
         "schedule_excerpt": schedule_text,
+        "schedule_age_days": schedule_age_days,
+        "schedule_stale": schedule_stale,
     }
 
 
@@ -124,6 +131,9 @@ def envelope_card_text(env: dict) -> str:
     if env["audit_verdicts_recent"]:
         parts.append("recent gate verdicts: " + ", ".join(
             f"{k}×{v}" for k, v in sorted(env["audit_verdicts_recent"].items())))
+    if env.get("schedule_stale"):
+        parts.insert(1 if parts else 0,
+                     f"schedule hypothesis stale ({env.get('schedule_age_days')}d old) — confirm/correct")
     if env.get("last_workspace") is not None:
         parts.append(f"last session on workspace {env['last_workspace']}"
                      + (f" ({env['last_focused_class']})" if env.get("last_focused_class") else ""))
