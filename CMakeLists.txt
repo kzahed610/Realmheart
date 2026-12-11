@@ -341,7 +341,6 @@ add_library(realmheart_ui STATIC
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
     src/screenshot/WaylandScreencopy.cpp
-    src/screenshot/OcrEngine.cpp
     src/ui/NotesGeometry.cpp
     src/ui/NotesOverlay.cpp
     src/ui/components/LabelWidget.cpp

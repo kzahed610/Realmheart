@@ -1146,15 +1146,3 @@ component_id = "hermes-companion"
 [capabilities.probe]
 kind = "executable"
 executable = "hermes"
-
-[[capabilities]]
-id = "runtime.tesseract.companion"
-dependency_id = "dep.runtime.tesseract"
-display_name = "Tesseract OCR engine (companion capture)"
-requirement = "component"
-lifecycle = ["runtime"]
-component_id = "hermes-companion"
-[capabilities.probe]
-kind = "executable"
-executable = "tesseract"
-version_argv = ["--version"]

@@ -283,7 +283,7 @@ name = "Hermes Companion Widget"
 component_version = "release"
 category = "optional"
 stage = "integration"
-description = "Desktop companion surface for a locally installed Hermes Agent: pinned-session bridge, voice (wake/STT/TTS), capture gate with OCR, proactive cards and panels. Requires the Hermes binary and a running gateway; plugin auto-setup runs at install time when Hermes is present and is skipped honestly when it is not."
+description = "Desktop companion surface for a locally installed Hermes Agent: pinned-session bridge, voice (wake/STT/TTS), user-initiated screen capture and annotation (no OCR gate by design), proactive cards and panels. Requires the Hermes binary and a running gateway; plugin auto-setup runs at install time when Hermes is present and is skipped honestly when it is not."
 requires_installer_binding = true
 [[components.realmheart_dependencies]]
 id = "realmheart-core"
