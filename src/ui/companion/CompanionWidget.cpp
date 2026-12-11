@@ -749,9 +749,13 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Cancel, effect.token, "", false});
                 break;
             case EffectKind::DeleteTurn:
-                // Session rewind for the quiet cancellation race lands with
-                // the Phase 5 handshake completion.
-                set_subtitle("Turn removal arrives with quiet-mode wiring");
+                // M-01: the worker rewinds the bound session past the
+                // cancelled hidden turn (session.mutate rewind) once the
+                // prompt.cancel admission settles. The visible surface
+                // never shows the turn either way.
+                set_subtitle("Cancelling that reply…");
+                enqueue_bridge_command(
+                    BridgeCommand{BridgeCommand::Kind::Rewind, effect.token, "", false});
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -3047,6 +3051,10 @@ void CompanionController::bridge_worker_loop() {
     }
     const bool pinned = !config.pin_path.empty();
     std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
+    // M-01: core token -> submitted text for hidden turns that were
+    // actually admitted, so a later DeleteTurn can resolve its rewind
+    // target by exact text. Bounded: consumed by Rewind, evicted oldest.
+    std::map<std::string, std::string> hidden_submit_texts;
     std::map<std::string, std::vector<std::string>> flight_paths; // token -> capture files
     const auto unlink_flight_paths = [&](const std::string& token) {
         const auto it = flight_paths.find(token);
@@ -3221,6 +3229,12 @@ void CompanionController::bridge_worker_loop() {
                         if (!outcome.settled_during_submit) {
                             admissions[command.core_token] = outcome.admission_id;
                         }
+                        if (command.hidden) {
+                            if (hidden_submit_texts.size() >= 8) {
+                                hidden_submit_texts.erase(hidden_submit_texts.begin());
+                            }
+                            hidden_submit_texts[command.core_token] = command.text;
+                        }
                         if (!command.hidden) {
                             first_submit = false;
                         }
@@ -3232,6 +3246,34 @@ void CompanionController::bridge_worker_loop() {
                         std::string cancel_error;
                         bridge.cancel_prompt(it->second, cancel_error);
                         // Map entry drops when the terminal completion marshals through.
+                    }
+                    break;
+                }
+                case BridgeCommand::Kind::Rewind: {
+                    // M-01 (§6.3 step 5): remove the cancelled hidden turn
+                    // from session data. Cancel arrives first (FIFO), so
+                    // wait briefly for its admission to settle — rewind
+                    // needs an idle session — then mutate. Failure is
+                    // logged honestly; the turn still never surfaces.
+                    const auto text_it = hidden_submit_texts.find(command.core_token);
+                    if (text_it == hidden_submit_texts.end()) {
+                        break;
+                    }
+                    const std::string hidden_text = text_it->second;
+                    hidden_submit_texts.erase(text_it);
+                    const auto wait_deadline = std::chrono::steady_clock::now() +
+                                               std::chrono::seconds(2);
+                    while (admissions.count(command.core_token) > 0 &&
+                           std::chrono::steady_clock::now() < wait_deadline &&
+                           !bridge_stop_) {
+                        bridge.pump(50);
+                    }
+                    if (bound) {
+                        std::string rewind_error;
+                        if (!bridge.rewind_turn(hidden_text, rewind_error)) {
+                            g_warning("companion: session rewind failed: %s",
+                                      rewind_error.c_str());
+                        }
                     }
                     break;
                 }

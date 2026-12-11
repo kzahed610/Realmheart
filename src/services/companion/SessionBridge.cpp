@@ -1193,6 +1193,112 @@ bool SessionBridge::delete_session_id(const std::string& id, long long revision,
     return result.has_value();
 }
 
+bool SessionBridge::rewind_turn(const std::string& user_text, std::string& error) {
+    CallGuard guard(this);
+    if (!connected() || session_id_.empty()) {
+        error = "no bound session";
+        return false;
+    }
+    if (user_text.empty()) {
+        error = "rewind needs the hidden turn text";
+        return false;
+    }
+    // Fresh history: resolve the target row by exact text. Display
+    // history may exclude hidden rows entirely — then there is no safe
+    // target and we refuse below without mutating anything.
+    JsonValue::Object resume_params;
+    resume_params.emplace_back("session_id", JsonValue(session_id_));
+    const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error);
+    if (!resumed.has_value()) {
+        error = "rewind aborted: history refresh failed: " + error;
+        last_error_ = error;
+        return false;
+    }
+    if (json_string_field(*resumed, "session_id") != session_id_) {
+        error = "rewind aborted: resume returned a different session";
+        last_error_ = error;
+        return false;
+    }
+    const auto row_text = [](const JsonValue& m) {
+        std::string text = json_string_field(m, "text");
+        if (!text.empty()) {
+            return text;
+        }
+        const JsonValue* content = m.find("content");
+        if (content == nullptr) {
+            return std::string{};
+        }
+        if (content->is_string()) {
+            return content->as_string();
+        }
+        if (content->is_array()) {
+            for (const JsonValue& part : *content->as_array()) {
+                if (part.is_string()) {
+                    text += part.as_string();
+                } else if (part.is_object()) {
+                    const std::string ptype = json_string_field(part, "type");
+                    if (ptype == "text" || ptype.empty()) {
+                        text += json_string_field(part, "text");
+                    }
+                }
+            }
+        }
+        return text;
+    };
+    long long target_id = 0;
+    if (const JsonValue* messages = resumed->find("messages");
+        messages != nullptr && messages->is_array()) {
+        for (const JsonValue& m : *messages->as_array()) {
+            if (!m.is_object() || json_string_field(m, "role") != "user" ||
+                row_text(m) != user_text) {
+                continue;
+            }
+            const JsonValue* row_id = m.find("row_id");
+            if (row_id == nullptr) {
+                row_id = m.find("_row_id");
+            }
+            if (row_id != nullptr && row_id->is_number() && row_id->as_int() > 0) {
+                target_id = row_id->as_int(); // last match wins: newest identical row
+            }
+        }
+    }
+    if (target_id <= 0) {
+        error = "rewind target not resolvable in history; transcript left untouched";
+        last_error_ = error;
+        return false;
+    }
+    const JsonValue* rev = resumed->find("revision");
+    const JsonValue* gen = resumed->find("execution_generation");
+    if (rev == nullptr || gen == nullptr || !rev->is_number() || !gen->is_number()) {
+        error = "rewind aborted: resume returned no revision fences";
+        last_error_ = error;
+        return false;
+    }
+    JsonValue::Object payload;
+    payload.emplace_back("target_message_id", JsonValue(target_id));
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    params.emplace_back("request_id", JsonValue(unique_request_id("companion-rewind-")));
+    params.emplace_back("expected_revision", JsonValue(rev->as_int(session_revision_)));
+    params.emplace_back("expected_generation", JsonValue(gen->as_int(session_generation_)));
+    params.emplace_back("operation", JsonValue("rewind"));
+    params.emplace_back("payload", JsonValue(std::move(payload)));
+    const auto result = rpc_call("session.mutate", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        last_error_ = error;
+        return false;
+    }
+    if (const JsonValue* new_rev = result->find("revision");
+        new_rev != nullptr && new_rev->is_number()) {
+        session_revision_ = new_rev->as_int(session_revision_);
+    }
+    if (const JsonValue* new_gen = result->find("execution_generation");
+        new_gen != nullptr && new_gen->is_number()) {
+        session_generation_ = new_gen->as_int(session_generation_);
+    }
+    return true;
+}
+
 void SessionBridge::interrupt() {
     interrupt_requested_.store(true);
     std::lock_guard<std::mutex> lock(transport_mutex_);

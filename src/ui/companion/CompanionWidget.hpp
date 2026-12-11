@@ -72,6 +72,7 @@ private:
         enum class Kind {
             Submit,
             Cancel,
+            Rewind,
             NewSession,
         };
         Kind kind = Kind::Submit;

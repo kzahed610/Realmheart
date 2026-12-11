@@ -96,6 +96,12 @@ public:
     // its fences via resume, then mutates. Does not touch bound-session state.
     bool delete_session_id(const std::string& id, long long revision, long long generation,
                            std::string& error);
+    // Quiet cancellation race (§6.3 step 5, M-01): rewind the bound
+    // session to just before the hidden user row carrying `user_text`.
+    // Resolves the row by exact text in a fresh resume history and only
+    // mutates on a match with a row_id — otherwise refuses and leaves
+    // the transcript untouched (honest failure, never a guessed target).
+    bool rewind_turn(const std::string& user_text, std::string& error);
     // Close the transport from another thread (bounded join on shutdown):
     // blocked reads/writes wake with errors instead of parking forever.
     void interrupt();

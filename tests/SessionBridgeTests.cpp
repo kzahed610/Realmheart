@@ -206,6 +206,7 @@ public:
     bool omit_accept_on_handshake = false;
     bool omit_create_fences = false;
     bool fail_resume = false;
+    bool resume_row_ids = false; // M-01: resume rows carry row_id + hidden text
     std::string cancel_status = "started";
     std::string selected_subprotocol = "hermes-gateway-v1";
     int submit_count = 0;
@@ -383,6 +384,25 @@ private:
             if (resume_omit_fences) {
                 respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
                                        {"running", JsonValue(false)}}));
+                return;
+            }
+            if (resume_row_ids) {
+                // M-01 rewind fixture: display rows with durable ids,
+                // including the hidden turn row rewind must resolve.
+                respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
+                                       {"revision", JsonValue(9)},
+                                       {"execution_generation", JsonValue(4)},
+                                       {"running", JsonValue(false)},
+                                       {"messages", JsonValue(JsonValue::Array{
+                                           object_of({{"role", JsonValue("user")},
+                                                      {"text", JsonValue("earlier q")},
+                                                      {"row_id", JsonValue(40)}}),
+                                           object_of({{"role", JsonValue("user")},
+                                                      {"text", JsonValue("hidden turn text")},
+                                                      {"row_id", JsonValue(42)}}),
+                                           object_of({{"role", JsonValue("assistant")},
+                                                      {"text", JsonValue("partial reply")},
+                                                      {"row_id", JsonValue(43)}})})}}));
                 return;
             }
             respond(id, object_of({{"session_id", JsonValue("local-fake-session-1")},
@@ -1049,6 +1069,38 @@ void test_delete_guards() {
             "no mutate sent after fence-less resume");
 }
 
+void test_rewind_turn() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind: " + error);
+
+    // No row_id-bearing match yet (default resume shape): refuse honestly,
+    // and crucially send NO mutate.
+    require(!rig.bridge.rewind_turn("hidden turn text", error),
+            "rewind refuses when target is not resolvable");
+    require(error.find("not resolvable") != std::string::npos,
+            "rewind refusal is honest: " + error);
+    require(!rig.gateway->find("session.mutate").has_value(),
+            "no mutate sent for unresolvable rewind");
+
+    // With row_id-bearing history: exact-text match resolves to row 42.
+    rig.gateway->resume_row_ids = true;
+    require(rig.bridge.rewind_turn("hidden turn text", error),
+            "rewind accepted: " + error);
+    const auto mutate = rig.gateway->find("session.mutate");
+    require(mutate.has_value() && mutate->params.find("operation") != nullptr &&
+                mutate->params.find("operation")->as_string() == "rewind",
+            "rewind sends session.mutate rewind");
+    const JsonValue* payload = mutate.has_value() ? mutate->params.find("payload") : nullptr;
+    require(payload != nullptr && payload->find("target_message_id") != nullptr &&
+                payload->find("target_message_id")->as_int() == 42,
+            "rewind targets the matched hidden row (42)");
+    require(mutate.has_value() && mutate->params.find("expected_revision") != nullptr &&
+                mutate->params.find("expected_revision")->as_int() == 9,
+            "rewind fences refreshed via resume (9)");
+}
+
 void test_slow_drip_write_deadline() {
     int fds[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair created");
@@ -1240,6 +1292,7 @@ int main() {
     test_complete_before_submit_response();
     test_loopback_strictness();
     test_delete_guards();
+    test_rewind_turn();
     test_slow_drip_write_deadline();
     test_admission_tombstone_window();
     test_cancel_unknown_synthesizes();
