@@ -28,3 +28,5 @@ decision_tier:
   daily_limit: 20
   max_retries: 5
   escalate_daily_limit: 6
+  circuit_threshold: 5
+  circuit_cooldown_hours: 24

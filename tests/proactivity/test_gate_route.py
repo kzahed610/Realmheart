@@ -14,6 +14,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -63,7 +64,11 @@ class GateTests(unittest.TestCase):
             root = Path(temp)
             write_rules(root, DEFAULT_RULES)
             payload = {"route": "backup-sync", "title": "Backup FAILED on /home", "body": "rsync exit 23"}
-            r = gate.process(payload, root, now=lambda: 1_700_000_000)
+            # Stub the widget socket: a live widget must not make
+            # this test environment-dependent (post-restart flake).
+            with mock.patch.object(gate, "deliver_card",
+                                   return_value="unreachable:FileNotFoundError"):
+                r = gate.process(payload, root, now=lambda: 1_700_000_000)
             self.assertEqual(r["verdict"], "PASS")
             self.assertTrue(r["card"].startswith("unreachable:"))  # no widget in tests
             pending = json.loads((root / "state" / "pending-approvals.json").read_text())
@@ -266,6 +271,18 @@ TIER_RULES = DEFAULT_RULES + (
 )
 
 
+CIRCUIT_RULES = DEFAULT_RULES + (
+    "decision_tier:\n"
+    "  enabled: true\n"
+    "  model: test-model\n"
+    "  api_key_env: GATE_TEST_KEY\n"
+    "  daily_limit: 100\n"
+    "  max_retries: 0\n"
+    "  circuit_threshold: 5\n"
+    "  circuit_cooldown_hours: 24\n"
+)
+
+
 def fake_transport(script):
     """script: list of (status, reply). Returns (fn, calls list)."""
     calls = []
@@ -366,6 +383,62 @@ class DeciderTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             notes = (root / "state/rate-limit-notes.jsonl").read_text()
             self.assertIn('"status": 429', notes)
+
+    def test_circuit_trips_after_threshold_and_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root, CIRCUIT_RULES)
+            fn, calls = fake_transport([(503, "")])
+            results = []
+            for i in range(5):
+                results.append(gate.process(
+                    {"route": "manual-test", "title": f"Fail event {i}", "body": ""},
+                    root, now=lambda: 1_700_000_000 + i * 10, transport=fn,
+                    sleep_fn=lambda s: None, env_file=env))
+            # 5 events x (1 try + max_retries=0 in TIER_RULES?) -> each consult failed once
+            tripped_state = json.loads(
+                (root / "state/tier-circuit.json").read_text())
+            self.assertGreater(tripped_state["decider"]["paused_until"], 0)
+            pending = json.loads((root / "state/pending-approvals.json").read_text())
+            trips = [e for e in pending if e.get("route") == "circuit-breaker"]
+            self.assertEqual(len(trips), 1)
+            calls_before = len(calls)
+            r = gate.process({"route": "manual-test", "title": "During pause", "body": ""},
+                             root, now=lambda: 1_700_000_100, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r.get("decider_error"), "circuit_open")
+            self.assertEqual(len(calls), calls_before)  # zero calls while open
+            # after cooldown (24h): consults resume; success resets
+            fn_ok, _ = fake_transport(
+                [(200, "VERDICT: INBOX\nREASON: back\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "After cooldown", "body": ""},
+                             root, now=lambda: 1_700_000_000 + 25 * 3600,
+                             transport=fn_ok, sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r.get("model_verdict"), "INBOX")
+            state = json.loads((root / "state/tier-circuit.json").read_text())
+            self.assertEqual(state["decider"]["failures"], 0)
+            self.assertEqual(state["decider"]["paused_until"], 0)
+
+    def test_circuit_success_resets_streak(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root, CIRCUIT_RULES)
+
+            def run(i, script):
+                fn, _ = fake_transport(script)
+                return gate.process(
+                    {"route": "manual-test", "title": f"Streak {i}", "body": ""},
+                    root, now=lambda: 1_700_000_000 + i * 10, transport=fn,
+                    sleep_fn=lambda s: None, env_file=env)
+
+            for i in range(4):
+                run(i, [(503, "")])
+            run(10, [(200, "VERDICT: INBOX\nREASON: ok\nCONFIDENCE: 0.9")])
+            for i in range(4):
+                run(20 + i, [(503, "")])
+            state = json.loads((root / "state/tier-circuit.json").read_text())
+            self.assertEqual(state["decider"]["paused_until"], 0)
+            self.assertEqual(state["decider"]["failures"], 4)
 
     def test_budget_cap_blocks_tier(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

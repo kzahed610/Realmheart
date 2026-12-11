@@ -72,6 +72,8 @@ DECIDE_DEFAULTS = {
     "daily_limit": 20,
     "max_retries": 5,
     "escalate_daily_limit": 6,
+    "circuit_threshold": 5,
+    "circuit_cooldown_hours": 24,
 }
 RETRYABLE_STATUSES = {500, 502, 503, 504}
 LOW_CONFIDENCE = 0.4
@@ -129,7 +131,8 @@ def load_rules(root: Path) -> dict:
                 tier = rules["decision_tier"]
                 if key == "enabled":
                     tier["enabled"] = value.lower() in ("true", "yes", "on")
-                elif key in ("daily_limit", "max_retries", "escalate_daily_limit"):
+                elif key in ("daily_limit", "max_retries", "escalate_daily_limit",
+                             "circuit_threshold", "circuit_cooldown_hours"):
                     try:
                         tier[key] = max(0, int(value))
                     except ValueError:
@@ -367,6 +370,124 @@ def parse_verdict(reply: str) -> tuple[str, float]:
     return verdict, confidence
 
 
+
+
+# -- Circuit breaker (slice 12, SS11): N consecutive tier failures
+# auto-pause the decider for a cooldown instead of hammering a
+# dead endpoint. Rules verdict still carries every event.
+def _circuit_load(root: Path) -> dict:
+    try:
+        data = json.loads(
+            (root / "state" / "tier-circuit.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _circuit_decider(state: dict) -> dict:
+    dec = state.get("decider")
+    if not isinstance(dec, dict):
+        dec = {"failures": 0, "paused_until": 0}
+        state["decider"] = dec
+    return dec
+
+
+def _circuit_save_locked(root: Path, state: dict) -> None:
+    path = root / "state" / "tier-circuit.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _circuit_record_failure(root: Path, ts: int, threshold: int,
+                            cooldown_hours: int, detail: str) -> bool:
+    """Returns True exactly when this failure trips the breaker."""
+    import fcntl as _fcntl
+
+    lock_path = root / "state" / "tier-circuit.json.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            state = _circuit_load(root)
+            dec = _circuit_decider(state)
+            dec["failures"] = int(dec.get("failures", 0)) + 1
+            dec["last_failure_ts"] = ts
+            dec["last_error"] = detail[:120]
+            tripped = False
+            if dec["failures"] >= max(1, threshold) and int(dec.get("paused_until", 0)) <= ts:
+                dec["paused_until"] = ts + max(0, cooldown_hours) * 3600
+                tripped = True
+            _circuit_save_locked(root, state)
+    except OSError:
+        return False
+    if tripped:
+        _append_audit(root, {"ts": ts, "route": "circuit-breaker",
+                             "event": "trip", "failures": dec["failures"],
+                             "paused_until": dec["paused_until"],
+                             "error": detail[:120]})
+        _circuit_notify(root, ts, dec)
+    return tripped
+
+
+def _circuit_record_success(root: Path) -> None:
+    import fcntl as _fcntl
+
+    lock_path = root / "state" / "tier-circuit.json.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            state = _circuit_load(root)
+            dec = _circuit_decider(state)
+            if int(dec.get("failures", 0)) > 0:
+                dec["failures"] = 0
+                _circuit_save_locked(root, state)
+    except OSError:
+        pass
+
+
+def _circuit_resume(root: Path, ts: int) -> None:
+    """Cooldown elapsed: clear pause + streak under flock, audit once."""
+    import fcntl as _fcntl
+
+    lock_path = root / "state" / "tier-circuit.json.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            state = _circuit_load(root)
+            dec = _circuit_decider(state)
+            if int(dec.get("paused_until", 0)) > 0 and int(dec.get("paused_until", 0)) <= ts:
+                dec["paused_until"] = 0
+                dec["failures"] = 0
+                _circuit_save_locked(root, state)
+                _append_audit(root, {"ts": ts, "route": "circuit-breaker",
+                                     "event": "resume"})
+    except OSError:
+        pass
+
+
+def _circuit_notify(root: Path, ts: int, dec: dict) -> None:
+    """One pending notice per trip (surfaces in briefing/heartbeat)."""
+    try:
+        pending_path = root / "state" / "pending-approvals.json"
+        pending = _read_json_array(pending_path)
+        pending.append({
+            "id": f"circuit-{ts}", "ts": ts, "route": "circuit-breaker",
+            "title": "AI decider paused (repeated failures)",
+            "body": (f"{dec.get('failures', 0)} consecutive tier failures "
+                     f"(last: {dec.get('last_error', '')}). Rules-only "
+                     f"gate carries events until auto-resume."),
+            "urgency": "normal", "verdict": "PASS",
+            "reason": "circuit-trip",
+        })
+        _atomic_write_json(pending_path, pending)
+    except OSError:
+        pass
+
+
 def consult_decider(payload: dict, root: Path, tier: dict, now,
                     transport=gemini_transport, sleep=time.sleep,
                     env_file: Path | None = None) -> dict:
@@ -378,6 +499,11 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
     title = str(payload.get("title") or "")
     body = str(payload.get("body") or "")
     ts = int(now())
+    _paused_until = int(_circuit_decider(_circuit_load(root)).get("paused_until", 0))
+    if _paused_until > ts:
+        return {"outcome": None, "detail": "circuit_open", "attempts": 0}
+    if _paused_until:
+        _circuit_resume(root, ts)
     budget = _budget_state(root, now)
     limit = int(tier.get("daily_limit", 0))
     if budget["calls"] >= limit:
@@ -398,6 +524,7 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
         status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"), api_key)
         if status == 200 and reply:
             verdict, confidence = parse_verdict(reply)
+            _circuit_record_success(root)
             return {"outcome": verdict, "detail": f"model:{confidence:.2f}", "attempts": attempts}
         if status == 429:
             _note_rate_limit(root, route, tier.get("model", ""), ts)
@@ -405,7 +532,11 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
         if status in RETRYABLE_STATUSES and attempts <= max_retries:
             sleep(min(2 ** (attempts - 1), 30))
             continue
-        return {"outcome": None, "detail": f"tier_unavailable:http_{status}", "attempts": attempts}
+        detail = f"tier_unavailable:http_{status}"
+        _circuit_record_failure(
+            root, ts, int(tier.get("circuit_threshold", 5)),
+            int(tier.get("circuit_cooldown_hours", 24)), detail)
+        return {"outcome": None, "detail": detail, "attempts": attempts}
 
 
 
