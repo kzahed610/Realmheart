@@ -252,7 +252,9 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
     }
     const std::filesystem::path runtime_dir = models_dir / "stt-runtime";
     const std::filesystem::path model_path =
-        model_dest_override.empty() ? models_dir / kSttModelName : model_dest_override;
+        model_dest_override.empty()
+            ? models_dir / kSttModelName
+            : std::filesystem::path(expand_home_path(model_dest_override.string()));
     std::string error;
 
     std::optional<std::filesystem::path> binary =
@@ -315,7 +317,9 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
 VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
     std::vector<std::filesystem::path> candidates;
     if (!config.local_model_path.empty()) {
-        candidates.emplace_back(config.local_model_path); // configured path is authoritative
+        // Configured path is authoritative; expand a leading ~/ the same
+        // way the template renderer and STT probe do (H-06).
+        candidates.emplace_back(expand_home_path(config.local_model_path));
     } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
         candidates.emplace_back(std::filesystem::path(home) /
                                 ".local/share/linnet-tts/hermes_adapter.py");

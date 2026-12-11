@@ -1,6 +1,7 @@
 #include "services/companion/VoiceSetup.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -142,6 +143,23 @@ int main() {
         require(!bad_result.ok &&
                     bad_result.error.find("linnet not found") != std::string::npos,
                 "linnet missing reported plainly");
+
+        // H-06 regression: the suggested default is a ~/ path; the probe
+        // must expand it against HOME instead of probing a literal
+        // CWD-relative "~/..." path that never exists.
+        const char* saved_home = std::getenv("HOME");
+        const std::string saved_home_value = saved_home != nullptr ? saved_home : "";
+        setenv("HOME", root.string().c_str(), 1);
+        VoiceEngineConfig tilde;
+        tilde.local_model_path = "~/linnet/hermes_adapter.py";
+        const auto tilde_result = probe_linnet_tts(tilde);
+        require(tilde_result.ok,
+                "linnet tilde-path probe ok: " + tilde_result.error);
+        if (saved_home != nullptr) {
+            setenv("HOME", saved_home_value.c_str(), 1);
+        } else {
+            unsetenv("HOME");
+        }
     }
     // setup_engine dispatch for tts uses probe.
     {
