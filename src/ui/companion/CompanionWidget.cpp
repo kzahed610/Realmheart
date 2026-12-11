@@ -560,11 +560,24 @@ void CompanionController::build_hotspot() {
     spec.keyboard_mode = LayerKeyboardMode::None;
     spec.anchor_top = true;
     spec.anchor_left = true;
-    spec.anchor_right = true;
     spec.exclusive_zone = 0;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(hotspot_window_), spec);
     gtk_window_set_default_size(GTK_WINDOW(hotspot_window_), 240, 8);
+    // Centre the fixed-width strip (same realised-margin trick as
+    // build_window): double-anchoring with a size request left the
+    // clickable edge pinned to the left corner (HCW trigger bug).
+    g_signal_connect(hotspot_window_, "realize", G_CALLBACK(+[](GtkWidget* widget, gpointer data) {
+                         auto* self = static_cast<CompanionController*>(data);
+                         if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
+                             GdkRectangle geometry{};
+                             gdk_monitor_get_geometry(monitor, &geometry);
+                             const int margin = std::max(0, (geometry.width - 240) / 2);
+                             gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
+                                                  static_cast<guint>(margin));
+                         }
+                     }),
+                     this);
 
     auto* button = gtk_button_new();
     gtk_widget_add_css_class(button, "realmheart-companion-hotspot");
@@ -2908,6 +2921,10 @@ void CompanionController::bridge_worker_loop() {
     services::companion::BridgeConfig config;
     config.attach_timeout_ms = 20000;
     config.rpc_timeout_ms = 10000;
+    // Pinned HOME session (survives restarts; visible in Desktop).
+    if (const char* state_dir = g_get_user_state_dir(); state_dir != nullptr) {
+        config.pin_path = std::string(state_dir) + "/realmheart/companion/session-pin.json";
+    }
     std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
     std::map<std::string, std::vector<std::string>> flight_paths; // token -> capture files
     const auto unlink_flight_paths = [&](const std::string& token) {

@@ -17,6 +17,8 @@ extern char** environ;
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <thread>
@@ -829,17 +831,147 @@ std::optional<JsonValue> SessionBridge::rpc_call(const std::string& method, Json
     return std::nullopt;
 }
 
+namespace {
+
+// Pinned-session record (session-pin.json): the HOME session survives
+// Realmheart restarts. Written on successful create/resume; bind tries
+// session.resume first and only creates when no usable pin exists.
+struct SessionPin {
+    std::string stored_id;
+    std::string live_id;
+    std::string title;
+    std::string profile;
+};
+
+SessionPin load_session_pin(const std::string& path) {
+    SessionPin pin;
+    if (path.empty()) {
+        return pin;
+    }
+    std::ifstream in(path);
+    if (!in) {
+        return pin;
+    }
+    const std::string text{std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>()};
+    const auto parsed = JsonValue::parse(text);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return pin;
+    }
+    pin.stored_id = json_string_field(*parsed, "session_id");
+    if (pin.stored_id.empty()) {
+        pin.stored_id = json_string_field(*parsed, "stored_session_id");
+    }
+    pin.live_id = json_string_field(*parsed, "live_session_id");
+    pin.title = json_string_field(*parsed, "title");
+    pin.profile = json_string_field(*parsed, "profile");
+    return pin;
+}
+
+void save_session_pin(const std::string& path, const SessionPin& pin) {
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path target(path);
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+    }
+    JsonValue::Object obj;
+    obj.emplace_back("session_id", JsonValue(pin.stored_id));
+    obj.emplace_back("live_session_id", JsonValue(pin.live_id));
+    obj.emplace_back("title", JsonValue(pin.title));
+    obj.emplace_back("profile", JsonValue(pin.profile));
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp);
+        if (!out) {
+            return;
+        }
+        out << JsonValue(std::move(obj)).dump() << '\n';
+    }
+    std::filesystem::rename(tmp, target, ec);
+}
+
+} // namespace
+
 bool SessionBridge::bind_session(std::string& error) {
     CallGuard guard(this);
     if (!connected()) {
         error = "not connected";
         return false;
     }
+    auto read_fences = [](const JsonValue& result, long long& revision,
+                          long long& generation) {
+        const JsonValue* rev = result.find("revision");
+        const JsonValue* gen = result.find("execution_generation");
+        if ((rev == nullptr || gen == nullptr)) {
+            if (const JsonValue* info = result.find("info");
+                info != nullptr && info->is_object()) {
+                if (rev == nullptr) {
+                    rev = info->find("revision");
+                }
+                if (gen == nullptr) {
+                    gen = info->find("execution_generation");
+                }
+            }
+        }
+        if (rev == nullptr || gen == nullptr || !rev->is_number() || !gen->is_number()) {
+            return false;
+        }
+        revision = rev->as_int(0);
+        generation = gen->as_int(0);
+        return true;
+    };
+    auto accept_bound = [this](const std::string& live_id, long long revision,
+                               long long generation) {
+        session_id_ = live_id;
+        session_revision_ = revision;
+        session_generation_ = generation;
+        outstanding_token_.clear();
+        outstanding_hidden_ = false;
+        outstanding_admission_.clear();
+    };
+
+    // Pinned-session fast path: resume the HOME session instead of
+    // minting a fresh one on every restart. Any failure (stale pin,
+    // missing fences, resume refused) falls through to create.
+    const SessionPin pin = load_session_pin(config_.pin_path);
+    if (!pin.stored_id.empty()) {
+        JsonValue::Object params;
+        params.emplace_back("session_id", JsonValue(pin.stored_id));
+        params.emplace_back("source", JsonValue("desktop"));
+        params.emplace_back("omit_messages", JsonValue(true));
+        if (!config_.profile.empty()) {
+            params.emplace_back("profile", JsonValue(config_.profile));
+        }
+        std::string resume_error;
+        if (const auto resumed =
+                rpc_call("session.resume", JsonValue(std::move(params)), resume_error);
+            resumed.has_value()) {
+            const std::string live_id = json_string_field(*resumed, "session_id");
+            long long revision = 0;
+            long long generation = 0;
+            if (!live_id.empty() && read_fences(*resumed, revision, generation)) {
+                accept_bound(live_id, revision, generation);
+                save_session_pin(config_.pin_path,
+                                 SessionPin{pin.stored_id, live_id,
+                                            config_.session_title, config_.profile});
+                return true;
+            }
+        }
+        error.clear();
+    }
+
     JsonValue::Object params;
     params.emplace_back("request_id", JsonValue(unique_request_id("companion-create-")));
     params.emplace_back("source", JsonValue("cli"));
     params.emplace_back("title", JsonValue(config_.session_title));
-    params.emplace_back("hidden", JsonValue(true));
+    if (!config_.profile.empty()) {
+        params.emplace_back("profile", JsonValue(config_.profile));
+    }
+    // No "hidden" param: the pinned session stays VISIBLE in Desktop
+    // (per-turn hidden display still hides individual turns).
     const auto result = rpc_call("session.create", JsonValue(std::move(params)), error);
     if (!result.has_value()) {
         return false;
@@ -850,20 +982,20 @@ bool SessionBridge::bind_session(std::string& error) {
         last_error_ = error;
         return false;
     }
-    const JsonValue* revision = result->find("revision");
-    const JsonValue* generation = result->find("execution_generation");
-    if (revision == nullptr || generation == nullptr || !revision->is_number() ||
-        !generation->is_number()) {
+    long long revision = 0;
+    long long generation = 0;
+    if (!read_fences(*result, revision, generation)) {
         error = "session.create returned no revision fences";
         last_error_ = error;
         return false;
     }
-    session_id_ = id;
-    session_revision_ = revision->as_int(0);
-    session_generation_ = generation->as_int(0);
-    outstanding_token_.clear();
-        outstanding_hidden_ = false;
-    outstanding_admission_.clear();
+    accept_bound(id, revision, generation);
+    std::string stored = json_string_field(*result, "stored_session_id");
+    if (stored.empty()) {
+        stored = id;
+    }
+    save_session_pin(config_.pin_path,
+                     SessionPin{stored, id, config_.session_title, config_.profile});
     return true;
 }
 

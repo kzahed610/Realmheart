@@ -33,7 +33,9 @@ using ByteStreamFactory =
 
 struct BridgeConfig {
     std::string hermes_binary; // empty = resolve "hermes" from PATH at connect time
-    std::string session_title = "Widget Companion";
+    std::string session_title = "HOME"; // pinned session name (visible in Desktop)
+    std::string profile;                // Hermes profile pin ("" = gateway default)
+    std::string pin_path;               // session-pin.json path; empty = pinning disabled
     int rpc_timeout_ms = 30000;
     // Measured `hermes gateway attach` wall time on the target laptop is
     // ~7-8s (Python CLI startup + discovery); keep generous headroom.

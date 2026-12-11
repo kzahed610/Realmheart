@@ -414,6 +414,7 @@ private:
 struct Rig {
     int bridge_fd = -1;
     int server_fd = -1;
+    std::string pin_path_;
     FakeGateway* gateway = nullptr;
     std::vector<BridgeEvent> events;
     SessionBridge bridge;
@@ -434,6 +435,10 @@ struct Rig {
         if (bridge_fd >= 0) {
             ::close(bridge_fd);
         }
+        if (!pin_path_.empty()) {
+            ::unlink(pin_path_.c_str());
+            ::unlink((pin_path_ + ".tmp").c_str());
+        }
     }
 
     BridgeConfig make_config() {
@@ -441,6 +446,11 @@ struct Rig {
         config.ws_url_override = "ws://127.0.0.1:9/api/ws";
         config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
         config.rpc_timeout_ms = 5000;
+        // Per-rig pin file so bind tests never touch the real state dir.
+        pin_path_ = "/tmp/realmheart-session-pin-test-" +
+                    std::to_string(static_cast<long long>(::getpid())) + "-" +
+                    std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ".json";
+        config.pin_path = pin_path_;
         config.transport_factory = [this](const std::string&, int, std::string&) {
             const int fd = bridge_fd;
             bridge_fd = -1;
@@ -462,6 +472,28 @@ struct Rig {
     }
 };
 
+void test_pinned_resume_skips_create() {
+    Rig rig;
+    // Pre-seed the pin the way a previous widget run would have.
+    {
+        std::ofstream out(rig.pin_path_);
+        out << "{\"session_id\":\"stored-home-1\",\"live_session_id\":\"old-live\","
+               "\"title\":\"HOME\",\"profile\":\"\"}\n";
+    }
+    std::string error;
+    require(rig.bridge.connect(error), "connect: " + error);
+    require(rig.bridge.bind_session(error), "bind via pin resume: " + error);
+    require(rig.bridge.session_id() == "local-fake-session-1", "resumed live id bound");
+    require(rig.bridge.session_revision() == 7, "resume fences adopted");
+    require(rig.gateway->find("session.resume").has_value(), "session.resume called");
+    require(!rig.gateway->find("session.create").has_value(), "no fresh session created");
+    // Pin rewritten with the new live id.
+    std::ifstream in(rig.pin_path_);
+    const std::string text{std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>()};
+    require(text.find("local-fake-session-1") != std::string::npos, "pin updated with live id");
+}
+
 void test_connect_and_bind() {
     Rig rig;
     std::string error;
@@ -471,12 +503,11 @@ void test_connect_and_bind() {
     require(rig.bridge.session_id() == "local-fake-session-1", "session id stored");
     const auto create = rig.gateway->find("session.create");
     require(create.has_value(), "session.create recorded");
-    require(create.has_value() && create->params.find("hidden") != nullptr &&
-                create->params.find("hidden")->as_bool(),
-            "session created hidden");
+    require(create.has_value() && create->params.find("hidden") == nullptr,
+            "session created visible (no hidden param)");
     require(create.has_value() && create->params.find("title") != nullptr &&
-                create->params.find("title")->as_string() == "Widget Companion",
-            "session titled Widget Companion");
+                create->params.find("title")->as_string() == "HOME",
+            "session titled HOME");
 }
 
 void test_submit_stream_and_complete() {
@@ -1146,6 +1177,7 @@ void test_attach_interrupt_fast() {
 
 int main() {
     std::signal(SIGPIPE, SIG_IGN); // socketpair teardowns race the fake gateway thread
+    test_pinned_resume_skips_create();
     test_connect_and_bind();
     test_submit_stream_and_complete();
     test_hidden_submit_shape();
