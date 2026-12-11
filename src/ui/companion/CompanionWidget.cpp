@@ -148,12 +148,34 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     return ok;
 }
 
-[[nodiscard]] std::string voice_temp_wav_path(const char* kind) {
-    static std::atomic<std::uint64_t> counter{0};
-    const std::uint64_t n = counter.fetch_add(1);
-    return std::string(g_get_tmp_dir()) + "/realmheart-companion-" + kind + "-" +
-           std::to_string(static_cast<long long>(::getpid())) + "-" +
-           std::to_string(n) + ".wav";
+// M-19: voice wavs carry the user's microphone audio / spoken replies.
+// Create them 0600 inside a private 0700 per-process temp dir instead
+// of predictable world-readable /tmp names (counter restarted per
+// process, fopen followed symlinks). "" on failure — callers treat it
+// as a write/engine failure, never fall back to a guessable path.
+[[nodiscard]] std::string voice_temp_wav_create(const char* kind) {
+    const std::string dir = std::string(g_get_tmp_dir()) +
+                            "/realmheart-companion-" +
+                            std::to_string(static_cast<long long>(::getpid()));
+    struct stat st {};
+    if (::lstat(dir.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+            return {};
+        }
+    } else if (g_mkdir_with_parents(dir.c_str(), 0700) != 0) {
+        return {};
+    }
+    std::string tmpl = dir + "/" + kind + "-XXXXXX";
+    const int fd = g_mkstemp(tmpl.data());
+    if (fd < 0) {
+        return {};
+    }
+    ::close(fd);
+    const std::string wav_path = tmpl + ".wav";
+    if (::rename(tmpl.c_str(), wav_path.c_str()) != 0) {
+        return tmpl; // 0600 either way; extension is cosmetic to engines
+    }
+    return wav_path;
 }
 
 [[nodiscard]] bool first_word_is(std::string_view text, std::string_view word) {
@@ -2357,7 +2379,7 @@ void CompanionController::pump_stt_queue() {
         result.final_job = job.final_job;
         result.barge = job.barge;
         result.stt_generation = job.stt_generation;
-        const std::string wav_path = voice_temp_wav_path("stt");
+        const std::string wav_path = voice_temp_wav_create("stt");
         if (!write_wav16k(wav_path, job.pcm)) {
             result.text = "cannot write temp wav for STT";
         } else {
@@ -2543,7 +2565,7 @@ void CompanionController::start_tts_playback(const std::string& text) {
             if (session->cancelled.load()) {
                 break;
             }
-            const std::string wav_path = voice_temp_wav_path("tts");
+            const std::string wav_path = voice_temp_wav_create("tts");
             const EngineResult synthesized =
                 engine->synthesize(session->chunks[i], wav_path);
             VoiceResult result;
