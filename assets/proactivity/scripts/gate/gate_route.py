@@ -371,24 +371,80 @@ def _quiet_active(root: Path, now) -> bool:
     return isinstance(quiet, dict) and quiet.get("active") is True
 
 
-def _budget_state(root: Path, now) -> dict:
-    path = root / "state" / "decision-budget.json"
-    today = time.strftime("%Y-%m-%d", time.gmtime(now()))
+def _pacific_today(now) -> str:
+    """Decider/escalate budget reset zone (M-25, §11): Pacific midnight
+    aligns with Google quota resets. Falls back to UTC if tzdata is
+    unavailable (still one consistent, documented zone)."""
+    ts = now()
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        return datetime.fromtimestamp(ts, ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+    except Exception:
+        return time.strftime("%Y-%m-%d", time.gmtime(ts))
+
+
+def _local_today(now) -> str:
+    """Card-budget reset zone (M-25): local midnight — the user-facing
+    interrupt budget follows the user's own day."""
+    return time.strftime("%Y-%m-%d", time.localtime(now()))
+
+
+def _counter_read(path: Path, key: str, today: str) -> int:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("date") == today:
-            return {"path": path, "date": today, "calls": int(data.get("calls", 0))}
+            return int(data.get(key, 0))
     except (OSError, ValueError, TypeError):
         pass
-    return {"path": path, "date": today, "calls": 0}
+    return 0
 
 
-def _budget_charge(state: dict) -> None:
-    state["calls"] += 1
+def _counter_charge(root: Path, filename: str, key: str, today: str,
+                    limit: int) -> bool:
+    """Flocked check-and-charge (M-25): True when this caller's unit
+    was reserved under the cap. Concurrent webhook deliveries cannot
+    both pass the pre-check and overshoot the daily limit."""
+    import fcntl as _fcntl
+
+    path = root / "state" / filename
+    lock_path = root / "state" / (filename + ".lock")
     try:
-        _atomic_write_json(state["path"], {"date": state["date"], "calls": state["calls"]})
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            current = _counter_read(path, key, today)
+            if current >= limit:
+                return False
+            _atomic_write_json(path, {"date": today, key: current + 1})
+            return True
+    except OSError:
+        return False  # cannot prove headroom -> do not dispatch
+
+
+def _counter_release(root: Path, filename: str, key: str, today: str) -> None:
+    """Roll back a reservation (failed POST/delivery) under flock."""
+    import fcntl as _fcntl
+
+    path = root / "state" / filename
+    lock_path = root / "state" / (filename + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            current = _counter_read(path, key, today)
+            if current > 0:
+                _atomic_write_json(path, {"date": today, key: current - 1})
     except OSError:
         pass
+
+
+def _budget_state(root: Path, now) -> dict:
+    path = root / "state" / "decision-budget.json"
+    today = _pacific_today(now)
+    return {"path": path, "date": today,
+            "calls": _counter_read(path, "calls", today)}
 
 
 def _note_rate_limit(root: Path, route: str, model: str, ts: int) -> None:
@@ -706,8 +762,12 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
     attempts = 0
     max_retries = int(tier.get("max_retries", 5))
     while True:
+        # M-25: flocked check-and-charge per attempt (the authoritative
+        # cap; the unlocked early read above only names the detail).
+        if not _counter_charge(root, "decision-budget.json", "calls",
+                               budget["date"], limit):
+            return {"outcome": None, "detail": "budget_exceeded", "attempts": attempts}
         attempts += 1
-        _budget_charge(budget)
         status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"), api_key)
         if status == 200 and reply:
             verdict, confidence = parse_verdict(reply)
@@ -761,30 +821,13 @@ def post_escalate(payload: dict, root: Path, tier: dict, now,
     secret = read_env_value(env_file or companion_env_file(), "PROACTIVITY_WEBHOOK_SECRET")
     if not secret:
         return "escalate_error:no_secret"
-    budget = _budget_state(root, now)
-    # Wake counter: charged only after a successful POST (round-36
-    # fold-in), read-modify-write under flock.
-    wakes_path = root / "state" / "escalate-budget.json"
-    today = budget["date"]
-    import fcntl as _fcntl
-    lock_path = root / "state" / ".escalate.lock"
-    lock_file = None
-    wakes = 0
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = open(lock_path, "a+")
-        _fcntl.flock(lock_file, _fcntl.LOCK_EX)
-        try:
-            saved = json.loads(wakes_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("date") == today:
-                wakes = int(saved.get("wakes", 0))
-        except (OSError, ValueError, TypeError):
-            pass
-    except OSError:
-        pass
-    if wakes >= int(tier.get("escalate_daily_limit", 6)):
-        if lock_file is not None:
-            lock_file.close()
+    # M-25: reserve-before-POST under flock, rolled back on failure —
+    # the flock is never held across the blocking POST (the old
+    # charge-on-success-under-lock stalled concurrent escalations),
+    # and Pacific reset zone matches the decider budget.
+    today = _pacific_today(now)
+    if not _counter_charge(root, "escalate-budget.json", "wakes", today,
+                           int(tier.get("escalate_daily_limit", 6))):
         return "escalate_skipped:daily_cap"
     # Single-owner rendering (round-43): the gate renders the
     # canonical wake template into the payload; the Hermes route
@@ -808,18 +851,8 @@ def post_escalate(payload: dict, root: Path, tier: dict, now,
         detail = f"escalate_error:http_{exc.code}"
     except Exception as exc:
         detail = f"escalate_error:{type(exc).__name__}"
-    if detail == "escalate_posted":
-        try:
-            _atomic_write_json(wakes_path, {"date": today, "wakes": wakes + 1})
-        except OSError:
-            pass
-    if lock_file is not None:
-        try:
-            import fcntl as _f2
-            _f2.flock(lock_file, _f2.LOCK_UN)
-            lock_file.close()
-        except OSError:
-            pass
+    if detail != "escalate_posted":
+        _counter_release(root, "escalate-budget.json", "wakes", today)
     return detail
 
 
@@ -832,32 +865,20 @@ def sock_path() -> Path:
     return Path(runtime) / "realmheart-companion.sock"
 
 
-def _card_budget_charge(root: Path, now) -> None:
-    path = root / "state" / "card-budget.json"
-    today = time.strftime("%Y-%m-%d", time.gmtime(now()))
-    calls = 0
-    try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(saved, dict) and saved.get("date") == today:
-            calls = int(saved.get("cards", 0))
-    except (OSError, ValueError, TypeError):
-        pass
-    try:
-        _atomic_write_json(path, {"date": today, "cards": calls + 1})
-    except OSError:
-        pass
+def _card_budget_reserve(root: Path, now, max_cards: int) -> bool:
+    """M-25: flocked reserve-before-deliver (local-day zone); rolled
+    back on delivery failure so delivered-only counting still holds."""
+    return _counter_charge(root, "card-budget.json", "cards",
+                           _local_today(now), max_cards)
+
+
+def _card_budget_release(root: Path, now) -> None:
+    _counter_release(root, "card-budget.json", "cards", _local_today(now))
 
 
 def _card_budget_used(root: Path, now) -> int:
-    path = root / "state" / "card-budget.json"
-    today = time.strftime("%Y-%m-%d", time.gmtime(now()))
-    try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(saved, dict) and saved.get("date") == today:
-            return int(saved.get("cards", 0))
-    except (OSError, ValueError, TypeError):
-        pass
-    return 0
+    return _counter_read(root / "state" / "card-budget.json", "cards",
+                         _local_today(now))
 
 
 def deliver_card(notice_id: str, summary: str, urgency: str) -> str:
@@ -1089,12 +1110,13 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                     now=now)
             except Exception:
                 pass
-    elif _card_budget_used(root, now) >= max_cards:
+    elif not _card_budget_reserve(root, now, max_cards):
+        # M-25: flocked reserve is the authoritative budget gate.
         result["card"] = "skipped:budget"
     else:
         result["card"] = deliver_card(f"gate-{occurrence_digest[:12]}", summary[:300], urgency)
-        if result["card"] == "delivered":
-            _card_budget_charge(root, now)
+        if result["card"] != "delivered":
+            _card_budget_release(root, now)  # rollback: delivered-only counting
     if pending_verdict == "ESCALATE" and quiet_now:
         # H-01: no autonomous wake into a quiet context either.
         result["escalate"] = "skipped:quiet"

@@ -71,6 +71,55 @@ def _append_audit(root: Path, entry: dict) -> None:
         pass
 
 
+def _counter_charge(root: Path, filename: str, key: str, today: str,
+                    limit: int) -> bool:
+    """M-25: flocked check-and-charge for the heartbeat wake budget."""
+    import fcntl as _fcntl
+
+    path = root / "state" / filename
+    lock_path = root / "state" / (filename + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            current = 0
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and saved.get("date") == today:
+                    current = int(saved.get(key, 0))
+            except (OSError, ValueError, TypeError):
+                pass
+            if current >= limit:
+                return False
+            _atomic_write_json(path, {"date": today, key: current + 1})
+            return True
+    except OSError:
+        return False
+
+
+def _counter_release(root: Path, filename: str, key: str, today: str) -> None:
+    """M-25: roll back a heartbeat wake reservation under flock."""
+    import fcntl as _fcntl
+
+    path = root / "state" / filename
+    lock_path = root / "state" / (filename + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            current = 0
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and saved.get("date") == today:
+                    current = int(saved.get(key, 0))
+            except (OSError, ValueError, TypeError):
+                pass
+            if current > 0:
+                _atomic_write_json(path, {"date": today, key: current - 1})
+    except OSError:
+        pass
+
+
 def load_interval_s(root: Path) -> int:
     """schedules.yaml heartbeat.every ('30m'/'1h'/'90s'), default 1800."""
     cfg = root / "config" / "schedules.yaml"
@@ -269,7 +318,9 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
 
-    # Wake budget (own counter, default cap 12/day).
+    # Wake budget (own counter, default cap 12/day, local-day zone).
+    # M-25: flocked reserve-before-POST below (charge only sticks when
+    # the wake actually posts; failures roll back under the same lock).
     today = time.strftime("%Y-%m-%d", time.localtime(ts))
     budget_path = root / "state" / "heartbeat-budget.json"
     budget = _read_json(budget_path, {})
@@ -306,9 +357,17 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         result.update(action="silent", reason="wake_error:no_secret")
         _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
+    # M-25: flocked reserve (authoritative cap under concurrency);
+    # released below unless the wake actually posts (L-26).
+    if not _counter_charge(root, "heartbeat-budget.json", "wakes", today, 12):
+        result.update(action="silent", reason="budget_cap")
+        _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
+        return result
     wake = _post_wake({"route": "heartbeat", "instruction": instruction,
                        "signal": "; ".join(signals)}, secret, ts, opener=opener)
     result["wake"] = wake
+    if wake != "wake_posted":
+        _counter_release(root, "heartbeat-budget.json", "wakes", today)
     # Persist state (wake posted or not: signals snapshot moves on
     # attempt so a broken endpoint cannot storm; failures audited).
     new_state = {
@@ -323,7 +382,6 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
     }
     try:
         _atomic_write_json(state_path, new_state)
-        _atomic_write_json(budget_path, {"date": today, "wakes": wakes_today + 1})
         resched_path = root / "state" / "heartbeat-reschedule.json"
         if resched_path.exists():
             resched_path.unlink()

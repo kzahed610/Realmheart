@@ -28,6 +28,8 @@ decision_tier:
   enabled: false
   model: gemini-3.5-flash-lite
   api_key_env: GEMINI_API_KEY
+  # Daily counters (M-25): decider + escalate budgets reset at Pacific
+  # midnight (quota alignment); card/heartbeat budgets at local midnight.
   daily_limit: 20
   max_retries: 5
   escalate_daily_limit: 6

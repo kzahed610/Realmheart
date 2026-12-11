@@ -611,7 +611,7 @@ class DeciderTests(unittest.TestCase):
             state = root / "state"
             state.mkdir(parents=True)
             import time as _t
-            today = _t.strftime("%Y-%m-%d", _t.gmtime(1_700_000_000))
+            today = gate._pacific_today(lambda: 1_700_000_000)  # M-25: decider budget = Pacific zone
             (state / "decision-budget.json").write_text(
                 json.dumps({"date": today, "calls": 1}), encoding="utf-8")
             fn, calls = fake_transport([(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
@@ -802,7 +802,7 @@ class EscalateTests(unittest.TestCase):
             state = root / "state"
             state.mkdir(parents=True)
             import time as _t
-            today = _t.strftime("%Y-%m-%d", _t.gmtime(1_700_000_000))
+            today = _t.strftime("%Y-%m-%d", _t.localtime(1_700_000_000))  # M-25: card budget = local zone
             (state / "card-budget.json").write_text(
                 json.dumps({"date": today, "cards": 1}), encoding="utf-8")
             r = gate.process({"route": "manual-test", "title": "Over budget", "body": ""},
