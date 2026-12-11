@@ -325,7 +325,6 @@ add_library(realmheart_ui STATIC
     src/services/LauncherService.cpp
     src/services/NotesService.cpp
     src/services/companion/BehaviourCore.cpp
-    src/services/companion/CaptureService.cpp
     src/services/companion/CursorEvader.cpp
     src/services/companion/ReflexMatcher.cpp
     src/services/companion/GatewayProtocol.cpp
@@ -340,7 +339,6 @@ add_library(realmheart_ui STATIC
     src/ui/companion/CompanionAnnotation.cpp
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
-    src/screenshot/WaylandScreencopy.cpp
     src/ui/NotesGeometry.cpp
     src/ui/NotesOverlay.cpp
     src/ui/components/LabelWidget.cpp
@@ -451,9 +449,16 @@ add_executable(realmheart_screenshot
     "${REALMHEART_SCREENSHOT_PROTOCOL_CODE}"
 )
 add_dependencies(realmheart_screenshot realmheart_screenshot_protocol)
-# The companion capture pipeline compiles the same screencopy/OCR sources
-# into the shell (requires REALMHEART_ENABLE_SCREENSHOT=ON, the default).
+# The companion capture pipeline compiles the same screencopy sources
+# into the shell when screenshot support is built (the default). With
+# REALMHEART_ENABLE_SCREENSHOT=OFF the shell instead links the stub
+# capture service, so the OFF configuration stays buildable without
+# wlr-protocols/OpenCV (M-33).
 if(TARGET realmheart_ui)
+    target_sources(realmheart_ui PRIVATE
+        src/services/companion/CaptureService.cpp
+        src/screenshot/WaylandScreencopy.cpp
+    )
     target_include_directories(realmheart_ui PRIVATE "${REALMHEART_SCREENSHOT_PROTOCOL_DIR}")
     target_sources(realmheart_ui PRIVATE "${REALMHEART_SCREENSHOT_PROTOCOL_CODE}")
     target_link_libraries(realmheart_ui PRIVATE PkgConfig::REALMHEART_SCREENSHOT_WAYLAND)
@@ -479,6 +484,9 @@ target_link_libraries(realmheart_screenshot PRIVATE
 )
 else()
     message(STATUS "Realmheart screenshot tools disabled (REALMHEART_ENABLE_SCREENSHOT=OFF)")
+    if(TARGET realmheart_ui)
+        target_sources(realmheart_ui PRIVATE src/services/companion/CaptureServiceStub.cpp)
+    endif()
 endif()
 
 add_executable(realmheart_power_menu_renderer
