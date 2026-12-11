@@ -116,6 +116,7 @@ private:
     void start_panel_listener();
     void stop_panel_listener();
     std::string dispatch_panel_payload(const std::string& line);
+    std::string dispatch_panel_payload_inner(const std::string& line);
     static gboolean on_panel_incoming(GSocketService* /*service*/, GSocketConnection* connection,
                                       GObject* /*source*/, gpointer data);
     static void on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data);

@@ -1274,29 +1274,36 @@ void CompanionController::apply_evade_rect(const services::companion::EvadeRect&
 }
 
 std::optional<std::string> CompanionController::focused_window_class() const {
-    gchar* output = nullptr;
-    GError* error = nullptr;
-    if (!g_spawn_command_line_sync("hyprctl activewindow -j", &output, nullptr, nullptr, &error)) {
-        if (error != nullptr) {
-            g_error_free(error);
+    // M-11: the probe runs on a worker thread with a hard 2s bound —
+    // the old g_spawn_command_line_sync on the UI thread could freeze
+    // the whole shell indefinitely on a wedged hyprctl socket. Timeout
+    // or failure returns nullopt (point_at deny fails closed, M-09).
+    auto promise = std::make_shared<std::promise<std::optional<std::string>>>();
+    auto future = promise->get_future();
+    std::thread([promise]() {
+        core::CommandOptions options;
+        options.max_output_bytes = 256 * 1024;
+        const auto snapshot = services::HyprlandSession::read(options);
+        std::optional<std::string> result;
+        if (snapshot.available) {
+            for (const auto& window : snapshot.windows) {
+                if (window.active && !window.app_id.empty()) {
+                    result = window.app_id;
+                    break;
+                }
+            }
         }
+        try {
+            promise->set_value(result);
+        } catch (...) {
+            // Reader abandoned after timeout; a late set on a broken
+            // promise is harmless but must not escape the thread.
+        }
+    }).detach();
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
         return std::nullopt;
     }
-    auto parsed = services::companion::JsonValue::parse(output != nullptr ? output : "");
-    g_free(output);
-    if (!parsed.has_value() || !parsed->is_object()) {
-        return std::nullopt;
-    }
-    const auto* klass = parsed->find("class");
-    if (klass == nullptr || !klass->is_string()) {
-        return std::nullopt;
-    }
-    // M-09: an empty class means "unknown focus" — fail closed (the
-    // point_at deny treats nullopt as blocked), never fail open.
-    if (klass->as_string().empty()) {
-        return std::nullopt;
-    }
-    return klass->as_string();
+    return future.get();
 }
 
 void CompanionController::begin_manual_capture() {
@@ -2839,6 +2846,21 @@ void CompanionController::tts_chunk_played(std::uint64_t generation) {
 }
 
 std::string CompanionController::dispatch_panel_payload(const std::string& line) {
+    // M-11: never-raise boundary. The socket is the untrusted-input
+    // seam (agent-supplied JSON/documents); an escaping exception
+    // (e.g. bad_alloc under a maximal payload) would terminate the
+    // shell from inside a GLib callback. Every failure becomes an
+    // Error: string the plugin can relay.
+    try {
+        return dispatch_panel_payload_inner(line);
+    } catch (const std::exception& exc) {
+        return std::string("Error: companion surface failure: ") + exc.what();
+    } catch (...) {
+        return "Error: companion surface failure (unknown)";
+    }
+}
+
+std::string CompanionController::dispatch_panel_payload_inner(const std::string& line) {
     using services::companion::JsonValue;
     const auto parsed = JsonValue::parse(line);
     if (!parsed.has_value() || !parsed->is_object()) {
