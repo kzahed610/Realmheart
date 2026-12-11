@@ -409,10 +409,15 @@ def main(argv: list[str] | None = None) -> int:
 
     login1_proc = None
     if args.login1:
-        login1_proc = subprocess.Popen(
-            ["dbus-monitor", "--system", "interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"],
-            stdout=subprocess.PIPE, text=True, bufsize=1,
-        )
+        try:
+            login1_proc = subprocess.Popen(
+                ["dbus-monitor", "--system", "interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"],
+                stdout=subprocess.PIPE, text=True, bufsize=1,
+            )
+        except OSError:
+            # L-17: a missing dbus-monitor must not crash the whole
+            # collector — sleep/wake tracking is optional garnish.
+            login1_proc = None
 
     # Prime from hyprctl so the snapshot is complete from the start
     # (socket2 alone never reports pre-existing windows).
