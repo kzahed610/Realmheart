@@ -22,9 +22,12 @@ spawns parakeet-server as a child on 127.0.0.1 and terminates it on exit.
 
 import argparse
 import array
+import ctypes
 import io
 import json
 import re
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -39,7 +42,6 @@ SAMPLE_RATE = 16000
 WINDOW_S = 2.5
 HOP_S = 1.0
 COOLDOWN_S = 2.0
-SERVER_PORT = 18741
 SERVER_THREADS = "2"
 
 
@@ -67,9 +69,11 @@ def window_matches(text: str, targets: set, greetings: set) -> bool:
         return False
     has_target = any(t in targets for t in toks)
     has_greeting = any(t in greetings for t in toks)
-    stem = next((w for w in targets if len(w) >= 4), "")
-    lumish = bool(stem) and any(t.startswith(stem[:3]) for t in toks)
-    return has_target and (has_greeting or toks[0] in targets) or (has_greeting and lumish)
+    # M-18: the old "lumish" prefix heuristic (any token sharing the
+    # first 3 letters of some arbitrarily-ordered target stem) fired on
+    # ordinary speech like "hey here..." and varied run-to-run with set
+    # iteration order. Exact target token only.
+    return has_target and (has_greeting or toks[0] in targets)
 
 
 def wav_bytes(samples: array.array) -> bytes:
@@ -101,20 +105,40 @@ def transcribe(server_port: int, samples: array.array) -> str:
         return json.loads(resp.read().decode()).get("text", "")
 
 
-def spawn_server(server_bin: str, model_path: str) -> subprocess.Popen:
+def _set_pdeathsig() -> None:
+    # H-07: if the helper dies by SIGKILL, the kernel still delivers
+    # SIGTERM to the server child so it cannot outlive us as an orphan.
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        PR_SET_PDEATHSIG = 1
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def pick_free_port() -> int:
+    # H-07: an ephemeral port per instance — a fixed port let a stale
+    # orphaned server silently serve the next spotter's windows.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def spawn_server(server_bin: str, model_path: str, port: int) -> subprocess.Popen:
     return subprocess.Popen(
         [server_bin, "--model", model_path, "--host", "127.0.0.1",
-         "--port", str(SERVER_PORT), "--threads", SERVER_THREADS],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+         "--port", str(port), "--threads", SERVER_THREADS],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        preexec_fn=_set_pdeathsig)
 
 
-def wait_ready(server: subprocess.Popen, deadline_s: float = 60.0) -> bool:
+def wait_ready(server: subprocess.Popen, port: int, deadline_s: float = 60.0) -> bool:
     until = time.time() + deadline_s
     while time.time() < until:
         if server.poll() is not None:
             return False
         try:
-            transcribe(SERVER_PORT, array.array("h", [0] * 1600))
+            transcribe(port, array.array("h", [0] * 1600))
             return True
         except Exception:
             time.sleep(0.4)
@@ -140,9 +164,19 @@ def main() -> int:
         print(f"ERROR unusable wake phrase: {args.phrase!r}", flush=True)
         return 2
 
-    server = spawn_server(args.server_bin, args.stt_model)
+    # H-07: SIGTERM must run the finally below (which reaps the server),
+    # not terminate abruptly. SystemExit raised in the main thread does
+    # exactly that; the widget escalates SIGTERM only after its
+    # stdin-close grace already failed.
+    def _on_sigterm(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    port = pick_free_port()
+    server = spawn_server(args.server_bin, args.stt_model, port)
     try:
-        if not wait_ready(server):
+        if not wait_ready(server, port):
             print("ERROR parakeet-server did not become ready", flush=True)
             return 2
         print("READY", flush=True)
@@ -226,7 +260,7 @@ def main() -> int:
             if window is None:
                 continue
             try:
-                text = transcribe(SERVER_PORT, window)
+                text = transcribe(port, window)
             except Exception as exc:
                 print(f"ERROR transcription request failed: {exc}", flush=True)
                 return 2

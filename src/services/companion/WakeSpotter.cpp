@@ -3,6 +3,7 @@
 #include <gio/gio.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <deque>
 #include <utility>
 
@@ -269,8 +270,56 @@ void WakeSpotter::stop() {
         state_->write_queue.pop_front();
     }
     if (state_->process != nullptr) {
-        g_subprocess_force_exit(state_->process);
-        g_subprocess_wait(state_->process, nullptr, nullptr);
+        // H-07: graceful stop first. SIGKILL (the old force_exit path)
+        // skips the helper's finally, orphaning the parakeet-server
+        // grandchild on every stop. Closing stdin gives the helper EOF:
+        // its main loop exits and its finally reaps the server. Escalate
+        // SIGTERM (helper turns it into a clean SystemExit) only after a
+        // grace window, and force-exit only as the last resort.
+        if (state_->output != nullptr) {
+            g_output_stream_close(state_->output, nullptr, nullptr);
+        }
+        struct ExitWait {
+            GMainLoop* loop = nullptr;
+            bool exited = false;
+        };
+        ExitWait wait{g_main_loop_new(nullptr, FALSE), false};
+        const auto on_wait_done = [](GObject* source, GAsyncResult* result,
+                                     gpointer data) {
+            auto* ctx = static_cast<ExitWait*>(data);
+            GError* error = nullptr;
+            (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
+            if (error != nullptr) {
+                g_error_free(error);
+            }
+            ctx->exited = true;
+            g_main_loop_quit(ctx->loop);
+        };
+        const auto on_timeout = [](gpointer data) {
+            g_main_loop_quit(static_cast<GMainLoop*>(data));
+            return G_SOURCE_REMOVE;
+        };
+        g_subprocess_wait_async(state_->process, nullptr, on_wait_done, &wait);
+        const auto run_for = [&wait, &on_timeout](guint timeout_ms) {
+            const guint source_id = g_timeout_add(timeout_ms, on_timeout, wait.loop);
+            g_main_loop_run(wait.loop);
+            // If the wait completed first, the timeout is still armed:
+            // remove it. If the timeout fired, it self-removed (G_SOURCE_REMOVE).
+            if (wait.exited) {
+                g_source_remove(source_id);
+            }
+        };
+        run_for(5000); // stdin-close grace: helper exits, reaps its server
+        if (!wait.exited) {
+            g_subprocess_send_signal(state_->process, SIGTERM);
+            run_for(2000);
+        }
+        if (!wait.exited) {
+            g_subprocess_force_exit(state_->process);
+            // Exit is now guaranteed; run without a timeout to reap.
+            g_main_loop_run(wait.loop);
+        }
+        g_main_loop_unref(wait.loop);
         g_object_unref(state_->process);
         state_->process = nullptr;
     }
