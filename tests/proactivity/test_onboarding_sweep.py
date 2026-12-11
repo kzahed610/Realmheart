@@ -100,6 +100,8 @@ class HypothesisTests(unittest.TestCase):
             {"entries": [{"label": "Gym", "window_text": "07:00"}]},
             "2026-01-01")
         self.assertIn("last verified 2026-01-01", text)
+
+    def test_pause_refuses_sweep_main_h09(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "root"
             scan = Path(temp) / "scan"
