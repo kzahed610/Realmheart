@@ -339,6 +339,7 @@ private:
     bool current_turn_hidden_ = false; // HCW-028: suppress hidden-turn transcript
     std::string inflight_reply_buffer_; // deltas seen while hidden (Bug B)
     bool inflight_buffering_ = false;
+    std::string inflight_token_; // turn the buffer belongs to (reset on change)
     bool revealed_ = false;
     double docked_fraction_ = 1.0;
     std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;

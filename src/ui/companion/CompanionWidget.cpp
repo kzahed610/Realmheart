@@ -2853,6 +2853,14 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
                       [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
     }
     if (rows != nullptr) {
+        if (!rows->empty()) {
+            // Replace, not append: reconnect rebinds re-seed the same
+            // history (round-58 MINOR 1 — duplicates otherwise).
+            self->transcript_text_.clear();
+            if (self->transcript_label_ != nullptr) {
+                gtk_label_set_text(GTK_LABEL(self->transcript_label_), "");
+            }
+        }
         for (const auto& [text, from_user] : *rows) {
             self->append_transcript(text, from_user);
         }
@@ -2958,6 +2966,12 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
     switch (event.kind) {
         case BridgeEvent::Kind::ReplyDelta:
             current_turn_hidden_ = event.hidden;
+            if (event.core_token != inflight_token_) {
+                // New turn: drop any abandoned buffer (round-58 MINOR 2).
+                inflight_reply_buffer_.clear();
+                inflight_buffering_ = false;
+                inflight_token_ = event.core_token;
+            }
             if (!revealed_ && !event.hidden) {
                 // Buffer deltas streamed while hidden: core drops them
                 // in IdleHidden, so without this the reopened widget
@@ -2970,6 +2984,7 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
         case BridgeEvent::Kind::ReplyCompleted:
             current_turn_hidden_ = event.hidden;
             flush_inflight_reply();
+            inflight_token_.clear();
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status != "complete"));
             settle_outstanding_token(event.core_token, event.status != "complete");
