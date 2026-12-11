@@ -307,7 +307,7 @@ private:
                                      CompanionController* self, VoiceResult result);
     static gboolean on_marshaled_voice_result(gpointer data);
     void handle_voice_result(VoiceResult&& result);
-    void start_tts_playback(const std::string& text);
+    void start_tts_playback(const std::string& text, const std::string& prebuilt_wav = "");
     void stop_tts_playback();
     void tts_try_play_next();
 public:

@@ -248,6 +248,35 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
     return {};
 }
 
+// M-15: pre-recorded canned clips (assets/companion/clips/<key>.wav),
+// resolved with the same exe-relative layouts as the wake spotter
+// helper. Missing clip -> caller falls back to live synthesis.
+[[nodiscard]] std::optional<std::filesystem::path> resolve_canned_clip(
+    const std::string& key) {
+    if (key.empty() || key.find('/') != std::string::npos) {
+        return std::nullopt;
+    }
+    char buffer[4096];
+    const ssize_t len = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (len <= 0) {
+        return std::nullopt;
+    }
+    buffer[len] = '\0';
+    const std::filesystem::path dir = std::filesystem::path(buffer).parent_path();
+    const std::filesystem::path candidates[] = {
+        dir / ".." / "share" / "realmheart" / "assets" / "companion" / "clips" / (key + ".wav"),
+        dir / ".." / "assets" / "companion" / "clips" / (key + ".wav"),
+        dir / "assets" / "companion" / "clips" / (key + ".wav"),
+    };
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 struct VoiceMarshalHolder {
     std::shared_ptr<CompanionController::VoiceMarshalContext> ctx;
     CompanionController* self = nullptr;
@@ -898,7 +927,23 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::SpeakCanned: {
                 const std::string canned = canned_voice_text(effect.text);
                 if (!canned.empty()) {
-                    start_tts_playback(canned);
+                    // M-15: play the pre-recorded clip when shipped
+                    // (instant even if TTS is down); live synthesis is
+                    // the fallback. The session cleanup deletes wavs,
+                    // so play a temp COPY, never the asset itself.
+                    std::string clip_wav;
+                    if (const auto clip = resolve_canned_clip(effect.text);
+                        clip.has_value()) {
+                        std::string tmp = voice_temp_wav_create("canned");
+                        std::error_code ec;
+                        if (!tmp.empty() &&
+                            std::filesystem::copy_file(*clip, tmp,
+                                                       std::filesystem::copy_options::overwrite_existing,
+                                                       ec)) {
+                            clip_wav = std::move(tmp);
+                        }
+                    }
+                    start_tts_playback(canned, clip_wav);
                     tts_canned_ = true;
                 }
                 if (effect_hook_) {
@@ -2732,7 +2777,8 @@ void CompanionController::maybe_finalize_utterance() {
     fire_core(services::companion::CompanionEvent::speech_final(final_text));
 }
 
-void CompanionController::start_tts_playback(const std::string& text) {
+void CompanionController::start_tts_playback(const std::string& text,
+                                             const std::string& prebuilt_wav) {
     using namespace services::companion;
     if (voice_debug_enabled()) {
         g_message("voice-debug: SpeakText start: %s", text.c_str());
@@ -2745,9 +2791,15 @@ void CompanionController::start_tts_playback(const std::string& text) {
     auto session = std::make_shared<TtsSession>();
     session->chunks = chunks;
     session->wavs.assign(chunks.size(), std::nullopt);
+    // M-15: a prebuilt single-chunk clip (temp copy owned by the
+    // session; cleanup reaps it) skips synthesis entirely.
+    const bool use_prebuilt = !prebuilt_wav.empty() && chunks.size() == 1;
+    if (use_prebuilt) {
+        session->wavs[0] = prebuilt_wav;
+    }
     tts_session_ = session;
     tts_play_index_ = 0;
-    tts_started_ = false;
+    tts_started_ = use_prebuilt; // clip is ready; no startup-buffer wait
     tts_underruns_ = 0;
     tts_playing_ = false;
     voice_phase_ = VoicePhase::Speaking;
@@ -2755,6 +2807,7 @@ void CompanionController::start_tts_playback(const std::string& text) {
     const VoiceEngineConfig config = voice_config().tts;
     auto ctx = voice_ctx_;
     CompanionController* self = this;
+    if (!use_prebuilt) {
     std::thread([session, ctx, self, generation, config]() mutable {
         auto engine = make_tts_engine(config);
         for (std::size_t i = 0; i < session->chunks.size(); ++i) {
@@ -2777,6 +2830,7 @@ void CompanionController::start_tts_playback(const std::string& text) {
             }
         }
     }).detach();
+    }
     tts_try_play_next();
 }
 
