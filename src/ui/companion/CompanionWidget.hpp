@@ -327,6 +327,7 @@ private:
     struct TtsSession;
     std::shared_ptr<TtsSession> tts_session_;
     std::size_t tts_play_index_ = 0;
+    gint64 playback_ended_ms_ = 0; // M-17: echo guard window anchor
     bool tts_playing_ = false;
     bool tts_canned_ = false;
     std::uint64_t tts_generation_ = 0;

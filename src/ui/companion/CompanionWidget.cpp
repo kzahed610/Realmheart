@@ -178,6 +178,35 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     return wav_path;
 }
 
+// M-16/M-17 shared transcript normalization for echo checks.
+[[nodiscard]] std::string voice_normalize_words(std::string_view text) {
+    std::string out;
+    bool last_was_space = true;
+    for (const char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (std::isalnum(c)) {
+            out += static_cast<char>(std::tolower(c));
+            last_was_space = false;
+        } else if (!last_was_space) {
+            out += ' ';
+            last_was_space = true;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] std::size_t voice_word_count(std::string_view text) {
+    const std::string normalized = voice_normalize_words(text);
+    if (normalized.empty()) {
+        return 0;
+    }
+    return 1 + static_cast<std::size_t>(
+                   std::count(normalized.begin(), normalized.end(), ' '));
+}
+
 [[nodiscard]] bool first_word_is(std::string_view text, std::string_view word) {
     // True when the first alnum token equals word (case-insensitive).
     // Barge-in interrupts lead with the command; mid-sentence "mute"
@@ -2464,7 +2493,7 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
             // Barge-in watch: segments are transcribed; the core acts only
             // on reflexes (mute/new-session) during playback. Forced flush
             // keeps segments flowing under continuous TTS so an interrupting
-            // "mute" is transcribed within ~1.5s instead of waiting for a
+            // "mute" is transcribed within ~1s instead of waiting for a
             // pause in playback.
             auto segments = vad_.feed(samples, count);
             for (auto& segment : segments) {
@@ -2584,23 +2613,33 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
             // Barge-in: act immediately on reflex matches. Playback may
             // have ended while the job was in flight, so Listening is
             // accepted too — the core ignores finals it cannot use.
-            // "Mute" must LEAD the utterance (first word): bleed
-            // transcripts rarely equal "mute" exactly, but a sentence
-            // merely containing the word mid-playback must not stop
-            // TTS (HCW-004; ReflexMatcher stays exact elsewhere).
+            // M-16: first-word "mute" tolerance stays (bleed transcripts
+            // rarely equal "mute" exactly), but it is now bounded:
+            // short command-like utterances only (<=3 words), and never
+            // when the heard text is our own speech echoing back (the
+            // currently-spoken chunk contains it). Exact reflex matches
+            // are likewise echo-suppressed during playback.
             if ((voice_phase_ == VoicePhase::Speaking ||
                  voice_phase_ == VoicePhase::Listening) &&
                 result.ok && !result.text.empty()) {
                 const ReflexMatcher matcher(voice_config().wake.phrase);
                 const ReflexAction action = matcher.match(result.text);
-                const bool mute_word = first_word_is(result.text, "mute");
-                if (voice_debug_enabled()) {
-                    g_message("voice-debug: barge text=%s action=%d mute_word=%d",
-                              result.text.c_str(), static_cast<int>(action),
-                              mute_word ? 1 : 0);
+                const std::string heard = voice_normalize_words(result.text);
+                bool echo = false;
+                if (tts_session_ && tts_play_index_ < tts_session_->chunks.size()) {
+                    const std::string spoken =
+                        voice_normalize_words(tts_session_->chunks[tts_play_index_]);
+                    echo = !heard.empty() && spoken.find(heard) != std::string::npos;
                 }
-                if (mute_word || action == ReflexAction::Mute ||
-                    action == ReflexAction::NewSession) {
+                const bool mute_word = !echo && voice_word_count(result.text) <= 3 &&
+                                       first_word_is(result.text, "mute");
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: barge text=%s action=%d mute_word=%d echo=%d",
+                              result.text.c_str(), static_cast<int>(action),
+                              mute_word ? 1 : 0, echo ? 1 : 0);
+                }
+                if (!echo && (mute_word || action == ReflexAction::Mute ||
+                             action == ReflexAction::NewSession)) {
                     ++stt_generation_; // halt STT now; core exits voice too
                     fire_core(CompanionEvent::speech_final(
                         action == ReflexAction::None ? std::string("mute") : result.text));
@@ -2613,12 +2652,28 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                     g_message("voice-debug: STT ok: %s", result.text.c_str());
                 }
                 if (!result.text.empty()) {
-                    if (!utterance_text_.empty()) {
-                        utterance_text_ += ' ';
+                    // M-17: echo tail guard — short fragments completing
+                    // within 800ms of playback end are speaker bleed,
+                    // not follow-up speech: never append, never fire an
+                    // interim (which would re-arm the silence timer).
+                    const gint64 now_ms = g_get_monotonic_time() / 1000;
+                    const bool echo_tail =
+                        playback_ended_ms_ > 0 &&
+                        now_ms - playback_ended_ms_ < 800 &&
+                        voice_word_count(result.text) <= 2;
+                    if (echo_tail) {
+                        if (voice_debug_enabled()) {
+                            g_message("voice-debug: STT echo tail dropped: %s",
+                                      result.text.c_str());
+                        }
+                    } else {
+                        if (!utterance_text_.empty()) {
+                            utterance_text_ += ' ';
+                        }
+                        utterance_text_ += result.text;
+                        last_interim_ms_ = listening_ms_;
+                        fire_core(CompanionEvent::speech_interim(utterance_text_));
                     }
-                    utterance_text_ += result.text;
-                    last_interim_ms_ = listening_ms_;
-                    fire_core(CompanionEvent::speech_interim(utterance_text_));
                 }
             } else {
                 set_subtitle("Speech recognition failed: " + result.text);
@@ -2812,6 +2867,7 @@ void CompanionController::tts_try_play_next() {
     if (tts_session_ && tts_play_index_ >= tts_session_->chunks.size()) {
         tts_cleanup_files();
         tts_session_.reset();
+        playback_ended_ms_ = g_get_monotonic_time() / 1000; // M-17 echo guard anchor
         const bool was_canned = tts_canned_;
         tts_canned_ = false;
         fire_core(services::companion::CompanionEvent::tts_playback_finished());
