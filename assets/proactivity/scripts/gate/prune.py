@@ -53,6 +53,10 @@ def _prune_jsonl(path: Path, cutoff_ts: int) -> int:
 
 
 def prune(root: Path, retention_days: int = DEFAULT_RETENTION_DAYS, now=time.time) -> dict:
+    # H-09: line-one pause sentinel — prune rewrites logs; while paused
+    # it must not touch state at all.
+    if (root / "pause").exists():
+        return {"paused": True, "retention_days": retention_days}
     cutoff = int(now()) - retention_days * 86400
     result = {}
     for rel, key in (("logs/audit.jsonl", "audit"),

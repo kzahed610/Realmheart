@@ -56,6 +56,24 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(snap["windows"], [])
             self.assertIsNone(snap["focused"])
 
+    def test_pause_stops_persistence_h09(self) -> None:
+        # H-09: while the pause sentinel exists the collector must not
+        # persist anything (no observations/context/heartbeat writes).
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "pause").touch()
+            c = self._collector(root)
+            c.feed_hyprland("workspace>>2")
+            c.feed_hyprland("openwindow>>0xaaa,2,firefox,Tab One")
+            c.emit({"event": "prime"})
+            self.assertFalse((root / "state" / "observations.jsonl").exists())
+            self.assertFalse((root / "state" / "context.json").exists())
+            self.assertFalse((root / "state" / "heartbeat-state.json").exists())
+            # Unpausing resumes persistence (in-memory state was kept).
+            (root / "pause").unlink()
+            c.emit({"event": "prime"})
+            self.assertTrue((root / "state" / "context.json").exists())
+
     def test_titles_off_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

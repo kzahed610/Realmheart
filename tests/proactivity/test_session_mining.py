@@ -134,6 +134,25 @@ class MiningScopeTests(unittest.TestCase):
             out = scope.run_record(root, rec, now=lambda: NOW)
             self.assertEqual(out["action"], "record_invalid")
 
+    def test_pause_refuses_real_pass_and_record_h09(self) -> None:
+        # H-09: while paused, a real pass refuses (no selection marks)
+        # and records are refused; simulate (read-only) still previews.
+        with tempfile.TemporaryDirectory() as temp:
+            root, db = Path(temp) / "root", Path(temp) / "state.db"
+            self._setup(root, db)
+            (root / "pause").touch()
+            r = scope.run_scope(root, db, now=lambda: NOW)
+            self.assertTrue(r.get("paused"))
+            self.assertEqual(r["eligible"], [])
+            self.assertFalse((root / "state" / "session-mining-ledger.json").exists())
+            preview = scope.run_scope(root, db, simulate=True, now=lambda: NOW)
+            self.assertEqual({e["session_id"] for e in preview["eligible"]},
+                             {"s-recent", "s-second"})
+            rec = Path(temp) / "rec.json"
+            rec.write_text(json.dumps({"results": []}), encoding="utf-8")
+            out = scope.run_record(root, rec, now=lambda: NOW)
+            self.assertEqual(out["action"], "record_refused_paused")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,6 +204,11 @@ class Collector:
         }
 
     def emit(self, observation: dict) -> None:
+        # H-09: the pause sentinel stops sensing, not just surfacing.
+        # In-memory tracking continues; nothing is persisted while paused
+        # (no observations, no context snapshot, no heartbeat stamp).
+        if (self.root / "pause").exists():
+            return
         ts = int(self.now())
         obs = {"ts": ts, **observation}
         state_dir = self.root / "state"

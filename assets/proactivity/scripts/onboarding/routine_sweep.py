@@ -150,6 +150,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-depth", type=int, default=2)
     args = ap.parse_args(argv)
 
+    # H-09: line-one pause sentinel. The sweep walks the home tree;
+    # while paused it must not run at all. (Read-only exceptions that
+    # stay available while paused: gate/heartbeat/briefing audit-only
+    # drops, friction/reports/simulate/agenda reads — nothing that
+    # senses, marks, or rewrites state.)
+    if (args.root / "pause").exists():
+        print("refused: proactivity paused", file=sys.stderr)
+        return 2
     digest = sweep(args.scan_root, load_deny_patterns(args.root),
                    max_depth=args.max_depth)
     out = args.out or (args.root / "state" / "routine-digest.json")

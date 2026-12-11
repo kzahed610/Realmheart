@@ -194,12 +194,24 @@ def render_wake(pass_id: str, eligible: list[dict], cfg: dict) -> str:
             .replace("{model_rule}", rule))
 
 
+def _paused(root: Path) -> bool:
+    # H-09: line-one pause sentinel (collection tier). While paused,
+    # mining must not select/mark sessions — a mark made while the user
+    # believes sensing is off would permanently skip those sessions.
+    return (root / "pause").exists()
+
+
 def run_scope(root: Path, db_path: Path, simulate: bool = False,
               now=time.time) -> dict:
     ts = int(now())
+    pass_id = "mine-" + uuid.uuid4().hex[:8]
+    if _paused(root) and not simulate:
+        # Simulate stays available: it is a read-only preview that
+        # marks nothing. A real pass refuses outright.
+        return {"ts": ts, "pass_id": pass_id, "paused": True,
+                "eligible": [], "marked": 0, "instruction": ""}
     cfg = load_mining_config(root)
     denied = load_title_denylist(root)
-    pass_id = "mine-" + uuid.uuid4().hex[:8]
     if simulate:
         ledger = _load_ledger(root)
         eligible = select_sessions(db_path, ledger, cfg, denied, ts)
@@ -236,6 +248,9 @@ def run_scope(root: Path, db_path: Path, simulate: bool = False,
 
 def run_record(root: Path, record_path: Path, now=time.time) -> dict:
     ts = int(now())
+    if _paused(root):
+        return {"ts": ts, "action": "record_refused_paused",
+                "applied": 0, "dropped": 0}
     payload = _read_json(record_path, None)
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
         return {"ts": ts, "action": "record_invalid", "reason": "bad_shape"}
@@ -306,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.record:
         out = run_record(args.root, args.record)
         print(json.dumps(out, ensure_ascii=False))
-        return 2 if out.get("action") == "record_invalid" else 0
+        return 2 if out.get("action") in ("record_invalid", "record_refused_paused") else 0
     print(json.dumps(run_scope(args.root, args.db, simulate=args.simulate),
                      ensure_ascii=False))
     return 0

@@ -37,6 +37,18 @@ class PruneTests(unittest.TestCase):
             self.assertIn("garbage-line", kept)
             self.assertNotIn(str(old), kept)
 
+    def test_pause_refuses_prune_h09(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "logs").mkdir(parents=True)
+            (root / "pause").touch()
+            old = NOW - 40 * 86400
+            original = json.dumps({"ts": old, "verdict": "PASS"}) + "\n"
+            (root / "logs" / "audit.jsonl").write_text(original, encoding="utf-8")
+            result = prune_mod.prune(root, retention_days=30, now=lambda: NOW)
+            self.assertTrue(result.get("paused"))
+            self.assertEqual((root / "logs" / "audit.jsonl").read_text(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

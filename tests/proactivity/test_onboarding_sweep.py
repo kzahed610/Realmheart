@@ -91,6 +91,18 @@ class HypothesisTests(unittest.TestCase):
         self.assertIn("Classes", text)
         self.assertIn("UNVERIFIED", text)
 
+    def test_pause_refuses_sweep_main_h09(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "root"
+            scan = Path(temp) / "scan"
+            scan.mkdir()
+            (root / "pause").parent.mkdir(parents=True, exist_ok=True)
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "pause").touch()
+            rc = sweep_mod.main(["--root", str(root), "--scan-root", str(scan)])
+            self.assertEqual(rc, 2)
+            self.assertFalse((root / "state" / "routine-digest.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
