@@ -37,7 +37,7 @@ def list_reports(root: Path, kind: str | None = None,
         return [], 0
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return [], 0
     entries: list[dict] = []
     corrupt = 0

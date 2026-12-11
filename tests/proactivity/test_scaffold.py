@@ -86,6 +86,16 @@ class ScaffoldGateTests(unittest.TestCase):
             self.assertEqual((len(entries), corrupt), (1, 0))
             self.assertEqual(entries[0]["ref"]["verdict"], "REFUSE_UNKNOWN")
 
+    def test_invalid_utf8_config_refuses_not_crashes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config").mkdir(parents=True, exist_ok=True)
+            (root / "config" / "consent-classes.yaml").write_bytes(b"\xff\xfe garbage")
+            (root / "config" / "signal-inventory.yaml").write_bytes(b"\xff\xfe")
+            r = sg.run_gate(root, "hypr_socket_hooks", "hypr_event",
+                            "workspace", now=lambda: NOW)
+            self.assertEqual(r["verdict"], "REFUSE_UNKNOWN")
+
     def test_simulate_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

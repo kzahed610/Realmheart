@@ -35,7 +35,7 @@ def load_classes(root: Path) -> dict:
     current: str | None = None
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return classes
     for raw in lines:
         stripped = raw.strip()
@@ -58,7 +58,7 @@ def load_inventory(root: Path) -> list[dict]:
     current: dict | None = None
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return sources
     for raw in lines:
         stripped = raw.strip()
