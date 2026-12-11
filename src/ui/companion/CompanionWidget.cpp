@@ -3327,6 +3327,12 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             current_turn_hidden_ = event.hidden;
             flush_inflight_reply();
             inflight_token_.clear();
+            // M-04: honour compressions carried on the completion itself
+            // when present (worker also re-reads session.stats on settle).
+            if (event.compressions >= 0) {
+                fire_core(services::companion::CompanionEvent::compaction_count_observed(
+                    static_cast<int>(event.compressions)));
+            }
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status != "complete"));
             settle_outstanding_token(event.core_token, event.status != "complete");
@@ -3351,6 +3357,7 @@ void CompanionController::bridge_worker_loop() {
     }
     const bool pinned = !config.pin_path.empty();
     std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
+    bool turn_settled_pending = false; // M-04: terminal seen; stats re-read due
     // M-01: core token -> submitted text for hidden turns that were
     // actually admitted, so a later DeleteTurn can resolve its rewind
     // target by exact text. Bounded: consumed by Rewind, evicted oldest.
@@ -3384,10 +3391,12 @@ void CompanionController::bridge_worker_loop() {
         flight_paths.clear();
     };
     services::companion::SessionBridge bridge(std::move(config),
-                                              [this, &admissions, &unlink_flight_paths](
+                                              [this, &admissions, &turn_settled_pending,
+                                               &unlink_flight_paths](
                                                   const BridgeEvent& event) {
                                                   if (event.kind == BridgeEvent::Kind::ReplyCompleted) {
                                                       admissions.erase(event.core_token);
+                                                      turn_settled_pending = true; // M-04
                                                       // Terminal completion: the gateway has
                                                       // consumed any attachment paths by now.
                                                       unlink_flight_paths(event.core_token);
@@ -3650,6 +3659,20 @@ void CompanionController::bridge_worker_loop() {
                 bound = false;
                 set_reachable(false); // before settle: pump must not resubmit into a dead bridge
                 settle_admissions("(gateway disconnected)");
+            }
+            // M-04: turn-settled compaction supply (Phase 0.1 decision:
+            // session.stats re-read on settle, not polling). Runs here,
+            // on the worker thread after pump, never inside the event
+            // callback (no reentrant RPC during dispatch).
+            if (bound && turn_settled_pending) {
+                turn_settled_pending = false;
+                std::string stats_error;
+                if (const auto count = bridge.session_compression_count(stats_error);
+                    count.has_value()) {
+                    marshal_core_event(
+                        services::companion::CompanionEvent::compaction_count_observed(
+                            static_cast<int>(*count)));
+                }
             }
         } else if (!bridge_stop_) {
             std::unique_lock<std::mutex> lock(bridge_mutex_);
