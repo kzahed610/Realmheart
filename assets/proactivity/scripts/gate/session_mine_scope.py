@@ -19,7 +19,7 @@ candidate titles are dropped (backstop).
 Config (schedules.yaml `mining:` block, wizard-set at first
 heartbeat): window_days (30), per_pass_cap (10),
 leaf_model ("" = verified-free guard; user may set a model
-or allow_paid_override: true to override — owner M4).
+or allow_paid_override: true to override).
 
 Wake instruction rendered here (single owner, like other
 wakes); this script never POSTs — delivery is the caller's
@@ -123,7 +123,7 @@ def load_title_denylist(root: Path) -> list[str]:
     in_block = False
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("title_substrings:"):
+        if stripped.startswith(("title_substrings:", "deny_title_substrings:")):
             in_block = True
             continue
         if in_block:

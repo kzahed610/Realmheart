@@ -11,3 +11,5 @@ provides_tools:
   - companion_voice_status
   - companion_voice_configure
   - companion_voice_setup
+  - reminder_add
+  - reminder_delete

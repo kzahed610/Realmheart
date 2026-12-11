@@ -132,6 +132,30 @@ class CheckerTests(unittest.TestCase):
             nudges = [p for p in gate.payloads if ":nudge:" in p.get("dedupe_key", "")]
             self.assertEqual(nudges, [])
 
+    def test_paused_postcheck_retains_reminder(self) -> None:
+        # HCW-025: nudge into a paused gate must not consume.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            watched = Path(temp) / "watched.txt"
+            watched.write_text("x", encoding="utf-8")
+            os.utime(watched, (T0, T0))
+            self._root_with(root, [_rem(completion={
+                "type": "file_mtime", "value": str(watched)})])
+            gate = FakeGate()
+            rc.run_check(root, now=lambda: DUE, gate_process=gate)
+            gate.verdicts = [("SILENT", "paused")]
+            r = rc.run_check(root, now=lambda: DUE + 900, gate_process=gate)
+            self.assertEqual(r["actions"][0]["outcome"], "absent")
+            store = json.loads((root / "state" / "reminders.json").read_text())
+            self.assertEqual(len(store), 1)  # retained for retry
+            outcomes = (root / "state" / "reminder-outcomes.jsonl")
+            self.assertFalse(outcomes.exists())  # nothing logged yet
+            # unpaused retry: nudge fires, reminder consumed, outcome logged
+            r = rc.run_check(root, now=lambda: DUE + 960, gate_process=gate)
+            self.assertEqual(r["actions"][0]["outcome"], "absent")
+            store = json.loads((root / "state" / "reminders.json").read_text())
+            self.assertEqual(store, [])
+
     def test_simulate_writes_no_store(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

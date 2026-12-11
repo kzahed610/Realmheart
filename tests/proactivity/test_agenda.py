@@ -24,6 +24,21 @@ gate = _load("gate_route_agenda", "gate_route.py")
 
 
 class AgendaTests(unittest.TestCase):
+    def test_corrupt_rejected_fails_closed(self) -> None:
+        # P8-F05: corrupt rejected.json must refuse, not []-open.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            (root / "state" / "rejected.json").write_text("{corrupt", encoding="utf-8")
+            r = agenda.add_item(root, "Some idea", "body", "manual",
+                                "manual", "consult", now=lambda: 10)
+            self.assertFalse(r["created"])
+            self.assertEqual(r["reason"], "rejected_unreadable")
+            self.assertTrue(agenda.is_rejected(root, "manual", "Some idea", "body"))
+            rj = agenda.reject(root, "manual", "Other", "", "why", now=lambda: 11)
+            self.assertFalse(rj["rejected"])
+            self.assertEqual(rj["reason"], "rejected_unreadable")
+
     def test_add_demote_and_dedupe(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

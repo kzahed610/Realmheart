@@ -1,4 +1,4 @@
-# Agenda-writer instruction (DRAFT — owner approval pending, not wired live)
+# Agenda-writer instruction (appended to escalate/briefing contexts)
 
 For the main agent, appended to escalate/briefing contexts once
 approved. Steals from OpenClaw's heartbeat prompt discipline:

@@ -181,13 +181,20 @@ def _run_pass(root: Path, store: list, ts: int, simulate: bool,
             actions.append({"id": rid, "action": "postcheck",
                             "outcome": outcome, "detail": detail})
             if outcome == "absent":
-                _fire(process, root, {
+                verdict = _fire(process, root, {
                     "route": "reminder",
                     "title": f"Still pending: {title}",
                     "body": f"Reminder due {_fmt_local(due_ts)} shows no sign of being done ({detail}).",
                     "urgency": "normal",
                     "dedupe_key": f"reminder:{rid}:nudge:{due_ts}",
                 }, simulate)
+                if _keep_pending(verdict):
+                    # Paused gate: retain for retry next pass instead
+                    # of consuming the reminder + losing the nudge
+                    # (HCW-025). Outcome is re-evaluated next pass.
+                    actions[-1]["verdict"] = verdict
+                    remaining.append(rem)
+                    continue
             else:
                 actions[-1]["nudge"] = False
             if not simulate:

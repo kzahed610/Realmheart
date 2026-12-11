@@ -268,6 +268,7 @@ TIER_RULES = DEFAULT_RULES + (
     "  api_key_env: GATE_TEST_KEY\n"
     "  daily_limit: 20\n"
     "  max_retries: 5\n"
+    "  allow_paid_override: true\n"
 )
 
 
@@ -280,6 +281,7 @@ CIRCUIT_RULES = DEFAULT_RULES + (
     "  max_retries: 0\n"
     "  circuit_threshold: 5\n"
     "  circuit_cooldown_hours: 24\n"
+    "  allow_paid_override: true\n"
 )
 
 
@@ -439,6 +441,38 @@ class DeciderTests(unittest.TestCase):
             state = json.loads((root / "state/tier-circuit.json").read_text())
             self.assertEqual(state["decider"]["paused_until"], 0)
             self.assertEqual(state["decider"]["failures"], 4)
+
+    def test_paid_model_blocked_without_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = DEFAULT_RULES + (
+                "decision_tier:\n  enabled: true\n  model: some-paid-model\n"
+                "  api_key_env: GATE_TEST_KEY\n  daily_limit: 20\n"
+                "  max_retries: 0\n")
+            env = self._setup(root, rules)
+            fn, calls = fake_transport(
+                [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Guard event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r.get("decider_error"), "paid_model_blocked")
+            self.assertEqual(calls, [])  # zero dispatches
+
+    def test_free_suffix_model_passes_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = DEFAULT_RULES + (
+                "decision_tier:\n  enabled: true\n  model: some/model:free\n"
+                "  api_key_env: GATE_TEST_KEY\n  daily_limit: 20\n"
+                "  max_retries: 0\n")
+            env = self._setup(root, rules)
+            fn, calls = fake_transport(
+                [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Free event", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r.get("model_verdict"), "INBOX")
+            self.assertEqual(len(calls), 1)
 
     def test_budget_cap_blocks_tier(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

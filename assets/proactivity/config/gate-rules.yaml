@@ -33,3 +33,5 @@ decision_tier:
   escalate_daily_limit: 6
   circuit_threshold: 5
   circuit_cooldown_hours: 24
+  # allowed_models: []  # empty = only the shipped default model
+  # allow_paid_override: false

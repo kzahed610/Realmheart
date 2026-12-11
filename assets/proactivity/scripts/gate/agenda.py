@@ -49,6 +49,26 @@ def _read_array(path: Path) -> list:
         return []
 
 
+class _CorruptStore(Exception):
+    pass
+
+
+def _read_rejected(root: Path) -> list:
+    """Strict rejected.json read (P8-F05): corrupt/unreadable is
+    NOT an empty list. Callers fail closed (refuse add/reject,
+    treat unknown as rejected) instead of fail-open []."""
+    path = root / "state" / "rejected.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise _CorruptStore(str(path)) from exc
+    if not isinstance(data, list):
+        raise _CorruptStore(str(path))
+    return data
+
+
 def _write_array(path: Path, items: list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -105,7 +125,11 @@ def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
         if isinstance(it, dict) and it.get("hash") == digest and it.get("status") == "open":
             return {"created": False, "reason": "duplicate-open", "id": digest[:12]}
     # A rejected idea never becomes an agenda item.
-    rejected = _read_array(root / "state" / "rejected.json")
+    try:
+        rejected = _read_rejected(root)
+    except _CorruptStore:
+        return {"created": False, "reason": "rejected_unreadable",
+                "id": digest[:12]}
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
         return {"created": False, "reason": "rejected", "id": digest[:12]}
     final_safety, demoted = _demote(title, body, safety)
@@ -147,7 +171,11 @@ def _reject_locked(root: Path, route: str, title: str, body: str, reason: str,
                    now=time.time) -> dict:
     digest = content_hash(route, title, body)
     path = root / "state" / "rejected.json"
-    entries = _read_array(path)
+    try:
+        entries = _read_rejected(root)
+    except _CorruptStore:
+        return {"rejected": False, "reason": "rejected_unreadable",
+                "id": digest[:12]}
     if any(isinstance(e, dict) and e.get("hash") == digest for e in entries):
         return {"rejected": False, "reason": "already-rejected", "id": digest[:12]}
     entries.append({"hash": digest, "title": title, "route": route,
@@ -182,8 +210,12 @@ def reject_by_id(root: Path, notice_id: str, now=time.time) -> dict:
 
 def is_rejected(root: Path, route: str, title: str, body: str) -> bool:
     digest = content_hash(route, title, body)
+    try:
+        entries = _read_rejected(root)
+    except _CorruptStore:
+        return True  # fail closed: unknown state counts as rejected
     return any(isinstance(e, dict) and e.get("hash") == digest
-               for e in _read_array(root / "state" / "rejected.json"))
+               for e in entries)
 
 
 def default_root() -> Path:

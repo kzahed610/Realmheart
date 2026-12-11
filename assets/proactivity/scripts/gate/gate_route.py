@@ -46,7 +46,7 @@ from pathlib import Path
 
 LEDGER_PRUNE_SECONDS = 7 * 24 * 3600
 
-# Approved tier-2 prompt (owner R3 review, 2026-12-10). Tokens are
+# Approved tier-2 prompt (user R3 review). Tokens are
 # substituted via str.replace (values are plain text, no format).
 DECIDE_PROMPT = """You are the triage layer for a personal proactive assistant.
 Decide ONE verdict for the payload below. Rules:
@@ -83,6 +83,8 @@ DECIDE_DEFAULTS = {
     "escalate_daily_limit": 6,
     "circuit_threshold": 5,
     "circuit_cooldown_hours": 24,
+    "allowed_models": [],
+    "allow_paid_override": False,
 }
 RETRYABLE_STATUSES = {500, 502, 503, 504}
 LOW_CONFIDENCE = 0.4
@@ -118,6 +120,7 @@ def load_rules(root: Path) -> dict:
             continue
         if stripped.startswith("- ") and current in (
             "drop_patterns", "pass_routes", "never_drop_patterns",
+            "allowed_models",
         ):
             item = stripped[2:].strip()
             if len(item) >= 2 and item[0] == '"' and item[-1] == '"':
@@ -125,7 +128,10 @@ def load_rules(root: Path) -> dict:
                 item = item[1:-1].replace("\\\\", "\\").replace('\\"', '"')
             elif len(item) >= 2 and item[0] == "'" and item[-1] == "'":
                 item = item[1:-1]
-            rules[current].append(item)
+            if current == "allowed_models":
+                rules["decision_tier"]["allowed_models"].append(item)
+            else:
+                rules[current].append(item)
             continue
         if ":" in stripped:
             key, _, value = stripped.partition(":")
@@ -159,6 +165,11 @@ def load_rules(root: Path) -> dict:
                         tier[key] = max(0, int(value))
                     except ValueError:
                         pass
+                elif key == "allowed_models":
+                    tier["allowed_models"] = []
+                    current = "allowed_models"
+                elif key == "allow_paid_override":
+                    tier["allow_paid_override"] = value.lower() in ("true", "yes", "on")
                 elif key in ("model", "api_key_env") and value:
                     tier[key] = value
                 continue
@@ -510,6 +521,21 @@ def _circuit_notify(root: Path, ts: int, dec: dict) -> None:
         pass
 
 
+def _allowed_models_blocked(model: str, allowed: list, override: bool) -> bool:
+    """Mechanical free-model guard (P8-F10): True when the configured
+    model must NOT be dispatched. :free-suffixed ids always pass;
+    otherwise the model must be allowlisted (empty allowlist =
+    only the shipped free-tier default), unless the user set
+    allow_paid_override."""
+    if override:
+        return False
+    if model.endswith(":free"):
+        return False
+    if allowed:
+        return model not in allowed
+    return model != DECIDE_DEFAULTS["model"]
+
+
 def consult_decider(payload: dict, root: Path, tier: dict, now,
                     transport=gemini_transport, sleep=time.sleep,
                     env_file: Path | None = None) -> dict:
@@ -530,6 +556,12 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
     limit = int(tier.get("daily_limit", 0))
     if budget["calls"] >= limit:
         return {"outcome": None, "detail": "budget_exceeded", "attempts": 0}
+    # Mechanical free-model guard (P8-F10): unlisted models never
+    # dispatch (zero calls); rules verdict carries the event.
+    if _allowed_models_blocked(str(tier.get("model", "")),
+                                tier.get("allowed_models") or [],
+                                bool(tier.get("allow_paid_override"))):
+        return {"outcome": None, "detail": "paid_model_blocked", "attempts": 0}
     api_key = read_env_value(env_file or companion_env_file(), tier.get("api_key_env", "GEMINI_API_KEY"))
     if not api_key:
         return {"outcome": None, "detail": "tier_unavailable:no_key", "attempts": 0}
@@ -773,6 +805,17 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     # Rejected-file check (slice 7): content the user has refused
     # before never surfaces again. Audit-only, no ledger poison.
     rejected = _read_json_array(root / "state" / "rejected.json")
+    _rej_path = root / "state" / "rejected.json"
+    if _rej_path.is_file() and not rejected:
+        try:
+            _raw_rej = json.loads(_rej_path.read_text(encoding="utf-8"))
+            if not isinstance(_raw_rej, list):
+                result["rejected_unreadable"] = True
+        except (OSError, ValueError, UnicodeDecodeError):
+            # Corrupt rejected store: fail-open here would silently
+            # re-surface refused ideas; visible flag + audit trail
+            # instead of silencing the whole gate (P8-F05 note).
+            result["rejected_unreadable"] = True
     # Rejected compares the BASE digest: "never again" for this
     # text applies to every occurrence (slice 11).
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
