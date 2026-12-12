@@ -3939,6 +3939,12 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             // again (clip state untouched, restore is instant; evaded
             // widgets reappear at their evaded rect and return home
             // when the marker expires).
+            // DUCT-TAPE (noted 2026-12-12, feature closed): the 250ms
+            // floor is a timing guess, not a compositor guarantee.
+            // Proper fix if this ever resurfaces: mirror the mark-mode
+            // flight path — capture on a worker thread after polling
+            // the real unmap, reply deferred — instead of this
+            // synchronous UI-thread settle.
             const bool was_revealed = revealed_;
             if (was_revealed || gtk_widget_get_mapped(window_)) {
                 gtk_widget_set_visible(window_, FALSE);
