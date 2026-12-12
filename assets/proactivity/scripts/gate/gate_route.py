@@ -395,7 +395,16 @@ def rejected_digest_text(root: Path) -> str:
 
 def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
     """One generateContent POST. Returns (status, reply_text).
-    Non-200 bodies are NOT returned (may echo request material)."""
+    Non-200 bodies are NOT returned (may echo request material).
+
+    M-28 (recorded deviation, Proactivity §11 amendment 2026-12-10 +
+    §13 amendment 2026-12-12): tiers 1+2 are collapsed into this one
+    generative call by owner decision, and this transport speaks ONLY
+    to the Gemini endpoint — `model` must be a Gemini id. A non-Gemini
+    `:free` id passes the cost guard, then fails here (404-class) and
+    the gate falls back to the rules verdict. Generalising the
+    transport (or building the Decisions API tier-1) is future work,
+    not silent drift."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],

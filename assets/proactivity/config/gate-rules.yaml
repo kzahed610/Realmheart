@@ -30,6 +30,11 @@ interrupt_budget:
 # Tier-2 model decider (slice 4). Dormant until enabled; --decide
 # on the CLI consults it once (budget-counted). Key by env NAME
 # only; the value lives in the companion .env (0600).
+# M-28: tiers 1+2 collapsed into one generative call (owner-approved,
+# Proactivity §11 amendment 2026-12-10) and the shipped transport is
+# Gemini-endpoint only — `model` must be a Gemini id; other vendors'
+# :free ids pass the cost guard but fail at transport (rules verdict
+# carries the event). See gate_route.gemini_transport.
 decision_tier:
   enabled: false
   model: gemini-3.5-flash-lite
