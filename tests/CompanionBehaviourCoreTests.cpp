@@ -621,6 +621,49 @@ void test_proactive_cards_and_quiet_queue() {
     require(has(effects, EffectKind::DismissCard), "dismissal emits durable effect");
 }
 
+void test_voice_capture_failed_exits_voice() {
+    // L-12: capture death in Listening exits voice to IdleVisible.
+    {
+        BehaviourCore core = listening_core();
+        require(core.voice_active(), "capture-fail: listening is voice-active");
+        auto effects = core.handle(CompanionEvent::voice_capture_failed());
+        require(!core.voice_active(), "capture-fail: listening exits voice");
+        require_state(core, CompanionState::IdleVisible,
+                      "capture-fail: listening lands IdleVisible");
+        require(has(effects, EffectKind::StopListening),
+                "capture-fail: StopListening emitted");
+    }
+    // Speaking: TTS stopped too.
+    {
+        BehaviourCore core = speaking_core();
+        auto effects = core.handle(CompanionEvent::voice_capture_failed());
+        require(!core.voice_active(), "capture-fail: speaking exits voice");
+        require_state(core, CompanionState::IdleVisible,
+                      "capture-fail: speaking lands IdleVisible");
+        require(has(effects, EffectKind::StopTts), "capture-fail: StopTts emitted");
+    }
+    // Thinking: state preserved, voice off; completion lands IdleVisible.
+    {
+        BehaviourCore core = listening_core();
+        auto sent = core.handle(CompanionEvent::speech_final("hello there"));
+        const std::string token = token_of(sent, EffectKind::SendPrompt);
+        require_state(core, CompanionState::Thinking, "capture-fail: driven to Thinking");
+        core.handle(CompanionEvent::voice_capture_failed());
+        require_state(core, CompanionState::Thinking,
+                      "capture-fail: Thinking state preserved");
+        require(!core.voice_active(), "capture-fail: Thinking voice off");
+        core.handle(CompanionEvent::reply_completed("an answer", token));
+        require_state(core, CompanionState::IdleVisible,
+                      "capture-fail: completion lands IdleVisible");
+    }
+    // No voice active: no-op.
+    {
+        BehaviourCore core = landed();
+        auto effects = core.handle(CompanionEvent::voice_capture_failed());
+        require(effects.empty(), "capture-fail: idle no-op");
+    }
+}
+
 void test_compaction_renewal_threshold() {
     BehaviourCore core = landed();
     auto effects = core.handle(CompanionEvent::compaction_count_observed(2));
@@ -1318,6 +1361,7 @@ int main() {
     test_annotation_esc_and_typed_paths();
     test_proactive_cards_and_quiet_queue();
     test_compaction_renewal_threshold();
+    test_voice_capture_failed_exits_voice();
     test_wake_and_close_interpretations();
     test_proactivity_paused_event();
     test_token_routing_drops_stale_and_duplicates();

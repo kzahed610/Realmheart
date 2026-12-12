@@ -2524,11 +2524,29 @@ void CompanionController::start_voice_spotting() {
             on_voice_frame(samples, count);
         },
         [this](const std::string& error) {
-            if (voice_phase_ == VoicePhase::Spotting) {
-                voice_phase_ = VoicePhase::Idle;
-                wake_spotter_.stop();
-                set_subtitle("Voice unavailable: " + error);
+            // L-12: capture death surfaces in EVERY voice phase, not
+            // just Spotting. Previously a mid-exchange parec death in
+            // Listening/Speaking/Thinking produced no subtitle and no
+            // phase change — the user spoke into silence until core
+            // timeouts expired voice mode without explanation. Now:
+            // stop engines, invalidate in-flight STT, fire the core
+            // exit path (VoiceCaptureFailed -> exit_voice), subtitle.
+            const VoicePhase phase = voice_phase_;
+            if (phase == VoicePhase::Idle) {
+                return;
             }
+            wake_spotter_.stop();
+            stop_tts_playback();
+            ++stt_generation_;
+            stt_queue_.clear();
+            vad_.reset();
+            utterance_text_.clear();
+            utterance_finalizing_ = false;
+            voice_phase_ = VoicePhase::Idle;
+            if (phase != VoicePhase::Spotting) {
+                fire_core(services::companion::CompanionEvent::voice_capture_failed());
+            }
+            set_subtitle("Voice unavailable: " + error);
         });
     if (!captured) {
         voice_phase_ = VoicePhase::Idle;

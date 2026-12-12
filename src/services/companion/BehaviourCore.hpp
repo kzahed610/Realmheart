@@ -127,6 +127,7 @@ struct CompanionEvent {
         SessionRenewed,          // flag: success
         InboxCardDismissed,      // token: notice id
         VoiceSetupFinished,      // token: engine kind; flag: ok; text: detail
+        VoiceCaptureFailed,      // L-12: widget mic capture died mid-exchange
         UserRequestedNewSession, // UI button: cancel current turn state, start fresh
         ProactivityPaused,       // global pause sentinel appeared (widget-side detection)
     };
@@ -161,6 +162,7 @@ struct CompanionEvent {
     static CompanionEvent proactive_notice(std::string notice_id, std::string summary,
                                            NoticeSource source, Urgency urgency);
     static CompanionEvent voice_setup_finished(std::string engine, bool ok, std::string detail);
+    static CompanionEvent voice_capture_failed();
     static CompanionEvent quiet_context_changed(bool active, QuietReason reason);
     static CompanionEvent wake_word_detected();
     static CompanionEvent speech_interim(std::string text);

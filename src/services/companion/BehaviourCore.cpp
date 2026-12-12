@@ -97,6 +97,11 @@ CompanionEvent CompanionEvent::voice_setup_finished(std::string engine, bool ok,
     return event;
 }
 
+CompanionEvent CompanionEvent::voice_capture_failed() {
+    // L-12: no payload — the widget owns the error text (subtitle).
+    return simple(Kind::VoiceCaptureFailed);
+}
+
 CompanionEvent CompanionEvent::quiet_context_changed(bool active, QuietReason reason) {
     CompanionEvent event = simple(Kind::QuietContextChanged);
     event.flag = active;
@@ -983,6 +988,20 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                                   std::to_string(pending_attachments_.size()) +
                                   " held — send when ready";
             effects.push_back(std::move(dropped_status));
+        }
+        return effects;
+    }
+
+    if (event.kind == CompanionEvent::Kind::VoiceCaptureFailed) {
+        // L-12: widget mic capture died mid-exchange (parec gone).
+        // Exit voice cleanly instead of stranding the user speaking
+        // into silence until timeouts expire unexplained. Thinking
+        // keeps its state — the pending reply still completes and
+        // lands IdleVisible now that voice_active_ is false.
+        const bool was_speaking = state_ == CompanionState::Speaking;
+        exit_voice(effects, was_speaking);
+        if (state_ == CompanionState::Listening || state_ == CompanionState::Speaking) {
+            state_ = CompanionState::IdleVisible;
         }
         return effects;
     }
