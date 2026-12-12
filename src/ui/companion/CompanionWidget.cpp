@@ -1268,41 +1268,94 @@ void CompanionController::on_inbox_never_again_clicked(GtkButton* button, gpoint
     if (notice_id == nullptr) {
         return;
     }
-    // Record the refusal (fire-and-forget; agenda.py resolves the
-    // pending entry by id), then dismiss like the ✕ button.
+    const std::string id = notice_id;
+    // L-06: "never again" dismisses ONLY once the rejection is
+    // durably recorded. The old flow dismissed unconditionally
+    // (fire-and-forget spawn, result only g_debug'd) — a missing
+    // proactivity tree silently lost the user's explicit refusal
+    // while the UI behaved as if recorded. Now: silenced child
+    // stdio, bounded 5s wait (force-exit on expiry), failure keeps
+    // the card + warns + subtitles; the plain ✕ dismiss still works.
+    const auto fail_keep_card = [self](const std::string& detail) {
+        g_warning("companion: never-again not recorded: %s", detail.c_str());
+        self->set_subtitle("Couldn't record 'never again' — card kept");
+    };
     const char* cfg = g_get_user_config_dir();
     const char* python = g_find_program_in_path("python3");
-    if (cfg != nullptr && python != nullptr) {
-        const std::string root = std::string(cfg) + "/realmheart/proactivity";
-        const std::string script = root + "/scripts/gate/agenda.py";
-        const std::string id = notice_id;
-        GError* error = nullptr;
-        auto* proc = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, python, script.c_str(),
-                                      "--root", root.c_str(), "reject-by-id", id.c_str(), nullptr);
-        if (proc != nullptr) {
-            g_subprocess_wait_async(
-                proc, nullptr,
-                [](GObject* source, GAsyncResult* result, gpointer) {
-                    GError* err = nullptr;
-                    const gboolean ok = g_subprocess_wait_finish(G_SUBPROCESS(source), result, &err);
-                    if (!ok || !g_subprocess_get_exit_status(G_SUBPROCESS(source)) == 0) {
-                        g_debug("companion: agenda reject-by-id failed (ok=%d status=%d): %s",
-                                ok ? 1 : 0,
-                                g_subprocess_get_exit_status(G_SUBPROCESS(source)),
-                                err != nullptr ? err->message : "nonzero exit");
-                    }
-                    if (err != nullptr) {
-                        g_error_free(err);
-                    }
-                    g_object_unref(source);
-                },
-                nullptr);
-        } else if (error != nullptr) {
-            g_debug("companion: agenda spawn failed: %s", error->message);
+    if (cfg == nullptr || python == nullptr) {
+        fail_keep_card("agenda tool unavailable");
+        return;
+    }
+    const std::string root = std::string(cfg) + "/realmheart/proactivity";
+    const std::string script = root + "/scripts/gate/agenda.py";
+    GError* error = nullptr;
+    auto* proc = g_subprocess_new(
+        // Child stdio silenced (this GLib has no STDIN_SILENCE flag;
+        // agenda.py never reads stdin).
+        static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                      G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+        &error, python, script.c_str(), "--root", root.c_str(), "reject-by-id", id.c_str(),
+        nullptr);
+    if (proc == nullptr) {
+        const std::string detail = error != nullptr ? error->message : "spawn failed";
+        if (error != nullptr) {
             g_error_free(error);
         }
+        fail_keep_card(detail);
+        return;
     }
-    self->fire_core(services::companion::CompanionEvent::inbox_card_dismissed(notice_id));
+    struct NeverAgainFlight {
+        CompanionController* self = nullptr;
+        std::shared_ptr<std::atomic_bool> alive;
+        std::string notice_id;
+        GSubprocess* proc = nullptr; // flight's own ref
+        guint timeout_id = 0;
+    };
+    auto* flight = new NeverAgainFlight{self, self->alive_, id, proc, 0};
+    g_object_ref(proc); // flight's ref (released in the wait callback)
+    flight->timeout_id = g_timeout_add_seconds(
+        5,
+        +[](gpointer data) -> gboolean {
+            auto* f = static_cast<NeverAgainFlight*>(data);
+            f->timeout_id = 0;
+            if (f->proc != nullptr) {
+                g_subprocess_force_exit(f->proc);
+            }
+            return G_SOURCE_REMOVE;
+        },
+        flight);
+    g_subprocess_wait_async(
+        proc, nullptr,
+        +[](GObject* source, GAsyncResult* result, gpointer data) {
+            auto* f = static_cast<NeverAgainFlight*>(data);
+            if (f->timeout_id != 0) {
+                g_source_remove(f->timeout_id);
+            }
+            GError* err = nullptr;
+            const gboolean ok =
+                g_subprocess_wait_finish(G_SUBPROCESS(source), result, &err);
+            const int status =
+                ok ? static_cast<int>(g_subprocess_get_exit_status(G_SUBPROCESS(source))) : -1;
+            g_object_unref(source);
+            if (f->proc != nullptr) {
+                g_object_unref(f->proc);
+            }
+            if (err != nullptr) {
+                g_error_free(err);
+            }
+            if (f->alive->load()) {
+                if (ok && status == 0) {
+                    f->self->fire_core(services::companion::CompanionEvent::inbox_card_dismissed(
+                        f->notice_id.c_str()));
+                } else {
+                    g_warning("companion: agenda reject-by-id failed (ok=%d status=%d)",
+                              ok ? 1 : 0, status);
+                    f->self->set_subtitle("Couldn't record 'never again' — card kept");
+                }
+            }
+            delete f;
+        },
+        flight);
 }
 
 void CompanionController::show_panel_document(services::companion::PanelDocument document, std::string title) {
