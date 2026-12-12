@@ -244,6 +244,19 @@ def _companion_voice_configure(args: dict, **_) -> str:
         if not isinstance(args["enabled"], bool):
             return "Error: companion_voice_configure field enabled must be a boolean"
         payload["enabled"] = args["enabled"]
+    # M-21: a command-template change executes on the next voice job.
+    # Require the model's explicit confirmation flag, which it may set
+    # ONLY after the user confirmed the exact command in conversation.
+    # The widget re-validates (defense in depth) and refuses unconfirmed
+    # changes before saving anything.
+    if "confirm_command_change" in args:
+        if not isinstance(args["confirm_command_change"], bool):
+            return "Error: companion_voice_configure field confirm_command_change must be a boolean"
+        payload["confirm_command_change"] = args["confirm_command_change"]
+    if "command" in args and args.get("confirm_command_change") is not True:
+        return ("Error: companion_voice_configure command changes need "
+                "confirm_command_change=true — set it only after the user "
+                "explicitly confirmed this exact command in this conversation")
     for key in ("backend", "command", "model", "voice", "phrase", "endpoint",
                 "cloud_model", "api_key_env"):
         if key in args:
@@ -624,6 +637,8 @@ def register(ctx) -> None:
             "Switch or configure a voice engine (wake|stt|tts) backend (local|cloud) at any time. "
             "Cloud engines take endpoint + cloud_model + api_key_env (environment variable NAME "
             "only, never the key itself). Local engines take a command template and model path. "
+            "Changing a local command template requires confirm_command_change=true — set it "
+            "only after the user explicitly confirmed the exact command in this conversation. "
             "Wake phrase is plain text matched against transcribed windows — no keyword "
             "retraining."
         ),
@@ -636,7 +651,8 @@ def register(ctx) -> None:
                     "engine": {"type": "string", "enum": ["wake", "stt", "tts"]},
                     "enabled": {"type": "boolean", "description": "Voice consent gate: false stops the always-on microphone immediately; true (re)starts spotting."},
                     "backend": {"type": "string", "enum": ["local", "cloud"]},
-                    "command": {"type": "string", "description": "Local command template."},
+                    "command": {"type": "string", "description": "Local command template. Changing it requires confirm_command_change=true after explicit user confirmation of the exact command."},
+                    "confirm_command_change": {"type": "boolean", "description": "Set true only after the user explicitly confirmed the exact new command template in this conversation. Required for any command change."},
                     "model": {"type": "string", "description": "Local model path (for TTS: adapter script path)."},
                     "voice": {"type": "string"},
                     "phrase": {"type": "string", "description": "Wake phrase."},

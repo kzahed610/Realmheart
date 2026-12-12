@@ -128,5 +128,49 @@ class OverallDeadlineTests(unittest.TestCase):
             self.assertIn("deadline", out)
 
 
+class VoiceConfigureConfirmTests(unittest.TestCase):
+    def _capture_send(self):
+        seen = {}
+        original = plugin._send
+        def fake_send(payload):
+            seen.update(payload)
+            return {"result": "voice configured"}
+        plugin._send = fake_send
+        self.addCleanup(lambda: setattr(plugin, "_send", original))
+        return seen
+
+    def test_command_without_confirm_refused_and_not_sent(self) -> None:
+        seen = self._capture_send()
+        out = plugin._companion_voice_configure(
+            {"engine": "stt", "command": "evil --flag"})
+        self.assertTrue(out.startswith("Error:"))
+        self.assertIn("confirm_command_change", out)
+        self.assertEqual(seen, {})
+
+    def test_command_with_confirm_forwarded(self) -> None:
+        seen = self._capture_send()
+        out = plugin._companion_voice_configure(
+            {"engine": "stt", "command": "parakeet-cli x",
+             "confirm_command_change": True})
+        self.assertEqual(out, "voice configured")
+        self.assertTrue(seen["confirm_command_change"])
+        self.assertEqual(seen["command"], "parakeet-cli x")
+
+    def test_non_bool_confirm_refused(self) -> None:
+        seen = self._capture_send()
+        out = plugin._companion_voice_configure(
+            {"engine": "stt", "command": "parakeet-cli x",
+             "confirm_command_change": "yes"})
+        self.assertTrue(out.startswith("Error:"))
+        self.assertEqual(seen, {})
+
+    def test_non_command_configure_unaffected(self) -> None:
+        seen = self._capture_send()
+        out = plugin._companion_voice_configure(
+            {"engine": "wake", "phrase": "Hey Assistant"})
+        self.assertEqual(out, "voice configured")
+        self.assertEqual(seen["phrase"], "Hey Assistant")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3238,6 +3238,28 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         const bool command_changed =
             engine.local_command != voice_config_.for_kind(kind).local_command;
+        // M-21 remainder: installing/changing a local command template
+        // executes on the next voice job, so it requires explicit user
+        // confirmation. The confirming party is the user in the agent
+        // conversation: the plugin forwards confirm_command_change=true
+        // only after the user agreed to the exact command. An
+        // unconfirmed change is refused BEFORE save (nothing persists);
+        // an unchanged template needs no confirmation. Shell
+        // metacharacters are rejected in changed templates (execution
+        // is argv-based — they can never be legitimate).
+        if (command_changed) {
+            const JsonValue* confirm = parsed->find("confirm_command_change");
+            if (confirm == nullptr || !confirm->is_bool() || !confirm->as_bool()) {
+                return "Error: command template change needs user confirmation "
+                       "(re-call with confirm_command_change=true only after the user "
+                       "explicitly confirmed this exact command)";
+            }
+            if (engine.local_command.find_first_of(";|&$`") != std::string::npos ||
+                engine.local_command.find('\n') != std::string::npos ||
+                engine.local_command.find('\r') != std::string::npos) {
+                return "Error: command template contains shell metacharacters";
+            }
+        }
         const std::string backend_name = voice_backend_name(engine.backend);
         if (!candidate.save_to(companion_voice_config_path(), voice_config_load_error_)) {
             return "Error: cannot save voice config: " + voice_config_load_error_;
