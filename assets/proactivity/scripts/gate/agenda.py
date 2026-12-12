@@ -145,17 +145,21 @@ class _StoreLock:
 def add_item(root: Path, title: str, body: str, route: str, source: str,
              safety: str, now=time.time, expected_outcome: str = "",
              horizon: str = "", cost_estimate: str = "",
-             checkpoint: str = "") -> dict:
+             checkpoint: str = "", proposal_path: str = "",
+             proposal_command: str = "", proposal_permissions: str = "") -> dict:
     with _StoreLock(root):
         return _add_item_locked(root, title, body, route, source, safety, now,
                                 expected_outcome, horizon, cost_estimate,
-                                checkpoint)
+                                checkpoint, proposal_path, proposal_command,
+                                proposal_permissions)
 
 
 def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
                      safety: str, now=time.time,
                      expected_outcome: str = "", horizon: str = "",
-                     cost_estimate: str = "", checkpoint: str = "") -> dict:
+                     cost_estimate: str = "", checkpoint: str = "",
+                     proposal_path: str = "", proposal_command: str = "",
+                     proposal_permissions: str = "") -> dict:
     # M-27: provenance is mandatory — no provenance, no agenda item.
     digest = content_hash(route, title, body)
     if not _source_inventoried(source) or not route.strip():
@@ -188,6 +192,15 @@ def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
         "safety": final_safety, "demoted_from": "auto" if demoted else None,
         "status": "open",
     }
+    # L-15: structured scaffold-proposal fields (§5: exact path,
+    # command, permissions). Present only when a proposal supplied
+    # any of them — ordinary items keep their exact legacy shape.
+    if proposal_path or proposal_command or proposal_permissions:
+        item["proposal"] = {
+            "path": proposal_path[:500],
+            "command": proposal_command[:500],
+            "permissions": proposal_permissions[:200],
+        }
     items.append(item)
     _write_array(path, items)
     return {"created": True, "id": item["id"], "safety": final_safety, "demoted": demoted}

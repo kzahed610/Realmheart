@@ -104,6 +104,90 @@ class ScaffoldGateTests(unittest.TestCase):
                         simulate=True, now=lambda: NOW)
             self.assertFalse((root / "state" / "reports.jsonl").exists())
 
+    def test_refuse_class_writes_consult_agenda_l15(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _setup(root)  # nothing approved
+            r = sg.run_gate(root, "cron_jobs", "cron_job", "proactivity-x",
+                            path="~/.config/realmheart/proactivity/scripts/x.py",
+                            command="python3 x.py --run",
+                            permissions="user (no network)",
+                            now=lambda: NOW)
+            self.assertEqual(r["verdict"], "REFUSE_CLASS")
+            self.assertTrue(r["agenda"]["created"])
+            self.assertEqual(r["agenda"]["id"], r["agenda"]["id"])
+            items = json.loads(
+                (root / "state" / "agenda.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(items), 1)
+            item = items[0]
+            self.assertEqual(item["safety"], "consult")
+            self.assertEqual(item["status"], "open")
+            self.assertEqual(item["route"], "scaffold")
+            self.assertEqual(item["provenance"]["source"],
+                             "scaffold:cron_jobs")
+            self.assertEqual(item["proposal"]["path"],
+                             "~/.config/realmheart/proactivity/scripts/x.py")
+            self.assertEqual(item["proposal"]["command"], "python3 x.py --run")
+            self.assertEqual(item["proposal"]["permissions"],
+                             "user (no network)")
+            self.assertIn("Path: ~/.config", item["body"])
+            # Reports mirror still written, with structured ref fields.
+            entries, _ = rp.list_reports(root, kind="scaffold")
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["ref"]["command"],
+                             "python3 x.py --run")
+            # Same proposal again: duplicate-open, still one item.
+            r2 = sg.run_gate(root, "cron_jobs", "cron_job", "proactivity-x",
+                             path="~/.config/realmheart/proactivity/scripts/x.py",
+                             command="python3 x.py --run",
+                             permissions="user (no network)",
+                             now=lambda: NOW + 10)
+            self.assertFalse(r2["agenda"]["created"])
+            self.assertEqual(r2["agenda"]["reason"], "duplicate-open")
+            items = json.loads(
+                (root / "state" / "agenda.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(items), 1)
+
+    def test_allow_and_simulate_write_no_agenda_l15(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _setup(root, approved="cron_jobs")
+            r = sg.run_gate(root, "cron_jobs", "cron_job", "proactivity-x",
+                            now=lambda: NOW)
+            self.assertEqual(r["verdict"], "ALLOW")
+            self.assertNotIn("agenda", r)
+            self.assertFalse((root / "state" / "agenda.json").exists())
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _setup(root)  # REFUSE_CLASS path, but simulate
+            r = sg.run_gate(root, "cron_jobs", "cron_job", "proactivity-x",
+                            simulate=True, now=lambda: NOW)
+            self.assertEqual(r["verdict"], "REFUSE_CLASS")
+            self.assertNotIn("agenda", r)
+            self.assertFalse((root / "state" / "agenda.json").exists())
+            self.assertFalse((root / "state" / "reports.jsonl").exists())
+
+    def test_cli_proposal_flags_l15(self) -> None:
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _setup(root)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = sg.main(["--root", str(root), "--class", "cron_jobs",
+                              "--kind", "cron_job", "--selector",
+                              "proactivity-y", "--path", "/tmp/y.py",
+                              "--command", "python3 y.py",
+                              "--permissions", "user"])
+            self.assertEqual(rc, 3)
+            result = json.loads(out.getvalue())
+            self.assertTrue(result["agenda"]["created"])
+            items = json.loads(
+                (root / "state" / "agenda.json").read_text(encoding="utf-8"))
+            self.assertEqual(items[0]["proposal"]["command"],
+                             "python3 y.py")
+
 
 class ReportsTests(unittest.TestCase):
     def test_append_list_filter_and_corrupt_tolerance(self) -> None:

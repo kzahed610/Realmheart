@@ -28,6 +28,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reports as reports_mod  # noqa: E402
 
+try:
+    import agenda as agenda_mod  # noqa: E402
+except Exception:  # consult-agenda write is an enhancement; reports mirror remains
+    agenda_mod = None
+
 
 def load_classes(root: Path) -> dict:
     path = root / "config" / "consent-classes.yaml"
@@ -99,10 +104,18 @@ def evaluate(root: Path, cls: str, kind: str, selector: str) -> dict:
 
 def run_gate(root: Path, cls: str, kind: str, selector: str,
              action: str = "install", detail: str = "",
+             path: str = "", command: str = "", permissions: str = "",
              simulate: bool = False, now=time.time) -> dict:
+    # L-15: structured proposal fields (§5 exact path/command/
+    # permissions), bounded at the boundary.
+    path = str(path or "")[:500]
+    command = str(command or "")[:500]
+    permissions = str(permissions or "")[:200]
     result = evaluate(root, cls, kind, selector)
     result.update({"ts": int(now()), "class": cls, "kind": kind,
                    "selector": selector, "action": action,
+                   "path": path, "command": command,
+                   "permissions": permissions,
                    "simulate": simulate})
     if not simulate:
         title = {
@@ -115,8 +128,48 @@ def run_gate(root: Path, cls: str, kind: str, selector: str,
             root, "scaffold", title,
             detail or result["reason"],
             ref={"class": cls, "kind": kind, "selector": selector,
-                 "verdict": result["verdict"], "action": action},
+                 "verdict": result["verdict"], "action": action,
+                 "path": path, "command": command,
+                 "permissions": permissions},
             now=now)
+        if result["verdict"] == "REFUSE_CLASS":
+            # L-15/§5: a refused-class proposal lands as a consult
+            # agenda item carrying the exact path/command/permissions
+            # (mechanical, not agent-memory-dependent). The reports
+            # entry above stays as the audit mirror. Best-effort:
+            # agenda failure is reported in the result, never fatal.
+            if agenda_mod is None:
+                result["agenda"] = {"created": False,
+                                    "reason": "agenda_unavailable"}
+            else:
+                body = (
+                    "Scaffold proposal (REFUSE_CLASS — consent class "
+                    "not approved).\n"
+                    f"Action: {action}\n"
+                    f"Class: {cls}\n"
+                    f"Source: {kind}:{selector}\n"
+                    f"Path: {path or '(unspecified)'}\n"
+                    f"Command: {command or '(unspecified)'}\n"
+                    f"Permissions: {permissions or '(unspecified)'}\n"
+                    f"Gate reason: {result['reason']}\n"
+                    f"{detail}"
+                )
+                try:
+                    result["agenda"] = agenda_mod.add_item(
+                        root,
+                        title=f"Scaffold proposal needs approval: "
+                              f"{kind}:{selector} ({cls})",
+                        body=body, route="scaffold",
+                        source=f"scaffold:{cls}", safety="consult",
+                        now=now,
+                        expected_outcome="User approves or rejects "
+                                         "this scaffold proposal.",
+                        proposal_path=path, proposal_command=command,
+                        proposal_permissions=permissions)
+                except Exception as exc:
+                    result["agenda"] = {
+                        "created": False,
+                        "reason": f"agenda_error:{type(exc).__name__}"}
     return result
 
 
@@ -140,10 +193,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--action", default="install",
                     choices=["install", "proposed"])
     ap.add_argument("--detail", default="")
+    # L-15: §5 structured proposal fields for the consult agenda item.
+    ap.add_argument("--path", default="")
+    ap.add_argument("--command", default="")
+    ap.add_argument("--permissions", default="")
     ap.add_argument("--simulate", action="store_true")
     args = ap.parse_args(argv)
     result = run_gate(args.root, args.cls, args.kind, args.selector,
                       action=args.action, detail=args.detail,
+                      path=args.path, command=args.command,
+                      permissions=args.permissions,
                       simulate=args.simulate)
     print(json.dumps(result, ensure_ascii=False))
     return EXIT_CODES[result["verdict"]]
