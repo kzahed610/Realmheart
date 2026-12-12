@@ -10,11 +10,13 @@ namespace realmheart::services::companion {
 
 // Capture pipeline: one Wayland screencopy -> one PNG (the user's drawn
 // crop, or the full frame for an explicit fullscreen capture). There is
-// deliberately NO OCR pass and NO content gate: captures are only ever
-// initiated by an explicit user gesture (mark-area drag or the
-// Fullscreen button) and are sent exactly as taken. Proactive/agent
-// runs have no capture capability at all (Proactivity amendments
-// 2026-12-09 A2). The single remaining context guard is for
+// deliberately NO OCR pass and NO content gate: user captures are only
+// ever initiated by an explicit user gesture (mark-area drag or the
+// Fullscreen button) and are sent exactly as taken. Agent-initiated
+// capture exists only via companion_point_at see_screen, which applies
+// the browser-focus guard below (fail-closed) and conceal/evades the
+// widget first; proactive runs still have no capture path (Proactivity
+// amendments 2026-12-09 A2). The single remaining context guard is for
 // agent-initiated annotation: see window_class_is_browser below.
 struct CaptureServiceRequest {
     std::string connector; // output connector for screencopy

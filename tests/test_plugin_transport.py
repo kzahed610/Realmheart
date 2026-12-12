@@ -56,6 +56,25 @@ class FiniteNumberTests(unittest.TestCase):
         # bool duration ignored, not coerced to 1.
         self.assertNotIn("duration_ms", seen)
 
+    def test_point_at_see_screen_strict_bool_only(self) -> None:
+        seen = {}
+        original = plugin._send
+        def fake_send(payload):
+            seen.update(payload)
+            return {"result": "ok"}
+        plugin._send = fake_send
+        try:
+            plugin._companion_point_at({"x": 0, "y": 0, "see_screen": True})
+            self.assertIs(seen.get("see_screen"), True)
+            seen.clear()
+            plugin._companion_point_at({"x": 0, "y": 0, "see_screen": 1})
+            self.assertNotIn("see_screen", seen)
+            seen.clear()
+            plugin._companion_point_at({"x": 0, "y": 0, "see_screen": "yes"})
+            self.assertNotIn("see_screen", seen)
+        finally:
+            plugin._send = original
+
 
 class ErrorBoundTests(unittest.TestCase):
     def test_err_bounded_single_line(self) -> None:

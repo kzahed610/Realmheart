@@ -143,6 +143,8 @@ def _companion_point_at(args: dict, **_) -> str:
     payload = {"tool": "point_at", "x": x, "y": y, "shape": shape}
     if isinstance(args.get("label"), str) and args["label"]:
         payload["label"] = args["label"]
+    if args.get("see_screen") is True:
+        payload["see_screen"] = True
     if _is_finite_number(args.get("duration_ms")):
         payload["duration_ms"] = int(args["duration_ms"])
     try:
@@ -519,7 +521,12 @@ def register(ctx) -> None:
             "Draw a temporary marker (circle, rectangle, or arrow) at screen coordinates "
             "on the user's display to direct their attention. The marker is click-through, "
             "fades after duration_ms, and never modifies apps or documents. Coordinates are "
-            "logical output pixels (origin top-left of the output)."
+            "logical output pixels (origin top-left of the output). With see_screen=true, "
+            "also capture a full screenshot of the output (the widget hides or moves aside "
+            "for the shot), deliver it to you inline as a follow-up hidden message, and "
+            "return the recognized on-screen windows with their rectangles so you can point "
+            "precisely without guessing pixels. Pass x=0, y=0 with see_screen=true to "
+            "screenshot without drawing a marker."
         ),
         schema={
             "name": "companion_point_at",
@@ -536,6 +543,14 @@ def register(ctx) -> None:
                     },
                     "label": {"type": "string", "description": "Optional text label by the marker."},
                     "duration_ms": {"type": "integer", "description": "How long to show (default 4000)."},
+                    "see_screen": {
+                        "type": "boolean",
+                        "description": (
+                            "Also capture a full screenshot of the output, deliver it to you "
+                            "inline as a follow-up hidden message, and return recognized "
+                            "on-screen windows with rectangles. x=0,y=0 = screenshot only."
+                        ),
+                    },
                 },
                 "required": ["x", "y"],
             },

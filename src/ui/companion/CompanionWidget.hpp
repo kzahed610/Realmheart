@@ -1,6 +1,7 @@
 #pragma once
 
 #include "services/HyprlandEventMonitor.hpp"
+#include "services/HyprlandSession.hpp"
 #include "services/companion/BehaviourCore.hpp"
 #include "services/companion/CaptureService.hpp"
 #include "services/companion/CursorEvader.hpp"
@@ -161,6 +162,10 @@ private:
     // Focused window class via hyprctl (point_at browser guard);
     // nullopt = probe failed (caller fails closed).
     [[nodiscard]] std::optional<std::string> focused_window_class() const;
+    // point_at see_screen: bounded (2s) Hyprland window snapshot for
+    // the recognized-elements list (nullopt on timeout/failure).
+    [[nodiscard]] std::optional<services::HyprlandSessionSnapshot>
+    hyprland_snapshot_bounded() const;
     void set_subtitle(const std::string& text);
     void submit_entry_text();
     // Runs one core event, applies its effects, and returns them so callers

@@ -1717,6 +1717,32 @@ std::optional<std::string> CompanionController::focused_window_class() const {
     return future.get();
 }
 
+std::optional<services::HyprlandSessionSnapshot>
+CompanionController::hyprland_snapshot_bounded() const {
+    // Same bounded-probe pattern as focused_window_class (worker
+    // thread, hard 2s bound, UI thread never wedges on hyprctl).
+    auto promise = std::make_shared<
+        std::promise<std::optional<services::HyprlandSessionSnapshot>>>();
+    auto future = promise->get_future();
+    std::thread([promise]() {
+        core::CommandOptions options;
+        options.max_output_bytes = 256 * 1024;
+        auto snapshot = services::HyprlandSession::read(options);
+        std::optional<services::HyprlandSessionSnapshot> result;
+        if (snapshot.available) {
+            result = std::move(snapshot);
+        }
+        try {
+            promise->set_value(std::move(result));
+        } catch (...) {
+        }
+    }).detach();
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        return std::nullopt;
+    }
+    return future.get();
+}
+
 void CompanionController::begin_manual_capture() {
     const std::uint64_t generation = ++annotation_gen_;
     auto started = services::companion::CompanionEvent::annotation_mark_started();
@@ -3822,11 +3848,133 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                                     ? static_cast<int>(std::clamp(
                                           duration_value->as_int(4000), 500LL, 30000LL))
                                     : 4000;
-        const std::size_t dropped =
-            ensure_annotation().show_shapes({std::move(shape)}, duration_ms);
-        // L-08: distinct ack when the cap evicted the oldest mark —
-        // the agent must know its earlier mark is gone.
-        return dropped > 0 ? "point shown (oldest mark dropped, cap 16)" : "point shown";
+        const JsonValue* see_screen_value = parsed->find("see_screen");
+        const bool see_screen = see_screen_value != nullptr &&
+                                see_screen_value->is_bool() &&
+                                see_screen_value->as_bool();
+        std::string suffix;
+        if (see_screen) {
+            // Choreography: the widget must not be in its own
+            // screenshot. Target inside the widget rect -> evade it
+            // aside (mark-mode CursorEvader logic, avoid-rect on the
+            // target); otherwise conceal for the shot and restore
+            // exactly what was hidden. Capture runs synchronously on
+            // the UI thread (~100ms screencopy) while concealed —
+            // invisible by construction; the settle sleep lets the
+            // compositor present the unconcealed/evaded frame first.
+            const auto [mon_w, mon_h] = monitor_geometry_size();
+            const int win_w = gtk_widget_get_width(window_) > 0
+                                  ? gtk_widget_get_width(window_)
+                                  : 560;
+            const int win_h = gtk_widget_get_height(window_) > 0
+                                  ? gtk_widget_get_height(window_)
+                                  : 600;
+            if (evade_screen_width_ <= 0) {
+                evader_.reset(mon_w, mon_h, win_w, win_h);
+                evade_screen_width_ = mon_w;
+                evade_screen_height_ = mon_h;
+            }
+            const int px = static_cast<int>(x);
+            const int py = static_cast<int>(y);
+            const services::companion::EvadeRect widget_rect =
+                evader_.current_rect();
+            const bool target_near_widget =
+                px >= widget_rect.x - 48 &&
+                px < widget_rect.x + widget_rect.width + 48 &&
+                py >= widget_rect.y - 48 &&
+                py < widget_rect.y + widget_rect.height + 48;
+            bool evaded = false;
+            if (target_near_widget && revealed_) {
+                evader_.set_avoid_rect(
+                    services::companion::EvadeRect{px - 90, py - 90, 180, 180});
+                if (const auto rect = evader_.update(px, py, 0);
+                    rect.has_value() && !evader_.should_hide()) {
+                    apply_evade_rect(*rect);
+                    evaded = true;
+                }
+                evader_.set_avoid_rect(std::nullopt);
+            }
+            const bool concealed = !evaded && revealed_;
+            if (concealed) {
+                set_revealed(false);
+            }
+            g_usleep(120 * 1000);
+            services::companion::CaptureServiceRequest request;
+            request.connector = monitor_connector();
+            request.fullscreen = true;
+            const auto outcome = services::companion::run_capture(request);
+            if (concealed) {
+                set_revealed(true);
+            }
+            if (!outcome.ok) {
+                return "Error: see_screen capture failed (" + outcome.error + ")";
+            }
+            // Inline delivery: follow-up hidden turn carrying the PNG
+            // (bridge attachments; vision-capable models see it,
+            // others receive only the text). The window list below
+            // rides this tool result immediately either way.
+            const std::string token =
+                "ext-hidden-" + std::to_string(++panel_notice_seq_);
+            const std::string text =
+                "System note: screenshot of the user's screen, captured because you "
+                "asked to see it via companion_point_at see_screen (the companion "
+                "widget was " +
+                std::string(evaded ? "moved aside" : "hidden") +
+                " for the shot). The image is inline context for you only. "
+                "Recognized windows were listed in your tool result. Reply "
+                "NO_REPLY unless you need to act on what you see.";
+            outstanding_tokens_[token] = OutstandingInfo{
+                g_get_monotonic_time() + 120LL * 1000000LL, true, text, false};
+            BridgeCommand command{BridgeCommand::Kind::Submit, token, text, true};
+            command.attachments = {outcome.image_path};
+            enqueue_bridge_command(std::move(command));
+            suffix = "; screenshot attached in a follow-up hidden message";
+            if (const auto snapshot = hyprland_snapshot_bounded();
+                snapshot.has_value() && snapshot->available) {
+                int shown = 0;
+                for (const auto& win : snapshot->windows) {
+                    if (!win.has_geometry || shown >= 24) {
+                        continue;
+                    }
+                    std::string title = win.title;
+                    for (char& c : title) {
+                        if (c == '\n' || c == '\r') {
+                            c = ' ';
+                        }
+                    }
+                    if (title.size() > 60) {
+                        title.resize(60);
+                    }
+                    suffix += "\n- " + win.app_id + " \"" + title + "\" rect=" +
+                              std::to_string(win.at_x) + "," +
+                              std::to_string(win.at_y) + " " +
+                              std::to_string(win.width) + "x" +
+                              std::to_string(win.height) + " ws" +
+                              std::to_string(win.workspace_id) +
+                              (win.active ? " [active]" : "");
+                    ++shown;
+                }
+                if (shown == 0) {
+                    suffix += "\n(no window geometry available)";
+                }
+            } else {
+                suffix += "\n(window list unavailable)";
+            }
+        }
+        const bool screenshot_only = see_screen && x == 0.0 && y == 0.0;
+        std::string ack = "point shown";
+        if (!screenshot_only) {
+            const std::size_t dropped =
+                ensure_annotation().show_shapes({std::move(shape)}, duration_ms);
+            // L-08: distinct ack when the cap evicted the oldest mark —
+            // the agent must know its earlier mark is gone.
+            if (dropped > 0) {
+                ack += " (oldest mark dropped, cap 16)";
+            }
+        } else {
+            ack = "screenshot captured";
+        }
+        return ack + suffix;
     }
     if (tool == "inbox_card") {
         std::string id = str_field("id");
