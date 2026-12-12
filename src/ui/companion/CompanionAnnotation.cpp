@@ -89,7 +89,10 @@ void CompanionAnnotation::build_window() {
     region_mode_ = -1;
     region_w_ = 0;
     region_h_ = 0;
-    gtk_widget_add_tick_callback(window_, on_tick, this, nullptr);
+    // L-04: no tick callback — apply_input_region_now() runs at
+    // show/realize time and again on map (on_map retry). The old
+    // per-frame tick re-checked an unchanged region every frame for
+    // the surface's whole mapped life.
 }
 
 bool CompanionAnnotation::visible() const {
@@ -232,15 +235,6 @@ void CompanionAnnotation::apply_input_region_now() {
 
 void CompanionAnnotation::on_map(GtkWidget* /*window*/, gpointer data) {
     static_cast<CompanionAnnotation*>(data)->apply_input_region_now();
-}
-
-gboolean CompanionAnnotation::on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data) {
-    auto* self = static_cast<CompanionAnnotation*>(data);
-    if (!gtk_widget_get_mapped(widget)) {
-        return G_SOURCE_CONTINUE;
-    }
-    self->apply_input_region_now();
-    return G_SOURCE_CONTINUE;
 }
 
 void CompanionAnnotation::draw_shapes(GtkDrawingArea* /*area*/, cairo_t* cr, int /*width*/,

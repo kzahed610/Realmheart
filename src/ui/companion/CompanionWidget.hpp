@@ -178,7 +178,9 @@ private:
     static void on_inbox_dismiss_clicked(GtkButton* button, gpointer data);
     static void on_inbox_never_again_clicked(GtkButton* button, gpointer data);
     static void on_backdrop_resize(GtkWidget* widget, int width, int height, gpointer data);
-    static gboolean on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
+    // L-04: input-region maintenance on map/size-allocate signals
+    // (was a perpetual per-frame tick on an always-mapped surface).
+    void apply_hotspot_input_region();
 
     GtkApplication* application_ = nullptr;
     int monitor_index_ = -1;
@@ -191,6 +193,7 @@ private:
     GtkWidget* backdrop_fill_ = nullptr;
     GtkWidget* backdrop_contour_ = nullptr;
     GtkWidget* transcript_label_ = nullptr;
+    guint delta_flush_source_id_ = 0; // L-04: coalesced transcript-label flush (idle)
     GtkWidget* scrolled_ = nullptr;
     GtkWidget* subtitle_label_ = nullptr;
     GtkWidget* status_label_ = nullptr;

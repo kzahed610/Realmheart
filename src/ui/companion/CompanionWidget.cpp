@@ -409,6 +409,10 @@ CompanionController::~CompanionController() {
         g_source_remove(hidden_hold_source_id_);
         hidden_hold_source_id_ = 0;
     }
+    if (delta_flush_source_id_ != 0) { // L-04: coalesced label flush
+        g_source_remove(delta_flush_source_id_);
+        delta_flush_source_id_ = 0;
+    }
     for (auto& [kind, entry] : timeouts_) {
         (void)kind;
         g_source_remove(entry.first);
@@ -741,7 +745,21 @@ void CompanionController::build_hotspot() {
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), commit_pixel);
     gtk_window_set_child(GTK_WINDOW(hotspot_window_), overlay);
 
-    gtk_widget_add_tick_callback(hotspot_window_, on_hotspot_tick, this, nullptr);
+    // L-04: apply the input region on map + allocation change only.
+    // (The old tick callback woke the frame clock every frame on
+    // this always-mapped surface, forever, even when size never
+    // changed — the early-out still cost the wakeup.)
+    g_signal_connect(hotspot_window_, "map",
+                     G_CALLBACK(+[](GtkWidget* /*widget*/, gpointer data) {
+                         static_cast<CompanionController*>(data)->apply_hotspot_input_region();
+                     }),
+                     this);
+    g_signal_connect(hotspot_window_, "size-allocate",
+                     G_CALLBACK(+[](GtkWidget* /*widget*/, GtkAllocation* /*allocation*/,
+                                    gpointer data) {
+                         static_cast<CompanionController*>(data)->apply_hotspot_input_region();
+                     }),
+                     this);
     gtk_window_present(GTK_WINDOW(hotspot_window_));
 }
 
@@ -850,8 +868,23 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     ++transcript_generation_;
                 }
                 transcript_text_ += effect.text;
-                if (transcript_label_ != nullptr) {
-                    gtk_label_set_text(GTK_LABEL(transcript_label_), transcript_text_.c_str());
+                // L-04: coalesce label updates — every delta used to
+                // reset the ENTIRE transcript label (O(n²) over a long
+                // reply, full re-layout per token). Append to the
+                // string now; one idle flush sets the label once for
+                // the whole queued burst.
+                if (transcript_label_ != nullptr && delta_flush_source_id_ == 0) {
+                    delta_flush_source_id_ = g_idle_add(
+                        +[](gpointer data) -> gboolean {
+                            auto* self = static_cast<CompanionController*>(data);
+                            self->delta_flush_source_id_ = 0;
+                            if (self->transcript_label_ != nullptr) {
+                                gtk_label_set_text(GTK_LABEL(self->transcript_label_),
+                                                   self->transcript_text_.c_str());
+                            }
+                            return G_SOURCE_REMOVE;
+                        },
+                        this);
                 }
                 break;
             case EffectKind::PresentNudge:
@@ -3566,21 +3599,28 @@ void CompanionController::on_backdrop_resize(GtkWidget* /*widget*/, int width, i
     static_cast<CompanionController*>(data)->update_input_region(width, height);
 }
 
-gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data) {
-    auto* self = static_cast<CompanionController*>(data);
+void CompanionController::apply_hotspot_input_region() {
+    // L-04: driven by map/size-allocate signals (was a per-frame tick).
+    // The size-allocate signal covers the pre-stretch default-size
+    // correction the tick comment used to describe: the first real
+    // allocation re-applies the centred strip.
+    GtkWidget* widget = hotspot_window_;
+    if (widget == nullptr) {
+        return;
+    }
     const int width = gtk_widget_get_width(widget);
     const int height = gtk_widget_get_height(widget);
     if (width <= 0 || height <= 0) {
-        return G_SOURCE_CONTINUE;
+        return;
     }
-    if (width == self->hotspot_region_width_ && height == self->hotspot_region_height_) {
-        return G_SOURCE_CONTINUE;
+    if (width == hotspot_region_width_ && height == hotspot_region_height_) {
+        return;
     }
-    self->hotspot_region_width_ = width;
-    self->hotspot_region_height_ = height;
+    hotspot_region_width_ = width;
+    hotspot_region_height_ = height;
     GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(widget));
     if (surface == nullptr) {
-        return G_SOURCE_CONTINUE;
+        return;
     }
     const int strip_width = std::min(240, width);
     cairo_region_t* region = cairo_region_create();
@@ -3593,9 +3633,6 @@ gboolean CompanionController::on_hotspot_tick(GtkWidget* widget, GdkFrameClock* 
     cairo_region_union_rectangle(region, &rect);
     gdk_surface_set_input_region(surface, region);
     cairo_region_destroy(region);
-    // Persistent: the first tick may see the pre-stretch default size; keep
-    // correcting the strip whenever the allocation changes (monitor moves).
-    return G_SOURCE_CONTINUE;
 }
 
 // --- Bridge worker (slice 2) ---------------------------------------------------
@@ -3821,6 +3858,21 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
                 // shows no reply text (Bug B). Flushed on show/complete.
                 inflight_reply_buffer_ += event.text;
                 inflight_buffering_ = true;
+                // L-04: cap the hidden buffer (was unbounded on top of
+                // the unbounded transcript). Over cap, drop the oldest
+                // span (keeping a 64KiB slack rebuild margin) behind a
+                // one-time truncation marker.
+                constexpr std::size_t kInflightCap = 256 * 1024;
+                if (inflight_reply_buffer_.size() > kInflightCap) {
+                    const std::size_t excess =
+                        inflight_reply_buffer_.size() - (kInflightCap - 64 * 1024);
+                    inflight_reply_buffer_.erase(0, excess);
+                    constexpr const char* kTruncMarker = "[…earlier reply truncated…]\n";
+                    if (!inflight_reply_buffer_.starts_with(kTruncMarker)) {
+                        inflight_reply_buffer_ = std::string(kTruncMarker) +
+                                                 inflight_reply_buffer_;
+                    }
+                }
             }
             fire_core(services::companion::CompanionEvent::reply_delta(event.text, event.core_token));
             break;

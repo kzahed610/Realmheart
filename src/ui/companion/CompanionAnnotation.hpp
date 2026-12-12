@@ -60,7 +60,6 @@ private:
     void finish_selection(bool has_rect, int x, int y, int width, int height);
     void cancel_hide_timeout();
     static void draw_shapes(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data);
-    static gboolean on_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer data);
     static void on_drag_begin(GtkGestureDrag* /*gesture*/, double x, double y, gpointer data);
     static void on_motion(GtkEventControllerMotion* /*controller*/, double x, double y, gpointer data);
     static void on_drag_update(GtkGestureDrag* /*gesture*/, double offset_x, double offset_y,
