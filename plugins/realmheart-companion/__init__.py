@@ -605,8 +605,9 @@ def register(ctx) -> None:
         handler=_companion_voice_status,
         description=(
             "Report the companion widget's voice engine configuration and readiness: per-engine "
-            "backend (local/cloud), endpoint/model or command/model, readiness probes (wake model "
-            "files, STT binary, Linnet install), and the last setup outcome. Local engines are "
+            "backend (local/cloud), endpoint/model or command/model, readiness probes (wake "
+            "spotter stack: STT model + parakeet-server, STT binary, Linnet install), and the "
+            "last setup outcome. Local engines are "
             "suggested defaults; cloud is used only when configured."
         ),
         schema={
@@ -623,7 +624,8 @@ def register(ctx) -> None:
             "Switch or configure a voice engine (wake|stt|tts) backend (local|cloud) at any time. "
             "Cloud engines take endpoint + cloud_model + api_key_env (environment variable NAME "
             "only, never the key itself). Local engines take a command template and model path. "
-            "Wake phrase is plain text, no retraining."
+            "Wake phrase is plain text matched against transcribed windows — no keyword "
+            "retraining."
         ),
         schema={
             "name": "companion_voice_configure",
@@ -651,8 +653,10 @@ def register(ctx) -> None:
         toolset="realmheart_companion",
         handler=_companion_voice_setup,
         description=(
-            "Pull and install the suggested local voice stack for an engine (wake: Sherpa-ONNX KWS "
-            "model, sha256-verified; stt: transcribe.cpp runtime + Parakeet 110M GGUF; tts: verifies "
+            "Pull and install the suggested local voice stack for an engine (wake: ensures the "
+            "Parakeet STT stack the windowed-ASR spotter verifies phrases against — "
+            "sha256-verified parakeet.cpp runtime + Parakeet 110M GGUF; stt: same parakeet.cpp "
+            "runtime + Parakeet 110M GGUF; tts: verifies "
             "the Linnet install). Runs in the background on the widget; poll companion_voice_status "
             "for the outcome. Setup failures are reported back via status, never hidden."
         ),

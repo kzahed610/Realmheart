@@ -40,9 +40,10 @@ struct VoiceConfig {
     [[nodiscard]] const VoiceEngineConfig& for_kind(VoiceEngineKind kind) const;
     VoiceEngineConfig& for_kind(VoiceEngineKind kind);
 
-    // Suggested defaults: local engines everywhere (Sherpa-ONNX wake,
-    // Parakeet 110M STT, Linnet TTS). Suggestions only — the user's
-    // configured choice always wins and can be switched at any time.
+    // Suggested defaults: local engines everywhere (windowed-ASR wake
+    // spotter over the Parakeet STT stack, Parakeet 110M STT, Linnet
+    // TTS; L-27). Suggestions only — the user's configured choice
+    // always wins and can be switched at any time.
     [[nodiscard]] static VoiceConfig suggested_defaults();
 
     [[nodiscard]] bool load_from(const std::filesystem::path& path, std::string& error);

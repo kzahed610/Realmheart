@@ -31,6 +31,12 @@ int main() {
         require(config.stt.backend == VoiceBackend::Local, "default stt is local");
         require(config.tts.backend == VoiceBackend::Local, "default tts is local");
         require(config.wake.phrase == "Hey Assistant", "default wake phrase");
+        // L-27: dead sherpa KWS default repurposed to the STT stack
+        // the windowed spotter actually probes (phrase unchanged).
+        require(config.wake.local_model_path == config.stt.local_model_path,
+                "wake default model is the spotter STT stack (L-27)");
+        require(config.wake.local_model_path.find("sherpa") == std::string::npos,
+                "no dead sherpa default wake path (L-27)");
         require(config.stt.local_command.find("parakeet-cli transcribe") != std::string::npos,
                 "default stt command targets parakeet-cli");
         require(config.tts.voice == "linnet-en-f1", "default tts voice is linnet f1");

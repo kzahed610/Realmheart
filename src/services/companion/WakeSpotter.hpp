@@ -9,10 +9,12 @@
 
 namespace realmheart::services::companion {
 
-// Wake-word spotter backed by the bundled python helper
-// (assets/companion/wake_spotter.py, sherpa-onnx KWS). PCM frames are
-// written to the helper's stdin; READY/WAKE/ERROR lines come back on
-// stdout. All callbacks run on the caller's GLib main context.
+// Wake-phrase spotter backed by the bundled python helper
+// (assets/companion/wake_spotter.py: sliding-window Parakeet ASR
+// verification against parakeet-server; L-27 — not sherpa KWS).
+// PCM frames are written to the helper's stdin; READY/WAKE/ERROR
+// lines come back on stdout. All callbacks run on the caller's
+// GLib main context.
 class WakeSpotter {
 public:
     using WakeCallback = std::function<void()>;

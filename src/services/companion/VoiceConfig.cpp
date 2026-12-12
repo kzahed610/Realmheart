@@ -139,8 +139,14 @@ VoiceConfig VoiceConfig::suggested_defaults() {
     VoiceConfig config;
     config.enabled = false; // H-03: text-only until explicitly enabled
     config.wake.phrase = "Hey Assistant";
+    // L-27: the windowed-ASR spotter verifies phrases against the STT
+    // stack (spotter_server probes the STT model + parakeet-server);
+    // there is no sherpa KWS model. The old default pointed at a
+    // sherpa directory nothing downloads or probes — repurposed to
+    // the asset the spotter actually needs. (Phrase unchanged per
+    // owner direction: wake-word rebase is parked separately.)
     config.wake.local_model_path =
-        (companion_voice_models_dir(VoiceEngineKind::Wake) / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01").string();
+        (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
     config.stt.local_command = "parakeet-cli transcribe --model {model} --input {wav} --decoder tdt --json";
     config.stt.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
