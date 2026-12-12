@@ -213,3 +213,27 @@ TEST(HyprlandSessionTest, FallsBackToLegacyMoveDispatcher) {
         "dispatch movetoworkspacesilent 2,address:0xabc\n"
     );
 }
+
+TEST(HyprlandSessionTest, FormatsWindowsSummaryGroupedByWorkspace) {
+    const auto snapshot = HyprlandSession::parse(
+        R"json([
+          {"address":"0xabc","mapped":true,"class":"zen","title":"Teams - Zen Browser","workspace":{"id":1},"focusHistoryID":0},
+          {"address":"0xdef","mapped":true,"class":"kitty","title":"build log","workspace":{"id":2},"focusHistoryID":1},
+          {"address":"0x123","mapped":true,"class":"org.kde.dolphin","title":"Projects","workspace":{"id":2},"focusHistoryID":2}
+        ])json",
+        R"json({"address":"0xdef"})json"
+    );
+    const std::string summary = format_windows_summary(snapshot);
+    EXPECT_NE(summary.find("Focused: kitty \"build log\" (workspace 2)"), std::string::npos);
+    EXPECT_NE(summary.find("ws1: zen \"Teams - Zen Browser\""), std::string::npos);
+    EXPECT_NE(summary.find("ws2: kitty \"build log\"; org.kde.dolphin \"Projects\""),
+              std::string::npos);
+}
+
+TEST(HyprlandSessionTest, FormatsWindowsSummaryEmptyWhenUnavailable) {
+    HyprlandSessionSnapshot unavailable;
+    EXPECT_TRUE(format_windows_summary(unavailable).empty());
+    HyprlandSessionSnapshot empty;
+    empty.available = true;
+    EXPECT_TRUE(format_windows_summary(empty).empty());
+}

@@ -54,4 +54,11 @@ public:
     );
 };
 
+// H12: compact one-line desktop summary for per-send hidden context:
+// focused window first, then windows grouped by workspace. Empty
+// when the snapshot is unavailable or has no windows. Titles are
+// newline-sanitized + truncated; list/total sizes are capped.
+[[nodiscard]] std::string format_windows_summary(
+    const HyprlandSessionSnapshot& snapshot);
+
 } // namespace realmheart::services

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <string>
 
 namespace realmheart::services {
@@ -236,6 +237,80 @@ bool HyprlandSession::move_window_to_workspace(
     );
     return fallback.succeeded() &&
         fallback.output.find("error:") == std::string::npos;
+}
+
+std::string format_windows_summary(const HyprlandSessionSnapshot& snapshot) {
+    if (!snapshot.available || snapshot.windows.empty()) {
+        return {};
+    }
+    const auto clean = [](std::string text, std::size_t cap) {
+        for (char& c : text) {
+            if (c == '\n' || c == '\r') {
+                c = ' ';
+            }
+        }
+        if (text.size() > cap) {
+            text.resize(cap);
+            text += "~";
+        }
+        return text;
+    };
+    constexpr std::size_t kMaxWindows = 20;
+    constexpr std::size_t kMaxChars = 1400;
+    std::string out;
+    const HyprlandSessionWindow* focused = nullptr;
+    for (const auto& window : snapshot.windows) {
+        if (window.active) {
+            focused = &window;
+            break;
+        }
+    }
+    if (focused != nullptr) {
+        out += "Focused: " + clean(focused->app_id, 40) + " \"" +
+               clean(focused->title, 60) + "\" (workspace " +
+               std::to_string(focused->workspace_id) + "). ";
+    }
+    out += "Windows:";
+    // Group by workspace (snapshot order is active-first, so runs of
+    // one workspace are NOT contiguous — collect per-workspace lists).
+    std::map<int, std::vector<const HyprlandSessionWindow*>> by_ws;
+    for (const auto& window : snapshot.windows) {
+        by_ws[window.workspace_id].push_back(&window);
+    }
+    std::size_t shown = 0;
+    bool stop = false;
+    for (const auto& [ws, wins] : by_ws) {
+        if (stop) {
+            break;
+        }
+        out += " ws" + std::to_string(ws) + ":";
+        bool first_in_ws = true;
+        for (const HyprlandSessionWindow* window : wins) {
+            if (shown >= kMaxWindows) {
+                stop = true;
+                break;
+            }
+            out += (first_in_ws ? " " : "; ");
+            first_in_ws = false;
+            out += clean(window->app_id, 40) + " \"" +
+                   clean(window->title, 60) + "\"";
+            if (window->fullscreen) {
+                out += " [fullscreen]";
+            }
+            ++shown;
+            if (out.size() > kMaxChars) {
+                stop = true;
+                break;
+            }
+        }
+    }
+    if (shown < snapshot.windows.size()) {
+        out += "; (+" + std::to_string(snapshot.windows.size() - shown) + " more)";
+    }
+    if (out.size() > kMaxChars) {
+        out.resize(kMaxChars);
+    }
+    return out;
 }
 
 } // namespace realmheart::services

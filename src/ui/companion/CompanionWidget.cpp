@@ -1062,6 +1062,21 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // (mechanism A: traces prefix the api_text at the join
                 // below; zero extra model calls).
                 const gint64 now_wall_ms = g_get_real_time() / 1000;
+                // H12: window context on EVERY send (cache fed by the
+                // quiet producer's event-driven refreshes; skipped
+                // when cold/stale instead of blocking on hyprctl).
+                if (hypr_snapshot_cache_.has_value() &&
+                    hypr_snapshot_at_ms_ > 0 &&
+                    now_wall_ms - hypr_snapshot_at_ms_ < 120000) {
+                    if (std::string summary = services::format_windows_summary(
+                            *hypr_snapshot_cache_);
+                        !summary.empty()) {
+                        push_context_trace(
+                            "System note (desktop context at send time): " +
+                            summary +
+                            " Browser window titles name the active tab.");
+                    }
+                }
                 if (last_send_was_voice_) {
                     if (voice_h5_sent_) {
                         // H5.1: small every-spoken-message note.
@@ -2599,6 +2614,9 @@ void CompanionController::refresh_quiet_state() {
         options.max_output_bytes = 1024 * 1024;
         const auto snapshot = services::HyprlandSession::read(options);
         if (snapshot.available) {
+            // H12: cache for per-send window-context traces.
+            hypr_snapshot_cache_ = snapshot;
+            hypr_snapshot_at_ms_ = g_get_real_time() / 1000;
             const auto in_list = [](const std::vector<std::string>& list,
                                     const std::string& app_id) {
                 return std::find(list.begin(), list.end(), app_id) != list.end();

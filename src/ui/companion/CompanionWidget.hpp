@@ -277,6 +277,10 @@ private:
     bool quiet_config_loaded_ = false;
     std::vector<std::string> quiet_apps_;
     std::vector<std::string> quiet_games_;
+    // H12: latest Hyprland snapshot cache (filled by the quiet
+    // producer's refresh; consumed per-send for window context).
+    std::optional<services::HyprlandSessionSnapshot> hypr_snapshot_cache_;
+    gint64 hypr_snapshot_at_ms_ = 0;
     services::companion::VoiceConfig voice_config_;
     bool voice_config_loaded_ = false;
     bool voice_config_present_ = false; // H-04: voice.json existed at first load
