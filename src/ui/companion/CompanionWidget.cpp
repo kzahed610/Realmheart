@@ -3592,6 +3592,20 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
             }
         }
         delete rows;
+    } else {
+        // L-22: transcript-clear marshal — a fresh successor session
+        // must not inherit the predecessor's transcript. Same
+        // generation guard as the seed path: appends that landed
+        // since the marshal belong to the NEW session; keep them.
+        if (self->transcript_generation_.load() == heap->transcript_generation) {
+            self->transcript_text_.clear();
+            self->inflight_reply_buffer_.clear();
+            self->inflight_buffering_ = false;
+            if (self->transcript_label_ != nullptr) {
+                gtk_label_set_text(GTK_LABEL(self->transcript_label_), "");
+            }
+            self->append_transcript("— new session —", false);
+        }
     }
     delete heap;
     return G_SOURCE_REMOVE;
@@ -3612,6 +3626,17 @@ void CompanionController::marshal_seeded_transcript(
                           delete h->rows;
                           delete h;
                       }});
+}
+
+void CompanionController::marshal_transcript_clear() {
+    // L-22: rows == nullptr marks the clear-only marshal (see
+    // on_seeded_transcript_idle). Generation snapshot taken now so
+    // appends racing the idle belong to the successor session.
+    auto* heap = new MarshaledSeeded{this, nullptr, transcript_generation_.load()};
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_seeded_transcript_idle, heap);
+    marshaled_calls_.push_back(
+        MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledSeeded*>(p); }});
 }
 
 void CompanionController::flush_inflight_reply() {
@@ -3840,6 +3865,10 @@ void CompanionController::bridge_worker_loop() {
     // steady state, against the §10 idle budget.
 
     int reconnect_backoff_s = 1;
+    // L-22: set only on the non-pinned delete path — the retry-loop
+    // bind that follows creates a FRESH session whose transcript must
+    // start empty (a resume fallback must never clear).
+    bool transcript_clear_pending = false;
     const auto set_reachable = [this](bool reachable) {
         marshal_core_event(services::companion::CompanionEvent::gateway_reachability(reachable));
     };
@@ -3852,6 +3881,13 @@ void CompanionController::bridge_worker_loop() {
                 first_submit = true;
                 delete_orphans();
                 marshal_seeded_transcript(bridge.take_seeded_transcript());
+                if (transcript_clear_pending) {
+                    // L-22: fresh-create bind (non-pinned delete path):
+                    // no seed rows exist for a brand-new session, so
+                    // clear explicitly instead of inheriting history.
+                    transcript_clear_pending = false;
+                    marshal_transcript_clear();
+                }
                 set_reachable(true);
                 if (new_session_pending) {
                     new_session_pending = false;
@@ -4009,6 +4045,9 @@ void CompanionController::bridge_worker_loop() {
                                 bound = true;
                                 first_submit = true;
                                 set_reachable(true);
+                                // L-22: successor session — do not inherit
+                                // the predecessor's transcript.
+                                marshal_transcript_clear();
                                 marshal_core_event(services::companion::CompanionEvent::session_renewed(true));
                             } else {
                                 bound = false;
@@ -4021,6 +4060,10 @@ void CompanionController::bridge_worker_loop() {
                             orphans.push_back({bridge.session_id(), bridge.session_revision(),
                                                bridge.session_generation()});
                         }
+                        // L-22: the retry bind creates a fresh session;
+                        // flag the transcript clear for it (consumed in
+                        // the bind-success branch above).
+                        transcript_clear_pending = true;
                         bound = false;
                         set_reachable(false); // before settle: pump must not resubmit into a dead bridge
                         settle_admissions("(session replaced)");

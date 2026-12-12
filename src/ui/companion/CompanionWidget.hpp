@@ -135,6 +135,9 @@ private:
     static gboolean on_seeded_transcript_idle(gpointer data);
     void marshal_seeded_transcript(
         std::vector<std::pair<std::string, bool>> rows);
+    // L-22: generation-guarded transcript clear for a fresh successor
+    // session (rows == nullptr in the seeded-marshal idle).
+    void marshal_transcript_clear();
     void flush_inflight_reply();
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
