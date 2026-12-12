@@ -265,5 +265,107 @@ class HeartbeatTests(unittest.TestCase):
             self.assertIn("ts", data)
 
 
+class LaneBNoticeTests(unittest.TestCase):
+    """Phase 1 Lane B: script-tier evidence lines (collect_notices)."""
+
+    def _cfg(self) -> dict:
+        return {"churn_min_changes": 8, "churn_min_apps": 4, "flap_min": 3,
+                "friction_min": 3, "stale_days": 2, "max_lines": 3}
+
+    def _write_obs(self, root: Path, rows: list[dict]) -> None:
+        state = root / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "observations.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def test_first_seen_and_churn_emitted_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows = [{"ts": T0 - 1000, "focused_class": "kitty"}]
+            apps = ["kitty", "zen", "dolphin", "code", "kitty",
+                    "zen", "dolphin", "code", "kitty"]
+            rows += [{"ts": T0 + i * 10, "focused_class": a}
+                     for i, a in enumerate(apps)]
+            self._write_obs(root, rows)
+            state = {"last_fired_ts": T0 - 500}
+            lines, keys = hb.collect_notices(root, state, T0 + 1000, self._cfg())
+            joined = "; ".join(lines)
+            self.assertIn("first-seen app(s) zen", joined)
+            self.assertIn("heavy switching", joined)
+            # dedupe: same state re-run at same ts emits nothing new
+            again, _ = hb.collect_notices(
+                root, {"last_fired_ts": T0 - 500, "last_notice_keys": keys},
+                T0 + 1000, self._cfg())
+            self.assertEqual(again, [])
+
+    def test_focus_flap_and_sleep(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # pre-window history so neither class is "first-seen" here
+            rows = [{"ts": T0 - 1000, "focused_class": "kitty"},
+                    {"ts": T0 - 900, "focused_class": "zen"}]
+            seq = ["kitty", "zen"] * 3 + ["kitty"]
+            rows = [{"ts": T0 + i * 10, "focused_class": a}
+                    for i, a in enumerate(seq)]
+            rows.append({"ts": T0 + 500, "event": "sleep_start"})
+            rows.append({"ts": T0 + 600, "event": "sleep_end"})
+            self._write_obs(root, rows)
+            lines, _ = hb.collect_notices(
+                root, {"last_fired_ts": T0 - 500}, T0 + 1000, self._cfg())
+            joined = "; ".join(lines)
+            self.assertIn("focus loop kitty↔zen", joined)
+            self.assertIn("sleep/wake cycle", joined)
+
+    def test_stale_consult_and_friction(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            (root / "state" / "agenda.json").write_text(json.dumps([
+                {"id": "old1", "title": "scaffold X", "status": "open",
+                 "safety": "consult", "ts": T0 - 3 * 86400},
+                {"id": "new1", "title": "fresh", "status": "open",
+                 "safety": "consult", "ts": T0 - 3600},
+            ]), encoding="utf-8")
+            reports = [{"ts": T0 + 10 * i, "kind": "scaffold",
+                        "ref": {"verdict": "REFUSE_CLASS"}} for i in range(3)]
+            (root / "state" / "reports.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in reports), encoding="utf-8")
+            lines, _ = hb.collect_notices(root, {}, T0 + 1000, self._cfg())
+            joined = "; ".join(lines)
+            self.assertIn("gate friction: 3", joined)
+            self.assertIn('stale consult: "scaffold X" waiting 3d', joined)
+            self.assertNotIn("fresh", joined)
+
+    def test_notices_do_not_trigger_wake_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            (root / "config").mkdir(parents=True, exist_ok=True)
+            (root / "config" / "schedules.yaml").write_text(
+                "heartbeat:\n  enabled: true\n  every: 30m\n", encoding="utf-8")
+            env = root / "companion.env"
+            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
+            (root / "state" / "activity-stamp.json").write_text(
+                json.dumps({"ts": T0}), encoding="utf-8")
+            # not first-check: this activity ts already woke once
+            (root / "state" / "heartbeat-checker-state.json").write_text(
+                json.dumps({"last_wake_activity_ts": T0,
+                            "last_fired_ts": T0 + 1800}), encoding="utf-8")
+            rows = [{"ts": T0 + 2000 + i * 10, "focused_class": a}
+                    for i, a in enumerate(["kitty", "zen", "dolphin", "code",
+                                           "kitty", "zen", "dolphin", "code",
+                                           "kitty"])]
+            self._write_obs(root, rows)
+            r = hb.run_check(root, now=lambda: T0 + 3600, env_file=env,
+                             opener=lambda req, timeout=None: FakeResp())
+            self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
+            self.assertTrue(r["noticed"])  # evidence computed, wake withheld
+
+    def test_template_has_lane_b(self) -> None:
+        self.assertIn("Lane B", hb.WAKE_TEMPLATE)
+        self.assertIn("{noticed_summary}", hb.WAKE_TEMPLATE)
+        self.assertIn("heartbeat-noticed", hb.WAKE_TEMPLATE)
+
+
 if __name__ == "__main__":
     unittest.main()

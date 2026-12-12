@@ -40,6 +40,8 @@ WAKE_TEMPLATE = """[PROACTIVITY HEARTBEAT — idle check]
 You were woken by the script-tier heartbeat after {idle_minutes} minutes without agent activity.
 Signal: {signal_summary}
 State (as of {as_of}): pending notices {pending_summary}; open consult agendas {agenda_summary}; schedule now: {schedule_line}.
+Noticing (script-observed evidence only, Lane B): {noticed_summary}
+Lane B rules: judge only from the Noticed lines and records already named above — do NOT go looking beyond them and do NOT run new probes this wake. Allowed outcomes: ignore it; OR seed at most ONE consult agenda item (deduped as usual, provenance "heartbeat-noticed") for something genuinely useful later; OR surface it in your one card only if it is time-sensitive. Most wakes: Lane B contributes nothing, and that is success.
 Check the agendas and recent activity yourself (records above + agenda tool) and find anything that might need doing; the script's signal is a hint, not a verdict.
 Long-horizon seeding (§21A, note-first, M-26): you may also seed up to 3 long-horizon agenda items for later resumed passes, but only genuine follow-ups spotted in the records above, deduped against open agendas, the rejected file, and the ledger first. Seed via ~/.config/realmheart/proactivity/scripts/gate/agenda.py add --horizon long --cost-estimate "<rough cost>" --checkpoint "<where a resumed pass starts>" — silence is success: seeding sends no card. Actively offer a seeded item only when its relevance window is closing.
 Preference capture (§21B, M-26): if the user overrides a mined prior live, or reacts to a card/agenda during this run, record it via ~/.config/realmheart/proactivity/scripts/gate/preferences.py append (action-class, user-response, inferred, confidence, source). Live reactions override mined priors; never-again taps already promote automatically.
@@ -257,6 +259,176 @@ def _schedule_line(root: Path, now_ts: int) -> str:
     return "no hypothesis recorded"
 
 
+def _load_noticing_cfg(root: Path) -> dict:
+    """Lane B thresholds from schedules.yaml heartbeat.noticing block
+    (line parser like load_interval_s; defaults when absent)."""
+    cfg = {"churn_min_changes": 8, "churn_min_apps": 4, "flap_min": 3,
+           "friction_min": 3, "stale_days": 2, "max_lines": 3}
+    try:
+        lines = (root / "config" / "schedules.yaml").read_text(
+            encoding="utf-8").splitlines()
+    except OSError:
+        return cfg
+    in_noticing = False
+    for line in lines:
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped == "noticing:":
+            in_noticing = True
+            continue
+        if in_noticing:
+            if stripped and indent <= 2:
+                break
+            if ":" in stripped:
+                key, _, val = stripped.partition(":")
+                key = key.strip()
+                if key in cfg:
+                    try:
+                        cfg[key] = max(0, int(val.strip()))
+                    except ValueError:
+                        pass
+    return cfg
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _hm(ts: int) -> str:
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def collect_notices(root: Path, state: dict, ts: int,
+                    cfg: dict) -> tuple[list[str], dict]:
+    """Lane B (Phase 1): deterministic evidence lines from already-
+    collected state since the last wake. Pure reducers over
+    observations/reports/agenda files; no model calls, no new
+    probing. Returns (emitted_lines, merged_notice_keys). Dedupe:
+    a key repeats only at a higher count than last wake. Notices
+    enrich wakes; they never trigger one alone (v1)."""
+    last_fired = int(state.get("last_fired_ts", 0) or 0)
+    since = max(last_fired, ts - 86400) if last_fired else ts - 86400
+    prev_keys = state.get("last_notice_keys")
+    if not isinstance(prev_keys, dict):
+        prev_keys = {}
+    candidates = []  # (priority, key, count, line)
+
+    # --- observations: focus sequence, first-seen, flap, sleep ---
+    obs: list[dict] = []
+    for name in ("observations.jsonl.1", "observations.jsonl"):
+        obs.extend(_read_jsonl(root / "state" / name))
+    pre_classes = set()
+    window_obs = []
+    for entry in obs:
+        ets = int(entry.get("ts", 0) or 0)
+        cls = str(entry.get("focused_class") or "")
+        if ets < since:
+            if cls:
+                pre_classes.add(cls)
+        elif cls or entry.get("event") in ("sleep_start", "sleep_end"):
+            window_obs.append(entry)
+    seq = []
+    for entry in window_obs:
+        cls = str(entry.get("focused_class") or "")
+        if cls and (not seq or seq[-1] != cls):
+            seq.append(cls)
+    # first-seen: aggregated into ONE candidate (per-class lines would
+    # crowd the max_lines cap); count = distinct new classes, so the
+    # dedupe key re-emits only when another new class appears.
+    new_classes = []
+    seen_now = set()
+    for entry in window_obs:
+        cls = str(entry.get("focused_class") or "")
+        if cls and cls not in pre_classes and cls not in seen_now:
+            seen_now.add(cls)
+            new_classes.append((cls, int(entry.get("ts", ts) or ts)))
+    if new_classes:
+        listing = ", ".join(c for c, _ in new_classes[:3])
+        extra = f" (+{len(new_classes) - 3} more)" if len(new_classes) > 3 else ""
+        candidates.append((2, "firstseen", len(new_classes),
+                           f"first-seen app(s) {listing}{extra} "
+                           f"({_hm(new_classes[0][1])})"))
+    transitions = max(0, len(seq) - 1)
+    distinct = set(seq)
+    if (transitions >= cfg["churn_min_changes"]
+            and len(distinct) >= cfg["churn_min_apps"]):
+        candidates.append((4, "churn", transitions,
+                           f"heavy switching: {transitions} focus changes / "
+                           f"{len(distinct)} apps since {_hm(since)}"))
+    flap_counts: dict = {}
+    for i in range(len(seq) - 2):
+        a, b, c = seq[i], seq[i + 1], seq[i + 2]
+        if a == c and a != b:
+            pair = tuple(sorted((a, b)))
+            flap_counts[pair] = flap_counts.get(pair, 0) + 1
+    for (a, b), n in flap_counts.items():
+        if n >= cfg["flap_min"]:
+            candidates.append((3, f"flap:{a}|{b}", n,
+                               f"focus loop {a}↔{b} ×{n} since {_hm(since)}"))
+    sleeps = sum(1 for e in window_obs if e.get("event") == "sleep_end")
+    if sleeps:
+        candidates.append((6, "sleep", sleeps,
+                           f"{sleeps} sleep/wake cycle(s) since {_hm(since)}"))
+
+    # --- gate friction: scaffold REFUSE_CLASS reports in window ---
+    friction = 0
+    for entry in _read_jsonl(root / "state" / "reports.jsonl"):
+        if int(entry.get("ts", 0) or 0) < since:
+            continue
+        if entry.get("kind") != "scaffold":
+            continue
+        ref = entry.get("ref") if isinstance(entry.get("ref"), dict) else {}
+        if ref.get("verdict") == "REFUSE_CLASS":
+            friction += 1
+    if friction >= cfg["friction_min"]:
+        candidates.append((0, "friction", friction,
+                           f"gate friction: {friction} REFUSE_CLASS scaffold "
+                           f"consults since {_hm(since)}"))
+
+    # --- stale consult agendas ---
+    agenda = _read_json(root / "state" / "agenda.json", [])
+    stale_floor = ts - cfg["stale_days"] * 86400
+    if isinstance(agenda, list):
+        for item in agenda:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "open" or item.get("safety") != "consult":
+                continue
+            its = int(item.get("ts", 0) or 0)
+            if its and its <= stale_floor:
+                days = (ts - its) // 86400
+                title = str(item.get("title") or "")[:60]
+                candidates.append((1, f"stale:{item.get('id', '')}", days,
+                                   f"stale consult: \"{title}\" waiting {days}d"))
+
+    candidates.sort(key=lambda c: c[0])
+    lines: list[str] = []
+    merged = dict(prev_keys)
+    for _prio, key, count, line in candidates:
+        if len(lines) >= cfg["max_lines"]:
+            break
+        if int(prev_keys.get(key, -1)) >= count:
+            continue
+        lines.append(line[:160])
+        merged[key] = count
+    return lines, merged
+
+
 def run_check(root: Path, simulate: bool = False, force: bool = False,
               now=time.time, env_file: Path | None = None, opener=None) -> dict:
     ts = int(now())
@@ -301,6 +473,10 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
 
     idle_s = ts - last_activity if last_activity else None
     signals, snapshot = collect_signals(root, state)
+    # Lane B: evidence lines enrich the wake; never trigger alone (v1).
+    noticed_lines, notice_keys = collect_notices(
+        root, state, ts, _load_noticing_cfg(root))
+    result["noticed"] = noticed_lines
     first_check = last_activity > 0 and int(state.get("last_wake_activity_ts", 0)) != last_activity
     due = force or (idle_s is not None and idle_s >= interval_s)
     result["idle_s"] = idle_s
@@ -362,7 +538,9 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
                    .replace("{as_of}", time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)))
                    .replace("{pending_summary}", f"{snapshot['pending_count']} ({'; '.join(pending_titles) or 'none'})")
                    .replace("{agenda_summary}", f"{snapshot['consult_open']} consult open")
-                   .replace("{schedule_line}", _schedule_line(root, ts)))
+                   .replace("{schedule_line}", _schedule_line(root, ts))
+                   .replace("{noticed_summary}",
+                            "; ".join(noticed_lines) or "nothing noticed"))
     result["instruction_len"] = len(instruction)
     if simulate:
         if pending_reschedule_s is not None:
@@ -399,6 +577,8 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         "last_collector_ts": snapshot["collector_ts"],
         # one-shot consumed -> back to default next time
         "next_interval_s": 0,
+        # Lane B dedupe keys (consumed on wake attempt, like signals)
+        "last_notice_keys": notice_keys,
     }
     try:
         _atomic_write_json(state_path, new_state)

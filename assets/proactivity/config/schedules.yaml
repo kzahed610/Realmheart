@@ -4,6 +4,15 @@ heartbeat:
   enabled: false
   every: 30m
   windows: []
+  # Lane B noticing thresholds (script-tier evidence lines at wakes;
+  # notices enrich wakes, they never trigger one alone).
+  noticing:
+    churn_min_changes: 8
+    churn_min_apps: 4
+    flap_min: 3
+    friction_min: 3
+    stale_days: 2
+    max_lines: 3
 
 # Session mining (§18). Depth (window_days/per_pass_cap) is chosen
 # by the user during first-heartbeat onboarding. leaf_model empty
