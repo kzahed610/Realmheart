@@ -14,7 +14,12 @@
 #include <utility>
 #include <vector>
 
+#include <poll.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
+#include <cerrno>
+#include <chrono>
 
 namespace realmheart::ui::companion {
 namespace {
@@ -626,27 +631,54 @@ std::optional<std::vector<std::uint8_t>> read_capped_file(const std::string& pat
     if (canonical != home && !canonical.starts_with(home + "/")) {
         return std::nullopt;
     }
-    struct stat st {};
-    if (::stat(canonical.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    // L-07: open first (O_NOFOLLOW so a swapped symlink cannot
+    // redirect the read), then fstat the FD — the file type/size
+    // verdict and the bytes read come from the same open. The old
+    // stat()-then-g_file_read() pair had a TOCTOU window where a
+    // symlink/FIFO swap defeated S_ISREG, and the blocking read had
+    // no deadline (a swapped FIFO could hang the UI thread).
+    // O_NONBLOCK makes even the open of a FIFO return immediately
+    // for fstat to reject.
+    const int fd = ::open(canonical.c_str(),
+                          O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
         return std::nullopt;
     }
-    GFile* file = g_file_new_for_path(canonical.c_str());
-    GError* error = nullptr;
-    GFileInputStream* stream = g_file_read(file, nullptr, &error);
-    g_object_unref(file);
-    if (stream == nullptr) {
-        if (error != nullptr) {
-            g_error_free(error);
-        }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<std::size_t>(st.st_size) > kMaxImageFileBytes) {
+        ::close(fd);
         return std::nullopt;
     }
     std::vector<std::uint8_t> out;
     std::uint8_t chunk[8192];
     bool overflow = false;
     bool failed = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!overflow && !failed) {
-        const gssize n = g_input_stream_read(G_INPUT_STREAM(stream), chunk, sizeof(chunk), nullptr, &error);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            failed = true;
+            break;
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int wait_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        int ready = 0;
+        do {
+            ready = ::poll(&pfd, 1, wait_ms);
+        } while (ready < 0 && errno == EINTR);
+        if (ready <= 0) {
+            failed = true; // deadline or poll error: never hang the UI
+            break;
+        }
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
         if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
             failed = true;
             break;
         }
@@ -659,10 +691,7 @@ std::optional<std::vector<std::uint8_t>> read_capped_file(const std::string& pat
         }
         out.insert(out.end(), chunk, chunk + n);
     }
-    if (error != nullptr) {
-        g_error_free(error);
-    }
-    g_object_unref(stream);
+    ::close(fd);
     if (overflow || failed) {
         return std::nullopt;
     }
