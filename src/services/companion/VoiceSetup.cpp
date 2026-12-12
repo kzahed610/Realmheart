@@ -3,8 +3,10 @@
 #include <gio/gio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace realmheart::services::companion {
 namespace {
@@ -176,6 +178,80 @@ constexpr const char* kSttBinaryName = "parakeet-cli";
     return std::nullopt;
 }
 
+// L-11: runtime-tree manifest. Extraction lands in a staging dir; we
+// hash every regular file into .manifest.sha256 there, then rename
+// into place. Reuse verifies the manifest (like the GGUF pin) — a
+// legacy/partial/tampered tree without a valid manifest is distrusted
+// and re-pulled, never silently executed.
+constexpr const char* kRuntimeManifestName = ".manifest.sha256";
+
+bool write_runtime_manifest(const std::filesystem::path& root, std::string& error) {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (entry.is_regular_file(ec) &&
+            entry.path().filename() != kRuntimeManifestName) {
+            files.push_back(entry.path());
+        }
+    }
+    if (ec) {
+        error = "runtime manifest: cannot list extracted files";
+        return false;
+    }
+    std::sort(files.begin(), files.end());
+    std::ofstream out(root / kRuntimeManifestName, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        error = "runtime manifest: cannot write manifest";
+        return false;
+    }
+    for (const std::filesystem::path& file : files) {
+        const std::string digest = sha256_file(file);
+        if (digest.empty()) {
+            error = "runtime manifest: cannot hash " + file.filename().string();
+            return false;
+        }
+        const std::string rel =
+            std::filesystem::relative(file, root, ec).generic_string();
+        if (ec) {
+            error = "runtime manifest: cannot relativize path";
+            return false;
+        }
+        out << digest << "  " << rel << "\n";
+    }
+    return static_cast<bool>(out);
+}
+
+[[nodiscard]] bool verify_runtime_manifest(const std::filesystem::path& root) {
+    std::ifstream in(root / kRuntimeManifestName, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    std::string line;
+    bool any = false;
+    while (std::getline(in, line)) {
+        if (line.size() < 66) {
+            return false;
+        }
+        const std::string expected = line.substr(0, 64);
+        const std::string rel = line.substr(66);
+        const std::filesystem::path rel_path(rel);
+        // Manifest paths must stay inside the runtime tree.
+        if (rel_path.is_absolute()) {
+            return false;
+        }
+        for (const auto& part : rel_path) {
+            if (part == "..") {
+                return false;
+            }
+        }
+        if (sha256_file(root / rel_path) != expected) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
 } // namespace
 
 VoiceFetcher default_voice_fetcher(const std::atomic<bool>* cancelled) {
@@ -263,6 +339,13 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
 
     std::optional<std::filesystem::path> binary =
         find_named_executable(runtime_dir, kSttBinaryName);
+    // L-11: reuse is hash-verified like the GGUF. A tree without a
+    // valid manifest (legacy pre-manifest install, partial extraction
+    // from a cancelled old run, or tampered bytes) is distrusted and
+    // re-pulled through staging below — never silently executed.
+    if (binary.has_value() && !verify_runtime_manifest(runtime_dir)) {
+        binary.reset();
+    }
     if (!binary.has_value()) {
         if (cancelled_now(cancelled)) {
             return setup_cancelled("stt");
@@ -286,16 +369,57 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
             std::filesystem::remove(archive, ec);
             return setup_cancelled("stt");
         }
+        // L-11: extract into a staging sibling, manifest-hash it, then
+        // rename into place. A partial/cancelled extraction can never
+        // satisfy find_named_executable at the final path mid-flight,
+        // and the installed tree is exactly what the manifest proves.
+        const std::string stamp = std::to_string(g_get_real_time());
+        const std::filesystem::path staging_dir =
+            models_dir / ("stt-runtime.staging-" + stamp);
         std::error_code ec;
-        std::filesystem::create_directories(runtime_dir, ec);
+        std::filesystem::create_directories(staging_dir, ec);
         if (ec) {
-            return setup_error("stt", "cannot create stt runtime dir");
-        }
-        if (!extractor(archive.string(), runtime_dir.string(), error)) {
             std::filesystem::remove(archive, ec);
+            return setup_error("stt", "cannot create stt runtime staging dir");
+        }
+        if (!extractor(archive.string(), staging_dir.string(), error)) {
+            std::filesystem::remove(archive, ec);
+            std::filesystem::remove_all(staging_dir, ec);
             return setup_error("stt", error);
         }
         std::filesystem::remove(archive, ec);
+        if (!find_named_executable(staging_dir, kSttBinaryName).has_value()) {
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("stt", "extracted runtime does not contain an executable " +
+                                          std::string(kSttBinaryName));
+        }
+        std::string manifest_error;
+        if (!write_runtime_manifest(staging_dir, manifest_error)) {
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("stt", manifest_error);
+        }
+        const std::filesystem::path old_dir = models_dir / ("stt-runtime.old-" + stamp);
+        bool had_old = false;
+        if (std::filesystem::exists(runtime_dir, ec)) {
+            std::filesystem::rename(runtime_dir, old_dir, ec);
+            if (ec) {
+                std::filesystem::remove_all(staging_dir, ec);
+                return setup_error("stt", "cannot replace existing stt runtime dir");
+            }
+            had_old = true;
+        }
+        std::filesystem::rename(staging_dir, runtime_dir, ec);
+        if (ec) {
+            if (had_old) {
+                std::error_code ec2;
+                std::filesystem::rename(old_dir, runtime_dir, ec2);
+            }
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("stt", "cannot install extracted stt runtime");
+        }
+        if (had_old) {
+            std::filesystem::remove_all(old_dir, ec);
+        }
         binary = find_named_executable(runtime_dir, kSttBinaryName);
         if (!binary.has_value()) {
             return setup_error("stt", "extracted runtime does not contain an executable " +
@@ -360,9 +484,15 @@ VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
             // from the STT stack; wake setup therefore ensures that stack
             // (the KWS-model pull was evaluated and rejected on recall).
             const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);
-            return pull_stt_stack(companion_voice_models_dir(VoiceEngineKind::Stt),
-                                  std::move(fetcher), std::move(extractor), cancelled,
-                                  stt.local_model_path);
+            VoiceSetupResult result = pull_stt_stack(
+                companion_voice_models_dir(VoiceEngineKind::Stt),
+                std::move(fetcher), std::move(extractor), cancelled,
+                stt.local_model_path);
+            // L-11: report the engine the user asked for — last_setup
+            // and rewire keying read "wake" for a wake setup, not the
+            // delegated stack's "stt" results.
+            result.engine = "wake";
+            return result;
         }
         case VoiceEngineKind::Stt: {
             const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);

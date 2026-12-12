@@ -126,6 +126,40 @@ int main() {
         touch_executable(models / "stt-runtime/bin/parakeet-cli");
         require(find_stt_binary(models).has_value(), "finder accepts executable");
     }
+    // L-11: a legacy runtime tree (executable present, NO manifest) is
+    // distrusted — setup re-fetches the runtime archive instead of
+    // silently reusing unverified bytes.
+    {
+        const fs::path models = root / "stt-legacy";
+        touch_executable(models / "stt-runtime/parakeet-v0.5.0-bin/parakeet-cli");
+        auto urls = std::make_shared<std::vector<std::string>>();
+        VoiceFetcher recording = [urls](const std::string& url, const std::string&,
+                                        int, std::uintmax_t, std::string& error) {
+            urls->push_back(url);
+            error = "network unreachable (fake)";
+            return false;
+        };
+        const auto result = pull_stt_stack(models, recording, {});
+        require(!result.ok, "L-11 legacy tree distrusted: setup fails closed");
+        bool fetched_archive = false;
+        for (const auto& u : *urls) {
+            if (u.find(".tar.gz") != std::string::npos) {
+                fetched_archive = true;
+            }
+        }
+        require(fetched_archive,
+                "L-11 legacy tree distrusted: runtime archive fetched first");
+    }
+    // L-11: wake setup reports the requested engine, not delegated "stt".
+    {
+        const fs::path xdg = root / "xdg-wake-label";
+        ::setenv("XDG_STATE_HOME", xdg.c_str(), 1);
+        VoiceConfig config;
+        const auto result =
+            setup_engine(VoiceEngineKind::Wake, config, writing_fetcher("", false), {});
+        require(result.engine == "wake", "L-11 wake setup reports wake engine");
+        ::unsetenv("XDG_STATE_HOME");
+    }
     // Linnet probe: complete install ok, missing reported precisely.
     {
         VoiceEngineConfig config;
