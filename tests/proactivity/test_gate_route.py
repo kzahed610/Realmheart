@@ -207,6 +207,82 @@ class GateTests(unittest.TestCase):
             )
             self.assertEqual(r["verdict"], "PASS")
 
+    def test_corrupt_rejected_fails_closed_l14(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "rejected.json").write_text("{not json", encoding="utf-8")
+            payload = {"route": "manual-test", "title": "Disk at 97%", "body": ""}
+            r = gate.process(payload, root, now=lambda: 1_700_000_000)
+            self.assertEqual((r["verdict"], r["reason"]),
+                             ("SILENT", "rejected_unreadable"))
+            self.assertFalse((state / "pending-approvals.json").exists())
+            self.assertTrue(any(a.get("reason") == "rejected_unreadable"
+                                for a in self._audit(root)))
+            # Healing the file restores flow on the next event.
+            (state / "rejected.json").write_text("[]", encoding="utf-8")
+            r = gate.process(payload, root, now=lambda: 1_700_000_100)
+            self.assertEqual(r["verdict"], "PASS")
+
+    def test_corrupt_ledger_audited_once_per_content_l14(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            state = root / "state"
+            state.mkdir(parents=True)
+            ledger = state / "ledger.json"
+            payload = {"route": "manual-test", "title": "Disk at 97%", "body": ""}
+            ledger.write_text("{corrupt-a", encoding="utf-8")
+            r1 = gate.process(payload, root, now=lambda: 1_700_000_000)
+            self.assertEqual(r1["verdict"], "PASS")
+            self.assertIn("ledger_corrupt", r1)
+            resets = [a for a in self._audit(root)
+                      if a.get("event") == "ledger_corrupt_reset"]
+            self.assertEqual(len(resets), 1)
+            # Same corrupt bytes again: flagged, but not re-audited.
+            ledger.write_text("{corrupt-a", encoding="utf-8")
+            r2 = gate.process(payload, root, now=lambda: 1_700_100_000)
+            self.assertIn("ledger_corrupt", r2)
+            resets = [a for a in self._audit(root)
+                      if a.get("event") == "ledger_corrupt_reset"]
+            self.assertEqual(len(resets), 1)
+            # Different corrupt bytes: audited again.
+            ledger.write_text("{corrupt-b-different", encoding="utf-8")
+            gate.process(payload, root, now=lambda: 1_700_200_000)
+            resets = [a for a in self._audit(root)
+                      if a.get("event") == "ledger_corrupt_reset"]
+            self.assertEqual(len(resets), 2)
+
+    def test_invalid_never_drop_regex_falls_back_l14(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES + (
+                "never_drop_patterns:\n"
+                '  - "(unclosed"\n'))
+            r = gate.process(
+                {"route": "backup-sync",
+                 "title": "Backup FAILED; last success yesterday", "body": ""},
+                root, now=lambda: 1_700_000_000,
+            )
+            # Built-in guard restored: failure language still protected.
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertTrue(r.get("never_drop_config_error"))
+
+    def test_malformed_payload_audited_l14(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            bad = root / "bad.json"
+            bad.write_text('{"route": SECRET_CANARY not-json', encoding="utf-8")
+            rc = gate.main(["--root", str(root), "--payload-file", str(bad)])
+            self.assertEqual(rc, 2)
+            audit_text = (root / "logs" / "audit.jsonl").read_text(
+                encoding="utf-8")
+            self.assertIn("MALFORMED", audit_text)
+            self.assertNotIn("SECRET_CANARY", audit_text)
+
     def test_pending_write_failure_is_retryable(self) -> None:
         # Round-33 L33-02: failed pending write must not poison
         # dedupe; retry after fixing storage passes again.

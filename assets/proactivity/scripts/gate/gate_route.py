@@ -240,14 +240,36 @@ def _read_json_array(path: Path) -> list:
         return []
 
 
+def _corrupt_array_digest(path: Path) -> str | None:
+    """L-14: sha256[:12] of a state file that exists but does not parse
+    as a JSON array; None when absent or healthy. Lets callers audit a
+    corrupt-state reset once per distinct corrupt content instead of
+    silently treating the store as empty on every event."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+        except OSError:
+            return "unreadable"
+    if not isinstance(data, list):
+        return hashlib.sha256(raw).hexdigest()[:12]
+    return None
+
+
 def _append_audit(root: Path, entry: dict) -> None:
     try:
         logs = root / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         with (logs / "audit.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass  # audit is best-effort; never crash a verdict on logging
+    except OSError as exc:
+        # L-14: audit loss must be visible (stderr), never silent —
+        # but never crash a verdict on logging either.
+        print(f"gate_route: audit append failed: {exc}", file=sys.stderr)
 
 
 def _entry_ts(entry: dict) -> int:
@@ -966,10 +988,16 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
             if not isinstance(_raw_rej, list):
                 result["rejected_unreadable"] = True
         except (OSError, ValueError, UnicodeDecodeError):
-            # Corrupt rejected store: fail-open here would silently
-            # re-surface refused ideas; visible flag + audit trail
-            # instead of silencing the whole gate (P8-F05 note).
             result["rejected_unreadable"] = True
+    if result.get("rejected_unreadable"):
+        # L-14: fail CLOSED, parity with agenda.py. A corrupt rejected
+        # store must never silently re-surface refused ideas (the old
+        # fail-open flag-only posture). Audit-only, no ledger poison —
+        # same shape as a genuine rejected hit; fixing the file
+        # (or deleting it) restores flow on the next event.
+        result.update(verdict="SILENT", reason="rejected_unreadable")
+        _audit({"ts": ts, **result})
+        return result
     # Rejected compares the BASE digest: "never again" for this
     # text applies to every occurrence (slice 11).
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
@@ -980,6 +1008,28 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
     ledger_path = root / "state" / "ledger.json"
     ledger = [e for e in _read_json_array(ledger_path)
               if isinstance(e, dict) and ts - _entry_ts(e) <= LEDGER_PRUNE_SECONDS]
+    _corrupt_ledger = _corrupt_array_digest(ledger_path)
+    if _corrupt_ledger:
+        # L-14: corrupt ledger silently emptied dedupe (fail-open PASS
+        # flood). Keep processing, but audit the reset once per
+        # distinct corrupt content per root (marker file), and flag
+        # the result so every verdict until the file heals is marked.
+        result["ledger_corrupt"] = _corrupt_ledger
+        if not simulate:
+            _marker = root / "state" / "ledger-corrupt.json"
+            _seen = None
+            try:
+                _seen = json.loads(_marker.read_text(encoding="utf-8")).get("sha")
+            except (OSError, ValueError, AttributeError):
+                pass
+            if _seen != _corrupt_ledger:
+                _audit({"ts": ts, "route": route,
+                        "event": "ledger_corrupt_reset",
+                        "ledger_sha": _corrupt_ledger})
+                try:
+                    _atomic_write_json(_marker, {"sha": _corrupt_ledger, "ts": ts})
+                except OSError:
+                    pass
     window = int(rules["dedupe_hours"]) * 3600
     for entry in ledger:
         if entry.get("hash") == occurrence_digest and ts - _entry_ts(entry) < window:
@@ -988,8 +1038,22 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
             return result
 
     haystack = f"{title} {body}"
+    never_drop = rules["never_drop_patterns"]
+    _never_drop_invalid = False
+    for _pat in never_drop:
+        try:
+            re.compile(_pat)
+        except re.error:
+            _never_drop_invalid = True
+            break
+    if _never_drop_invalid:
+        # L-14: an invalid user never-drop regex must not silently
+        # disable the failure-language guard (fail-open toward drops).
+        # Fall back to the built-in defaults and flag it in the audit.
+        result["never_drop_config_error"] = True
+        never_drop = list(DEFAULT_NEVER_DROP)
     guarded = any(
-        _safe_search(p, haystack) for p in rules["never_drop_patterns"]
+        _safe_search(p, haystack) for p in never_drop
     )
     if route not in rules["pass_routes"] and not guarded:
         for i, pattern in enumerate(rules["drop_patterns"]):
@@ -1170,6 +1234,15 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object")
     except (ValueError, OSError) as exc:
+        # L-14: malformed ingress leaves an audit line (bounded,
+        # secret-free: exception type + truncated message only —
+        # payload bytes themselves are never logged).
+        _append_audit(args.root, {
+            "ts": int(time.time()), "verdict": "MALFORMED",
+            "error": type(exc).__name__,
+            "detail": str(exc)[:200],
+            "simulate": args.simulate,
+        })
         print(f"error: malformed payload: {exc}", file=sys.stderr)
         return 2
 
