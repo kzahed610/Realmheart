@@ -4307,7 +4307,12 @@ void CompanionController::bridge_worker_loop() {
         "~/.local/state/realmheart/companion/ holds companion state: voice configuration, "
         "the session pin, and the .env secrets file (never read secrets aloud or put "
         "them on cards). These state files are JSON/JSONL — read them directly when "
-        "useful instead of guessing.";
+        "useful instead of guessing. When creating scheduled work, also send a creation "
+        "notice via companion_inbox_card (what + when). Nudge pattern for scheduled "
+        "work: a hidden 'prep:' message shortly before the event (via "
+        "companion_send_hidden; reply NO_REPLY when nothing needs surfacing) so your "
+        "context is loaded in time, and a hidden 'followup:' message after it to "
+        "verify the outcome. Keep hidden messages short.";
     worker_bridge_.store(&bridge);
     struct OrphanSession {
         std::string id;
