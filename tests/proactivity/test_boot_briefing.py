@@ -190,6 +190,58 @@ class BriefingTests(unittest.TestCase):
             self.assertIn("Boot briefing", r["card_text"])
             self.assertFalse(list((root / "state").glob("briefing-*.json")))
 
+    def test_envelope_open_loops_consult_yesterday_provenance_l25(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed_state(root)
+            (root / "state" / "agenda.json").write_text(json.dumps([
+                {"id": "1", "title": "Ask about the trip", "status": "open",
+                 "safety": "consult"},
+                {"id": "2", "title": "Renew passport soon", "status": "open",
+                 "safety": "consult"},
+                {"id": "3", "title": "Water the plants", "status": "open",
+                 "safety": "auto"},
+                {"id": "4", "title": "Old done thing", "status": "done",
+                 "safety": "consult"},
+            ]), encoding="utf-8")
+            # Yesterday noon local + one today + one ancient entry.
+            lt = bb.time.localtime(NOW)
+            yesterday_noon = int(bb.time.mktime(
+                (lt.tm_year, lt.tm_mon, lt.tm_mday, 12, 0, 0, 0, 0, -1))) - 86400
+            with (root / "logs" / "audit.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": yesterday_noon, "verdict": "PASS"}) + "\n")
+                fh.write(json.dumps({"ts": yesterday_noon, "verdict": "SILENT"}) + "\n")
+                fh.write(json.dumps({"ts": NOW, "verdict": "PASS"}) + "\n")
+            (root / "state" / "reminder-outcomes.jsonl").write_text(
+                json.dumps({"ts": yesterday_noon, "outcome": "done"}) + "\n"
+                + json.dumps({"ts": NOW, "outcome": "absent"}) + "\n",
+                encoding="utf-8")
+            env = bb.assemble_envelope(root, now=lambda: NOW)
+            self.assertEqual(env["consult_count"], 2)
+            self.assertEqual(env["open_loop_count"], 3)
+            self.assertIn("Ask about the trip", env["consult_titles"])
+            self.assertEqual(env["yesterday_gate_verdicts"],
+                             {"PASS": 1, "SILENT": 1})
+            self.assertEqual(env["yesterday_reminder_outcomes"], {"done": 1})
+            self.assertEqual(env["provenance"]["trigger"], "boot-briefing")
+            card = bb.envelope_card_text(env)
+            self.assertIn("2 consult agenda(s) waiting", card)
+            self.assertIn("yesterday: gate PASS×1", card)
+            self.assertIn("[trigger: boot-briefing · rule: first-activity-of-day ·", card)
+
+    def test_invalid_utf8_logs_do_not_crash_l25(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed_state(root)
+            (root / "state" / "rate-limit-notes.jsonl").write_bytes(
+                b"\xff\xfe broken\n{\"ts\": 1}\n")
+            with (root / "logs" / "audit.jsonl").open("ab") as fh:
+                fh.write(b"\xff\xfe broken\n")
+                fh.write(b'{"ts": 1, "verdict": "PASS"}\n')
+            env = bb.assemble_envelope(root, now=lambda: NOW)
+            self.assertEqual(env["rate_limit_notes"], 2)
+            self.assertGreaterEqual(env["audit_verdicts_recent"].get("PASS", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

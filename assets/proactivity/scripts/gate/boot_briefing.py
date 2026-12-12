@@ -67,8 +67,18 @@ def _append_audit(root: Path, entry: dict) -> None:
         logs.mkdir(parents=True, exist_ok=True)
         with (logs / "audit.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        # L-25 (L-26 pattern): audit loss is visible, never silent.
+        print(f"boot_briefing: audit append failed: {exc}", file=sys.stderr)
+
+
+def _read_lines_replace(path: Path) -> list[str]:
+    """F-12/L-25: log scans tolerate invalid UTF-8 (one corrupt byte
+    must not permanently disable the briefing)."""
+    try:
+        return path.read_bytes().decode("utf-8", errors="replace").splitlines()
     except OSError:
-        pass
+        return []
 
 
 def assemble_envelope(root: Path, now) -> dict:
@@ -79,23 +89,60 @@ def assemble_envelope(root: Path, now) -> dict:
     rate_notes = 0
     notes_path = root / "state" / "rate-limit-notes.jsonl"
     if notes_path.is_file():
-        try:
-            rate_notes = sum(1 for l in notes_path.read_text(encoding="utf-8").splitlines() if l.strip())
-        except OSError:
-            pass
+        rate_notes = sum(1 for l in _read_lines_replace(notes_path) if l.strip())
+    # L-25/§10: open loops + pending consults from the agenda store.
+    agenda = _read_json(root / "state" / "agenda.json", [])
+    if not isinstance(agenda, list):
+        agenda = []
+    open_items = [a for a in agenda
+                  if isinstance(a, dict) and a.get("status") == "open"]
+    consult_items = [a for a in open_items if a.get("safety") == "consult"]
+    open_loop_titles = [str(a.get("title", ""))[:80] for a in open_items[-5:]]
+    consult_titles = [str(a.get("title", ""))[:80] for a in consult_items[-5:]]
+    # L-25/§10: yesterday's outcomes (gate verdicts + reminder outcomes),
+    # local-day window, bounded tail scan.
+    _lt = time.localtime(ts)
+    _day_start = int(time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday,
+                                  0, 0, 0, 0, 0, -1)))
+    _yesterday_start = _day_start - 86400
+    yesterday_gate: dict[str, int] = {}
     verdicts: dict[str, int] = {}
     audit_path = root / "logs" / "audit.jsonl"
     if audit_path.is_file():
-        try:
-            for line in audit_path.read_text(encoding="utf-8").splitlines()[-500:]:
+        for line in _read_lines_replace(audit_path)[-2000:]:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            v = obj.get("verdict")
+            if v:
+                verdicts[v] = verdicts.get(v, 0) + 1
                 try:
-                    v = json.loads(line).get("verdict")
-                except (ValueError, AttributeError):
-                    continue
-                if v:
-                    verdicts[v] = verdicts.get(v, 0) + 1
-        except OSError:
-            pass
+                    ets = int(obj.get("ts", 0))
+                except (TypeError, ValueError):
+                    ets = 0
+                if _yesterday_start <= ets < _day_start:
+                    yesterday_gate[v] = yesterday_gate.get(v, 0) + 1
+    yesterday_reminders: dict[str, int] = {}
+    outcomes_path = root / "state" / "reminder-outcomes.jsonl"
+    if outcomes_path.is_file():
+        for line in _read_lines_replace(outcomes_path)[-500:]:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            try:
+                ets = int(obj.get("ts", 0))
+            except (TypeError, ValueError):
+                continue
+            outcome = obj.get("outcome")
+            if outcome and _yesterday_start <= ets < _day_start:
+                yesterday_reminders[outcome] = \
+                    yesterday_reminders.get(outcome, 0) + 1
     context = _read_json(root / "state" / "context.json", {})
     if not isinstance(context, dict):
         context = {}  # corrupt/odd state must never kill the briefing
@@ -116,10 +163,27 @@ def assemble_envelope(root: Path, now) -> dict:
     # confirm/correct instead of silently rotting (SS12).
     schedule_stale = schedule_age_days is not None and schedule_age_days >= 14
     pending_titles = [str(p.get("title", ""))[:80] for p in pending[-5:] if isinstance(p, dict)]
+    # L-25/§12: provenance footer data — every proactive message
+    # carries trigger/rule/seen provenance. The wake payload dumps
+    # this envelope; the card renders it as a bracketed footer.
+    provenance = {
+        "trigger": "boot-briefing",
+        "rule": "first-activity-of-day",
+        "date": time.strftime("%Y-%m-%d", time.localtime(ts)),
+        "sources": "pending-approvals,agenda,audit,rate-notes,"
+                   "reminder-outcomes,schedule-hypothesis,context",
+    }
     return {
         "ts": ts,
+        "provenance": provenance,
         "pending_count": len(pending),
         "pending_titles": pending_titles,
+        "open_loop_count": len(open_items),
+        "open_loop_titles": open_loop_titles,
+        "consult_count": len(consult_items),
+        "consult_titles": consult_titles,
+        "yesterday_gate_verdicts": yesterday_gate,
+        "yesterday_reminder_outcomes": yesterday_reminders,
         "rate_limit_notes": rate_notes,
         "audit_verdicts_recent": verdicts,
         "last_workspace": workspace,
@@ -137,18 +201,43 @@ def envelope_card_text(env: dict) -> str:
             f"{env['pending_count']} pending notice(s): "
             + "; ".join(env["pending_titles"][:3])
         )
+    # L-25: pending consults + open loops (§10 envelope lines).
+    if env.get("consult_count"):
+        parts.append(
+            f"{env['consult_count']} consult agenda(s) waiting: "
+            + "; ".join(env.get("consult_titles", [])[:3])
+        )
+    elif env.get("open_loop_count"):
+        parts.append(
+            f"{env['open_loop_count']} open loop(s): "
+            + "; ".join(env.get("open_loop_titles", [])[:3])
+        )
+    if env.get("schedule_stale"):
+        parts.append(f"schedule hypothesis stale ({env.get('schedule_age_days')}d old) — confirm/correct")
+    # L-25: yesterday's outcomes line.
+    _yg = env.get("yesterday_gate_verdicts") or {}
+    _yr = env.get("yesterday_reminder_outcomes") or {}
+    if _yg or _yr:
+        _bits = [f"gate {k}×{v}" for k, v in sorted(_yg.items())]
+        _bits += [f"reminders {k}×{v}" for k, v in sorted(_yr.items())]
+        parts.append("yesterday: " + ", ".join(_bits))
     if env["rate_limit_notes"]:
         parts.append(f"{env['rate_limit_notes']} rate-limit note(s) from the decider")
     if env["audit_verdicts_recent"]:
         parts.append("recent gate verdicts: " + ", ".join(
             f"{k}×{v}" for k, v in sorted(env["audit_verdicts_recent"].items())))
-    if env.get("schedule_stale"):
-        parts.insert(1 if parts else 0,
-                     f"schedule hypothesis stale ({env.get('schedule_age_days')}d old) — confirm/correct")
     if env.get("last_workspace") is not None:
         parts.append(f"last session on workspace {env['last_workspace']}"
-                     + (f" ({env['last_focused_class']})" if env.get("last_focused_class") else ""))
-    return "Boot briefing — " + (" · ".join(parts[:3]) if parts else "all clear, nothing pending")
+                    + (f" ({env['last_focused_class']})" if env.get("last_focused_class") else ""))
+    body = " · ".join(parts[:4]) if parts else "all clear, nothing pending"
+    # L-25/§12: provenance footer on the card itself.
+    prov = env.get("provenance") or {}
+    footer = ""
+    if prov:
+        footer = (f"  [trigger: {prov.get('trigger', 'boot-briefing')} · "
+                  f"rule: {prov.get('rule', 'first-activity-of-day')} · "
+                  f"{prov.get('date', '')}]")
+    return "Boot briefing — " + body + footer
 
 
 def sock_path() -> Path:
@@ -198,6 +287,17 @@ def post_wake(envelope: dict, secret: str, ts: int, opener=None) -> str:
         "title": "Boot briefing",
         "envelope": json.dumps(envelope)[:3000],
         "pending_summary": f"{envelope['pending_count']} pending: {'; '.join(envelope['pending_titles'][:5])}",
+        # L-25: §10 envelope lines as first-class wake fields (the
+        # envelope JSON above carries the full structured record).
+        "agenda_summary": (
+            f"{envelope.get('consult_count', 0)} consult waiting, "
+            f"{envelope.get('open_loop_count', 0)} open loops: "
+            + "; ".join((envelope.get("consult_titles") or [])[:5])),
+        "yesterday_summary": (
+            "gate " + ", ".join(f"{k}×{v}" for k, v in sorted(
+                (envelope.get("yesterday_gate_verdicts") or {}).items()))
+            + "; reminders " + ", ".join(f"{k}×{v}" for k, v in sorted(
+                (envelope.get("yesterday_reminder_outcomes") or {}).items()))),
         "rate_notes": str(envelope["rate_limit_notes"]),
         "schedule": envelope.get("schedule_excerpt", "")[:2000],
     }
