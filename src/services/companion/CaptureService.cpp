@@ -59,11 +59,19 @@ std::string capture_dir() {
     const std::string dir = (hermes_home != nullptr && hermes_home[0] != '\0')
                                 ? std::string(hermes_home) + "/cache/images"
                                 : std::string(g_get_home_dir()) + "/.hermes/cache/images";
-    g_mkdir_with_parents(dir.c_str(), 0755);
+    // L-09: 0700 at CREATION time only (g_mkdir_with_parents never
+    // chmods an existing dir — Hermes' cache keeps its own mode).
+    // When Realmheart is the first to create the chain, staged PNG
+    // names/contents stay private to the user instead of world-
+    // traversable 0755.
+    std::error_code ec;
+    g_mkdir_with_parents(dir.c_str(), 0700);
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return ""; // L-09: live empty check (was dead: always non-empty)
+    }
     // Sweep stale captures (older than 24h) so PNGs do not accumulate.
     // In-flight/referenced files are far younger: the widget unlinks on
     // consume after bridge submit.
-    std::error_code ec;
     const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const std::string name = entry.path().filename().string();
@@ -153,10 +161,16 @@ CaptureServiceOutcome run_capture(const CaptureServiceRequest& request) {
         return fail("capture encode failed");
     }
     const std::string stamp = std::to_string(g_get_real_time());
+    // L-09: random component — predictable epochµs names leaked
+    // existence/timing metadata and let a local attacker pre-create
+    // the candidate path to exhaust the O_EXCL retries (DoS).
+    gchar* random_hex = g_strdup_printf("%08x", g_random_int());
+    const std::string unique = stamp + "-" + random_hex;
+    g_free(random_hex);
     const std::string suffix = request.fullscreen ? "-full" : "-crop";
     bool written = false;
     for (int attempt = 0; attempt < 4 && !written; ++attempt) {
-        const std::string path = dir + "/capture-" + stamp + suffix +
+        const std::string path = dir + "/capture-" + unique + suffix +
                                  (attempt == 0 ? "" : "-" + std::to_string(attempt)) + ".png";
         if (save_png(pixbuf, path)) {
             outcome.image_path = path;
