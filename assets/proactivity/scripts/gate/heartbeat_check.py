@@ -67,8 +67,11 @@ def _append_audit(root: Path, entry: dict) -> None:
         logs.mkdir(parents=True, exist_ok=True)
         with (logs / "audit.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        # L-26: audit loss must never be silent — the audit log is the
+        # "why did you wake at 3 AM" answer (§12). Surface on stderr;
+        # the checker's stdout JSON is the machine channel.
+        print(f"heartbeat_check: audit append failed: {exc}", file=sys.stderr)
 
 
 def _counter_charge(root: Path, filename: str, key: str, today: str,
@@ -265,35 +268,34 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
 
     stamp = _read_json(root / "state" / "activity-stamp.json", {})
     last_activity = int(stamp.get("ts", 0)) if isinstance(stamp, dict) else 0
-    if not last_activity:
-        # Fallback: collector last_seen (window activity proxy).
-        ctx = _read_json(root / "state" / "context.json", {})
-        if isinstance(ctx, dict):
-            try:
-                last_activity = int(ctx.get("ts", 0))
-            except (TypeError, ValueError):
-                last_activity = 0
+    # L-26: the activity stamp is the ONLY due anchor. The collector's
+    # context ts is window activity, not agent activity — substituting
+    # it meant an idle agent under an active user never became due.
+    # (Collector ts still feeds the long-absence signal in
+    # collect_signals; it just never anchors due-ness.)
+    result["activity_source"] = "stamp" if last_activity else "none"
 
     state_path = root / "state" / "heartbeat-checker-state.json"
     state = _read_json(state_path, {})
     if not isinstance(state, dict):
         state = {}
 
-    # One-shot reschedule consumption.
+    # One-shot reschedule: READ now (it sets this cycle's interval),
+    # but CONSUMED (unlinked) only when a wake is actually attempted
+    # below — L-26. A disabled/not-due/no-signal/budget cycle must not
+    # silently eat the agent's one-shot recheck request.
     resched_path = root / "state" / "heartbeat-reschedule.json"
     resched = _read_json(resched_path, {}) if resched_path.is_file() else {}
     interval_s = int(state.get("next_interval_s", 0) or 0) or load_interval_s(root)
+    pending_reschedule_s: int | None = None
     if isinstance(resched, dict) and resched and int(resched.get("ts", 0)) >= int(state.get("last_fired_ts", 0)):
         try:
-            interval_s = max(60, int(resched.get("interval_s", interval_s)))
+            pending_reschedule_s = max(60, int(resched.get("interval_s", interval_s)))
         except (TypeError, ValueError):
-            pass
-        result["reschedule_consumed"] = interval_s
-        if not simulate:
-            try:
-                resched_path.unlink()
-            except OSError:
-                pass
+            pending_reschedule_s = None
+        if pending_reschedule_s is not None:
+            interval_s = pending_reschedule_s
+            result["reschedule_pending"] = pending_reschedule_s
 
     idle_s = ts - last_activity if last_activity else None
     signals, snapshot = collect_signals(root, state)
@@ -312,6 +314,18 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
+    if pending_reschedule_s is not None:
+        # L-26: due+enabled is the consumption point (internal audit F-14 rec).
+        # Past this line the recheck has genuinely happened this cycle,
+        # so the one-shot is spent even if no signal/budget stops the
+        # wake below. Disabled/not-due/paused cycles above keep it.
+        result["reschedule_consumed"] = pending_reschedule_s
+        result.pop("reschedule_pending", None)
+        if not simulate:
+            try:
+                resched_path.unlink()
+            except OSError:
+                pass
     if not signals and not first_check and not force:
         result.update(action="silent", reason="no_signal")
         if not simulate:
@@ -349,6 +363,10 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
                    .replace("{schedule_line}", _schedule_line(root, ts)))
     result["instruction_len"] = len(instruction)
     if simulate:
+        if pending_reschedule_s is not None:
+            # Would consume on a real fire; simulate never unlinks.
+            result["reschedule_consumed"] = pending_reschedule_s
+            result.pop("reschedule_pending", None)
         result.update(action="would_wake")
         return result
 

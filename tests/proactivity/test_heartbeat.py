@@ -173,6 +173,87 @@ class HeartbeatTests(unittest.TestCase):
             r = hb.run_check(root, now=lambda: T0 + 4000, env_file=env, opener=opener)
             self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
 
+    def test_no_stamp_no_due_despite_collector_ts_l26(self) -> None:
+        # L-26: collector ts is window activity, never the due anchor.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "state" / "context.json").write_text(
+                json.dumps({"ts": T0}), encoding="utf-8")
+            (root / "state" / "pending-approvals.json").write_text(
+                json.dumps([{"id": "x", "title": "Thing"}]), encoding="utf-8")
+            def opener(req, timeout=None):
+                raise AssertionError("must not wake without a stamp")
+            r = hb.run_check(root, now=lambda: T0 + 99999, env_file=env,
+                             opener=opener)
+            self.assertEqual((r["action"], r["reason"]),
+                             ("silent", "no_activity_reference"))
+            self.assertEqual(r["activity_source"], "none")
+
+    def test_reschedule_survives_disabled_and_not_due_l26(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            resched = root / "state" / "heartbeat-reschedule.json"
+            resched.write_text(json.dumps({"interval_s": 300, "ts": T0}),
+                               encoding="utf-8")
+            def opener(req, timeout=None):
+                return FakeResp()
+            # not due (100s idle < 300s reschedule interval): kept
+            r = hb.run_check(root, now=lambda: T0 + 100, env_file=env,
+                             opener=opener)
+            self.assertEqual(r["reason"], "not_due")
+            self.assertNotIn("reschedule_consumed", r)
+            self.assertTrue(resched.exists())
+            # disabled: kept
+            (root / "config" / "schedules.yaml").write_text(
+                "heartbeat:\n  enabled: false\n  every: 30m\n",
+                encoding="utf-8")
+            r = hb.run_check(root, now=lambda: T0 + 300, env_file=env,
+                             opener=opener)
+            self.assertEqual(r["reason"], "disabled")
+            self.assertTrue(resched.exists())
+            # enabled + due: fires first-check and consumes once
+            (root / "config" / "schedules.yaml").write_text(
+                "heartbeat:\n  enabled: true\n  every: 30m\n",
+                encoding="utf-8")
+            r = hb.run_check(root, now=lambda: T0 + 300, env_file=env,
+                             opener=opener)
+            self.assertEqual(r["action"], "fired")
+            self.assertEqual(r.get("reschedule_consumed"), 300)
+            self.assertFalse(resched.exists())
+
+    def test_failed_wake_releases_budget_l26(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            def opener(req, timeout=None):
+                raise ConnectionError("gateway down")
+            r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env,
+                             opener=opener)
+            self.assertEqual(r["action"], "fired")
+            self.assertNotEqual(r["wake"], "wake_posted")
+            budget = json.loads(
+                (root / "state" / "heartbeat-budget.json").read_text())
+            self.assertEqual(budget.get("wakes", 0), 0)
+
+    def test_audit_loss_is_visible_l26(self) -> None:
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "pause").touch()
+            # audit.jsonl as a directory: the append must fail loudly.
+            (root / "logs" / "audit.jsonl").mkdir(parents=True)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                r = hb.run_check(root, now=lambda: T0, env_file=env)
+            self.assertEqual(r["reason"], "paused")
+            self.assertIn("audit append failed", err.getvalue())
+
     def test_plugin_stamp_hook(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             fake_cfg = Path(temp) / "cfg"
