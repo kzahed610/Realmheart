@@ -608,6 +608,18 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(new_session, "realmheart-companion-new-session");
     g_signal_connect(new_session, "clicked", G_CALLBACK(on_new_session_clicked), this);
     gtk_box_append(GTK_BOX(footer_row), new_session);
+    // L-02: compaction-renewal affordance — hidden until the core
+    // recommends renewal, then visible as the actionable prompt
+    // (same handler/path as New session). NOTE: no explicit session
+    // SWITCH control by design today — the pinned-HOME design retains
+    // only the current pin locally (successors stay in Desktop
+    // history); switch needs pin-history + bind-to-id (Architecture
+    // §5.1 amendment, L-02 deferral record).
+    renewal_button_ = gtk_button_new_with_label("Start fresh session");
+    gtk_widget_add_css_class(renewal_button_, "realmheart-companion-renewal");
+    gtk_widget_set_visible(renewal_button_, FALSE);
+    g_signal_connect(renewal_button_, "clicked", G_CALLBACK(on_new_session_clicked), this);
+    gtk_box_append(GTK_BOX(footer_row), renewal_button_);
     auto* mark_button = gtk_button_new_with_label("Mark area");
     gtk_widget_add_css_class(mark_button, "realmheart-companion-mark");
     g_signal_connect(mark_button, "clicked", G_CALLBACK(on_mark_clicked), this);
@@ -993,6 +1005,11 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             }
             case EffectKind::RecommendSessionRenewal:
                 set_subtitle("This session is getting long — a fresh one is recommended.");
+                // L-02: actionable renewal affordance (was subtitle-only,
+                // competing with voice/error subtitles for one label).
+                if (renewal_button_ != nullptr) {
+                    gtk_widget_set_visible(renewal_button_, TRUE);
+                }
                 break;
         }
     }
@@ -3492,7 +3509,13 @@ void CompanionController::on_hotspot_clicked(GtkButton* /*button*/, gpointer dat
 }
 
 void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer data) {
-    static_cast<CompanionController*>(data)->fire_core(
+    auto* self = static_cast<CompanionController*>(data);
+    // L-02: starting a fresh session (either button) dismisses the
+    // renewal affordance; the permanent New session button remains.
+    if (self->renewal_button_ != nullptr) {
+        gtk_widget_set_visible(self->renewal_button_, FALSE);
+    }
+    self->fire_core(
         services::companion::CompanionEvent::user_requested_new_session());
 }
 

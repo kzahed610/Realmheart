@@ -196,6 +196,7 @@ private:
     GtkWidget* status_label_ = nullptr;
     GtkWidget* entry_ = nullptr;
     GtkWidget* send_button_ = nullptr; // L-03: sensitivity follows gateway reachability
+    GtkWidget* renewal_button_ = nullptr; // L-02: compaction-renewal affordance (hidden until recommended)
     GtkWidget* overlay_ = nullptr;
     GtkWidget* input_row_ = nullptr;
     GtkWidget* footer_row_ = nullptr;
