@@ -3521,9 +3521,29 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         if (services::companion::window_class_is_browser(*focused_class)) {
             return "Error: point_at is not available while a browser window is focused";
         }
+        // I-02: validate against the annotation monitor's geometry.
+        // Off-screen or wrong-display points used to draw invisibly
+        // and still ack "point shown"; refuse honestly instead
+        // (fail-closed when the display cannot be resolved, matching
+        // the M-09 browser-probe posture above).
+        {
+            GtkWidget* anchor = window_ != nullptr ? window_ : hotspot_window_;
+            GdkMonitor* monitor = anchor != nullptr
+                                      ? resolve_layer_surface_monitor(anchor, monitor_index_)
+                                      : nullptr;
+            if (monitor == nullptr) {
+                return "Error: point_at blocked (could not resolve annotation display)";
+            }
+            GdkRectangle geometry{};
+            gdk_monitor_get_geometry(monitor, &geometry);
+            if (x < geometry.x || x >= geometry.x + geometry.width ||
+                y < geometry.y || y >= geometry.y + geometry.height) {
+                return "Error: point_at coordinates outside the annotation display";
+            }
+        }
         const std::string shape_name = str_field("shape");
         AnnotationShape shape;
-        shape.label = str_field("label");
+        shape.label = str_field("label").substr(0, 80); // I-02: bounded label
         if (shape_name == "rect") {
             shape.kind = AnnotationShapeKind::Rect;
             shape.x1 = x - 70.0;
