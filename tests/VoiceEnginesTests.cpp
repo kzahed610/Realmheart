@@ -249,6 +249,29 @@ int main() {
         require(all_capped, "chunker caps long sentences at 200 chars");
         require(long_chunks.size() >= 2, "chunker splits long text");
     }
+    // L-10: plaintext-http warning predicate + host control rejection.
+    {
+        VoiceEngineConfig cloud;
+        cloud.backend = VoiceBackend::Cloud;
+        cloud.cloud_endpoint = "http://api.example.com/v1/audio";
+        require(cloud_endpoint_plaintext_warning(cloud),
+                "plaintext http to a public host warns");
+        cloud.cloud_endpoint = "http://localhost:8080/v1";
+        require(!cloud_endpoint_plaintext_warning(cloud), "loopback http exempt");
+        cloud.cloud_endpoint = "http://127.0.0.1:9000/v1";
+        require(!cloud_endpoint_plaintext_warning(cloud), "127.0.0.1 exempt");
+        cloud.cloud_endpoint = "https://api.example.com/v1/audio";
+        require(!cloud_endpoint_plaintext_warning(cloud), "https never warns");
+        cloud.backend = VoiceBackend::Local;
+        cloud.cloud_endpoint = "http://api.example.com/v1";
+        require(!cloud_endpoint_plaintext_warning(cloud), "local backend never warns");
+        require(!voice_endpoint_valid("http://exa%0dmple.com/v1"),
+                "percent-encoded control in host rejected");
+        require(!voice_endpoint_valid("http://exam ple.com/v1"),
+                "space in host rejected");
+        require(voice_endpoint_valid("https://api.example.com/v1"),
+                "ordinary https endpoint still valid");
+    }
 
     std::cout << "VoiceEngines tests passed (" << checks << " checks)\n";
     return failures == 0 ? 0 : 1;

@@ -3241,7 +3241,12 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                 }
             }
             ready = true;
-            detail = "cloud configured";
+            // L-10: plaintext http to a non-loopback host must warn —
+            // "cloud configured" alone hid the unencrypted key/audio.
+            detail = cloud_endpoint_plaintext_warning(engine)
+                         ? "cloud configured (warning: plaintext http — "
+                           "audio/API key sent unencrypted)"
+                         : "cloud configured";
         };
         const auto engine_json = [](const VoiceEngineConfig& engine, bool ready,
                                     const std::string& detail) {
@@ -3458,6 +3463,15 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         if (command_changed) {
             result_text += " — command template changed; it runs on the next voice job";
             g_warning("companion voice: local command template changed for %s",
+                      voice_engine_name(kind));
+        }
+        // L-10: warn at configure time too (status repeats it). The
+        // save already happened — this is a loud caveat, not a refusal:
+        // loopback http dev endpoints stay exempt via the predicate.
+        if (cloud_endpoint_plaintext_warning(voice_config_.for_kind(kind))) {
+            result_text += " — WARNING: plaintext http endpoint; audio and "
+                           "API key are sent unencrypted";
+            g_warning("companion voice: plaintext http cloud endpoint for %s",
                       voice_engine_name(kind));
         }
         return result_text;

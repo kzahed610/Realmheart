@@ -356,6 +356,13 @@ struct ParsedUrl {
         return std::nullopt;
     }
     out.host = host;
+    // L-10: the decoded host goes into the Host: header verbatim —
+    // run it through the same control/space rejection as path/query
+    // (GUri percent-decoding can smuggle %0d%0a into the host).
+    if (!path_safe(out.host)) {
+        g_uri_unref(uri);
+        return std::nullopt;
+    }
     const int port = g_uri_get_port(uri);
     if (port != -1) {
         if (port < 1 || port > 65535) {
@@ -646,6 +653,23 @@ struct ParsedUrl {
 
 bool voice_endpoint_valid(const std::string& url) {
     return parse_url(url).has_value();
+}
+
+// L-10: plaintext-http cloud endpoints send audio + the Bearer key
+// unencrypted. Loopback endpoints (local dev servers) are exempt —
+// everything else must warn in status/configure surfaces.
+bool cloud_endpoint_plaintext_warning(const VoiceEngineConfig& engine) {
+    if (engine.backend != VoiceBackend::Cloud) {
+        return false;
+    }
+    const auto parsed = parse_url(engine.cloud_endpoint);
+    if (!parsed.has_value() || parsed->tls) {
+        return false;
+    }
+    std::string host = parsed->host;
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return host != "localhost" && host != "127.0.0.1" && host != "::1";
 }
 
 CommandRunner default_command_runner(int deadline_ms) {

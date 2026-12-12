@@ -47,6 +47,11 @@ using HttpPoster = std::function<std::optional<std::string>(
 // readiness, and the HTTP client itself so the standards cannot diverge.
 [[nodiscard]] bool voice_endpoint_valid(const std::string& url);
 
+// L-10: true when a cloud engine's endpoint is plaintext http to a
+// non-loopback host (audio/API key would traverse unencrypted).
+// Status + configure surfaces warn from this single predicate.
+[[nodiscard]] bool cloud_endpoint_plaintext_warning(const VoiceEngineConfig& engine);
+
 // Split a command template on whitespace and substitute {key} placeholders.
 // Returns nullopt on an unknown placeholder or a placeholder whose value is
 // empty (a missing value must never silently shift argv), and a leading "~/"
