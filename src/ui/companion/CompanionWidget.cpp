@@ -586,9 +586,14 @@ void CompanionController::build_window() {
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message…");
     gtk_widget_add_css_class(entry_, "realmheart-companion-entry");
     gtk_widget_set_hexpand(entry_, TRUE);
+    // L-03: starts insensitive — gateway reachability is unknown
+    // until the first bind; SetGatewayStatus enables on connect.
+    gtk_widget_set_sensitive(entry_, FALSE);
     g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
     auto* send_button = gtk_button_new_with_label("Send");
+    send_button_ = send_button;
     gtk_widget_add_css_class(send_button, "realmheart-companion-send");
+    gtk_widget_set_sensitive(send_button, FALSE); // L-03 (see above)
     g_signal_connect(send_button, "clicked", G_CALLBACK(on_send_clicked), this);
     gtk_box_append(GTK_BOX(input_row), entry_);
     gtk_box_append(GTK_BOX(input_row), send_button);
@@ -770,6 +775,16 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 gateway_reachable_ = effect.gateway_reachable;
                 if (status_label_ != nullptr) {
                     gtk_label_set_text(GTK_LABEL(status_label_), effect.text.c_str());
+                }
+                // L-03/§8: disabled-with-reason — entry + Send go
+                // insensitive while unreachable (the status label
+                // above carries the reason); the submit-time refuse +
+                // text-restore path stays as defence in depth.
+                if (entry_ != nullptr) {
+                    gtk_widget_set_sensitive(entry_, gateway_reachable_);
+                }
+                if (send_button_ != nullptr) {
+                    gtk_widget_set_sensitive(send_button_, gateway_reachable_);
                 }
                 if (gateway_reachable_) {
                     pump_hidden_queue();
