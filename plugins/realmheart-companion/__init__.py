@@ -32,11 +32,27 @@ import math
 import os
 import secrets
 import socket
+import time
 from pathlib import Path
 
 _SOCK_ENV = "REALMHEART_COMPANION_SOCK"
 _TIMEOUT = 5.0
 _MAX_REPLY = 65536
+
+
+def _err(exc: BaseException) -> str:
+    """L-13: bounded single-line error text for handler replies
+    (~200 chars, matching the HTTP client's own cap style) so a
+    hostile/huge exception message cannot flood the model context."""
+    return " ".join(str(exc).split())[:200]
+
+
+def _is_finite_number(value) -> bool:
+    """L-13: bool is an int subclass — reject it explicitly, along
+    with inf/nan. Used for model-supplied numeric arguments."""
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value)))
 
 
 def _sock_path() -> str:
@@ -49,18 +65,39 @@ def _sock_path() -> str:
 
 
 def _send(payload: dict) -> dict:
-    """Send one JSON line; return the reply object. Raises OSError/ValueError/TypeError."""
+    """Send one JSON line; return the reply object. Raises OSError/ValueError/TypeError.
+
+    L-13: _TIMEOUT is an OVERALL deadline (monotonic clock): connect,
+    send and the recv loop all draw from the same 5 s budget, so a
+    slow-drip reply cannot stretch the operation past it the way a
+    per-operation socket timeout allowed."""
     text = json.dumps(payload)  # TypeError on non-serializable values: callers handle
     encoded = (text + "\n").encode()
     if len(encoded) > 1024 * 1024 - 4096:
         raise ValueError("payload too large for the companion surface")
+    deadline = time.monotonic() + _TIMEOUT
+
+    def _remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("companion reply deadline exceeded")
+        return left
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(_TIMEOUT)
-        sock.connect(_sock_path())
+        sock.settimeout(_remaining())
+        try:
+            sock.connect(_sock_path())
+        except TimeoutError:
+            raise TimeoutError("companion reply deadline exceeded") from None
+        sock.settimeout(_remaining())
         sock.sendall(encoded)
         buf = b""
         while not buf.endswith(b"\n"):
-            chunk = sock.recv(65536)
+            sock.settimeout(_remaining())
+            try:
+                chunk = sock.recv(65536)
+            except TimeoutError:
+                raise TimeoutError("companion reply deadline exceeded") from None
             if not chunk:
                 break
             buf += chunk
@@ -89,9 +126,9 @@ def _companion_show_panel(args: dict, **_) -> str:
     try:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "panel shown"))
 
 
@@ -100,20 +137,20 @@ def _companion_point_at(args: dict, **_) -> str:
         args = {}
     x = args.get("x")
     y = args.get("y")
-    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+    if not _is_finite_number(x) or not _is_finite_number(y):
         return "Error: companion_point_at needs numeric x and y"
     shape = args.get("shape") if args.get("shape") in ("circle", "rect", "arrow") else "circle"
     payload = {"tool": "point_at", "x": x, "y": y, "shape": shape}
     if isinstance(args.get("label"), str) and args["label"]:
         payload["label"] = args["label"]
-    if isinstance(args.get("duration_ms"), (int, float)):
+    if _is_finite_number(args.get("duration_ms")):
         payload["duration_ms"] = int(args["duration_ms"])
     try:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "point shown"))
 
 
@@ -126,9 +163,9 @@ def _companion_send_hidden(args: dict, **_) -> str:
     try:
         reply = _send({"tool": "send_hidden", "text": text})
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "hidden message sent"))
 
 
@@ -142,9 +179,9 @@ def _companion_alert(args: dict, **_) -> str:
     try:
         reply = _send({"tool": "alert", "id": str(notice_id), "summary": summary})
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "alert shown"))
 
 
@@ -165,9 +202,9 @@ def _companion_inbox_card(args: dict, **_) -> str:
     try:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "card presented"))
 
 
@@ -187,9 +224,9 @@ def _companion_voice_status(args: dict, **_) -> str:
     try:
         reply = _send({"tool": "voice_status"})
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     if not isinstance(reply, dict) or "result" not in reply:
         return "Error: companion surface reply missing result"
     return json.dumps(reply["result"])
@@ -216,9 +253,9 @@ def _companion_voice_configure(args: dict, **_) -> str:
     try:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "voice configured"))
 
 
@@ -231,9 +268,9 @@ def _companion_voice_setup(args: dict, **_) -> str:
     try:
         reply = _send({"tool": "voice_setup", "engine": engine})
     except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {exc}"
+        return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {exc}"
+        return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "voice setup started"))
 
 
@@ -356,7 +393,7 @@ def _reminder_add(args: dict, **_) -> str:
         _reminder_update(lambda store: store.append(entry) or True)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError,
             RuntimeError) as exc:
-        return f"Error: reminder store unavailable: {exc}"[:220]
+        return f"Error: reminder store unavailable: {_err(exc)}"
     return f"reminder added: {rid} due {due_ts} ({title.strip()[:80]})"
 
 
@@ -377,7 +414,7 @@ def _reminder_delete(args: dict, **_) -> str:
         removed = _reminder_update(_drop)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError,
             RuntimeError) as exc:
-        return f"Error: reminder store unavailable: {exc}"[:220]
+        return f"Error: reminder store unavailable: {_err(exc)}"
     if not removed:
         return f"Error: no such reminder: {rid}"
     return f"reminder deleted: {rid}"
