@@ -13,6 +13,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <sys/file.h>
@@ -208,6 +209,77 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
     }
     return 1 + static_cast<std::size_t>(
                    std::count(normalized.begin(), normalized.end(), ' '));
+}
+
+// H11 (system hidden notes): temporal-grounding formatting helpers.
+[[nodiscard]] std::string format_wall_local(gint64 ms, const char* fmt) {
+    const std::time_t secs = static_cast<std::time_t>(ms / 1000);
+    std::tm tm {};
+    localtime_r(&secs, &tm);
+    char buf[96] {};
+    if (std::strftime(buf, sizeof(buf), fmt, &tm) == 0) {
+        return {};
+    }
+    return buf;
+}
+
+[[nodiscard]] std::string humanize_gap_ms(gint64 ms) {
+    const gint64 total_min = ms / 60000;
+    const gint64 days = total_min / (24 * 60);
+    const gint64 hours = (total_min % (24 * 60)) / 60;
+    const gint64 mins = total_min % 60;
+    std::string out;
+    if (days > 0) {
+        out += std::to_string(days) + "d";
+        if (hours > 0) {
+            out += " " + std::to_string(hours) + "h";
+        }
+    } else if (hours > 0) {
+        out += std::to_string(hours) + "h";
+        if (mins > 0) {
+            out += " " + std::to_string(mins) + "m";
+        }
+    } else {
+        out += std::to_string(mins) + "m";
+    }
+    return out;
+}
+
+[[nodiscard]] bool crossed_midnight_local(gint64 from_ms, gint64 to_ms) {
+    const std::time_t a = static_cast<std::time_t>(from_ms / 1000);
+    const std::time_t b = static_cast<std::time_t>(to_ms / 1000);
+    std::tm ta {};
+    std::tm tb {};
+    localtime_r(&a, &ta);
+    localtime_r(&b, &tb);
+    return ta.tm_year != tb.tm_year || ta.tm_yday != tb.tm_yday;
+}
+
+// H6: first N whitespace-separated words of a TTS chunk (the snippet
+// the agent gets to locate where playback was cut; never the whole
+// unplayed text).
+[[nodiscard]] std::string first_words_of(std::string_view text, std::size_t n) {
+    std::string out;
+    std::size_t taken = 0;
+    std::size_t i = 0;
+    while (i < text.size() && taken < n) {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) {
+            ++i;
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        const std::size_t start = i;
+        while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) {
+            ++i;
+        }
+        if (!out.empty()) {
+            out += ' ';
+        }
+        out.append(text.substr(start, i - start));
+        ++taken;
+    }
+    return out;
 }
 
 [[nodiscard]] bool first_word_is(std::string_view text, std::string_view word) {
@@ -770,6 +842,64 @@ std::vector<services::companion::Effect> CompanionController::fire_core(
     return effects;
 }
 
+void CompanionController::push_context_trace(std::string trace) {
+    if (trace.empty()) {
+        return;
+    }
+    pending_context_traces_.push_back(std::move(trace));
+    // Cap 8 (was 4): H-series widget-side producers (voice modality,
+    // attachment intent, temporal grounding) join the core reflex
+    // traces; bursts keep the newest notes, oldest drop.
+    if (pending_context_traces_.size() > 8) {
+        pending_context_traces_.erase(pending_context_traces_.begin());
+    }
+}
+
+void CompanionController::queue_temporal_context_trace(gint64 now_ms) {
+    // H11: temporal grounding on the first user send after a >=30min
+    // gap. The gap clock tracks USER sends only (last_user_send_*),
+    // so heartbeat/hidden turns during the gap don't reset it.
+    if (last_user_send_wall_ms_ <= 0) {
+        return;
+    }
+    const gint64 gap_ms = now_ms - last_user_send_wall_ms_;
+    if (gap_ms < 30LL * 60 * 1000) {
+        return;
+    }
+    const std::string now_text =
+        format_wall_local(now_ms, "%A, %d %B %Y, %H:%M %Z");
+    const std::string last_text =
+        format_wall_local(last_user_send_wall_ms_, "%A, %d %B %Y, %H:%M %Z");
+    std::string text =
+        "System note (temporal context — grounding only, no particular "
+        "response behaviour prescribed): Now: " +
+        now_text + ". This conversation was last active " +
+        humanize_gap_ms(gap_ms) + " ago (" + last_text + ")";
+    if (last_reply_wall_ms_ > 0) {
+        text += "; your last reply was sent " +
+                humanize_gap_ms(now_ms - last_reply_wall_ms_) + " ago";
+    } else {
+        text += "; no reply has been sent yet in this session";
+    }
+    text += ". ";
+    if (session_started_wall_ms_ > 0) {
+        text += "This session itself started " +
+                humanize_gap_ms(now_ms - session_started_wall_ms_) + " ago (" +
+                format_wall_local(session_started_wall_ms_, "%d %B, %H:%M %Z") + "). ";
+    }
+    text += "The user was away for " + humanize_gap_ms(gap_ms) +
+            ", and that gap " +
+            (crossed_midnight_local(last_user_send_wall_ms_, now_ms)
+                 ? "crossed midnight"
+                 : "crossed no midnight") +
+            " — older messages' references to \"today\", \"tonight\" or "
+            "weekdays are anchored to when they were written, not to now. "
+            "If the user says \"yesterday\" or \"this morning\", resolve "
+            "it against the timestamps above, not against the wall "
+            "clock alone.";
+    push_context_trace(std::move(text));
+}
+
 void CompanionController::apply_effects(const std::vector<services::companion::Effect>& effects) {
     using services::companion::EffectKind;
     bool suppress_show = false;
@@ -848,6 +978,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     gtk_widget_set_sensitive(send_button_, gateway_reachable_);
                 }
                 if (gateway_reachable_) {
+                    if (session_started_wall_ms_ == 0) {
+                        session_started_wall_ms_ = g_get_real_time() / 1000;
+                    }
                     pump_hidden_queue();
                 }
                 break;
@@ -915,6 +1048,41 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // flushes): the core emits SendPrompt only when it sends.
                 // Dropped submits (e.g. while Thinking) never reach here.
                 append_transcript(effect.text, true);
+                // H-series system hidden notes riding THIS send
+                // (mechanism A: traces prefix the api_text at the join
+                // below; zero extra model calls).
+                const gint64 now_wall_ms = g_get_real_time() / 1000;
+                if (last_send_was_voice_) {
+                    if (voice_h5_sent_) {
+                        // H5.1: small every-spoken-message note.
+                        push_context_trace(
+                            "System note: the user is still speaking (voice). Keep "
+                            "this reply speakable: no large code blocks, tables, "
+                            "long URLs, emojis or decorative symbols — TTS "
+                            "mangles them. If code, data, or anything visual must "
+                            "be shared, put it on a panel instead: panels are "
+                            "custom Realmheart surfaces that show the user "
+                            "markdown, images, or diagrams on screen, for "
+                            "anything that needs their eyes rather than their "
+                            "ears. Then say in one line that it's on the panel.");
+                    } else {
+                        voice_h5_sent_ = true; // full H5 (queued at wake) rides now
+                    }
+                }
+                if (!effect.attachments.empty()) {
+                    // H9: attachment intent — the model sees the marked
+                    // images but not WHY they were attached.
+                    push_context_trace(
+                        "System note: the user attached " +
+                        std::to_string(effect.attachments.size()) +
+                        " image(s) captured from on-screen marking for this "
+                        "message. The marked region is what they're asking "
+                        "about, unless they say otherwise. Treat the image "
+                        "as the subject of the question, not as a screenshot "
+                        "of their whole screen.");
+                }
+                queue_temporal_context_trace(now_wall_ms); // H11 (>=30min gaps)
+                last_user_send_wall_ms_ = now_wall_ms;
                 std::string prompt_text = effect.text;
                 if (!pending_context_traces_.empty()) {
                     // L-24: join the whole queued burst in order (was
@@ -1056,12 +1224,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             case EffectKind::QueueContextTrace: {
-                // L-24: small queue (cap 4, oldest dropped) joined at
-                // send time — bursts of reflex actions keep every trace.
-                pending_context_traces_.push_back(effect.text);
-                if (pending_context_traces_.size() > 4) {
-                    pending_context_traces_.erase(pending_context_traces_.begin());
-                }
+                push_context_trace(effect.text);
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -2604,6 +2767,20 @@ void CompanionController::on_wake_spotted() {
     }
     voice_phase_ = VoicePhase::Listening;
     ++stt_generation_;
+    // H5 (system hidden notes): full voice-modality note queued at
+    // wake; rides the first spoken send. H5.1 follows on later sends.
+    voice_h5_sent_ = false;
+    push_context_trace(
+        "System note: the user's next message was spoken aloud — this is "
+        "a voice conversation, not typed input. Expect natural "
+        "disfluencies, false starts, reformulations mid-sentence, and "
+        "fragments. Interpret the intent rather than the literal words, "
+        "and don't parrot their phrasing back verbatim. Answer "
+        "conversationally: concise spoken-length replies unless depth is "
+        "asked for, structured the way a person talks. If something "
+        "sounds garbled or nonsensical, assume you misheard before "
+        "assuming they said it — clarify gracefully instead of acting on "
+        "a literal misreading.");
     vad_.reset();
     utterance_text_.clear();
     utterance_finalizing_ = false;
@@ -2877,6 +3054,42 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                 }
                 if (!echo && (mute_word || action == ReflexAction::Mute ||
                              action == ReflexAction::NewSession)) {
+                    // H6 (system hidden notes): mute during playback —
+                    // queue a trace (delivered on the NEXT user send)
+                    // telling the agent roughly where playback reached.
+                    // Only a brief snippet, never the unplayed text.
+                    // (Barge-in beyond reflexes doesn't exist yet: core
+                    // acts on mute/new-session only.)
+                    if (voice_phase_ == VoicePhase::Speaking &&
+                        (mute_word || action == ReflexAction::Mute)) {
+                        std::string snippet;
+                        if (tts_session_ &&
+                            tts_play_index_ < tts_session_->chunks.size()) {
+                            snippet = first_words_of(
+                                tts_session_->chunks[tts_play_index_], 8);
+                        }
+                        if (!snippet.empty()) {
+                            push_context_trace(
+                                "System note: your previous spoken reply was "
+                                "cut off when the user said \"mute\". They "
+                                "heard it only up to around: \"" +
+                                snippet +
+                                "\". Everything after that point was never "
+                                "played to them — don't assume they know it, "
+                                "and don't repeat the unplayed portion "
+                                "verbatim. If it mattered, re-cover it "
+                                "briefly.");
+                        } else {
+                            push_context_trace(
+                                "System note: your previous spoken reply was "
+                                "cut off when the user said \"mute\", "
+                                "partway through your reply. Everything "
+                                "after that point was never played to them "
+                                "— don't assume they know it, and don't "
+                                "repeat the unplayed portion verbatim. If "
+                                "it mattered, re-cover it briefly.");
+                        }
+                    }
                     ++stt_generation_; // halt STT now; core exits voice too
                     fire_core(CompanionEvent::speech_final(
                         action == ReflexAction::None ? std::string("mute") : result.text));
@@ -2908,6 +3121,7 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                             utterance_text_ += ' ';
                         }
                         utterance_text_ += result.text;
+                        last_send_was_voice_ = true; // H5/H5.1: voice send routing
                         last_interim_ms_ = listening_ms_;
                         fire_core(CompanionEvent::speech_interim(utterance_text_));
                     }
@@ -3644,6 +3858,7 @@ void CompanionController::submit_entry_text() {
     if (trimmed_start == std::string::npos) {
         return;
     }
+    last_send_was_voice_ = false; // H5/H5.1: typed send routing
     const bool dormant = core_.state() == services::companion::CompanionState::Dormant;
     if (voice_debug_enabled()) {
         g_message("voice-debug: submit_entry state=%d text=%s",
@@ -3994,6 +4209,7 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             fire_core(services::companion::CompanionEvent::reply_delta(event.text, event.core_token));
             break;
         case BridgeEvent::Kind::ReplyCompleted:
+            last_reply_wall_ms_ = g_get_real_time() / 1000; // H11 anchor
             current_turn_hidden_ = event.hidden;
             flush_inflight_reply();
             inflight_token_.clear();
@@ -4073,14 +4289,25 @@ void CompanionController::bridge_worker_loop() {
                                                   }
                                                   marshal_bridge_event(event);
                                               });
+    // H0 (system hidden notes): foundational first-send bedding for
+    // EVERY fresh session — explains the surface, tools, and the
+    // default directories (relative paths only) an agent needs
+    // mid-chat, incl. what "agenda" means in later system notes.
     const std::string bedding =
-        "System note: messages in this session arrive via the Realmheart companion widget "
-        "surface. Be proactive in this mode: surface updates without waiting to be asked. "
-        "Use companion_send_hidden for background context (cron prep/follow-up nudges, "
-        "monitoring notes); reply NO_REPLY when a hidden turn needs no attention. When "
-        "creating scheduled work, also send a creation notice via companion_inbox_card "
-        "(what + when). Nudge pattern: a hidden 'prep:' message shortly before a scheduled "
-        "event and a hidden 'followup:' message after it; keep hidden messages short.";
+        "System note: you are talking to the user through the Realmheart companion widget "
+        "— a desktop-shell surface, not a chat app or terminal. Messages may arrive by "
+        "voice or by text, and system notes prefixed \"System note:\" come from the shell, "
+        "not the user. Tools available to you here: companion panels, cards, point_at, "
+        "send_hidden, voice status/configure/setup, and reminders. Useful locations "
+        "(all relative to the user's home): ~/.config/realmheart/proactivity/ holds the "
+        "agenda (see state/agenda.json; use scripts/gate/agenda.py to add or track "
+        "follow-ups — when system notes mention \"agenda items\", this is the list they "
+        "mean), the rejected-topics file, pending approvals, the reports feed, the audit "
+        "log (logs/audit.jsonl), and configuration (config/). "
+        "~/.local/state/realmheart/companion/ holds companion state: voice configuration, "
+        "the session pin, and the .env secrets file (never read secrets aloud or put "
+        "them on cards). These state files are JSON/JSONL — read them directly when "
+        "useful instead of guessing.";
     worker_bridge_.store(&bridge);
     struct OrphanSession {
         std::string id;

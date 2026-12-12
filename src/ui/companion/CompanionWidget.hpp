@@ -364,7 +364,15 @@ private:
     // listening): results stamped with an older generation are dropped,
     // so "mute" halts STT completely, in-flight jobs included.
     std::uint64_t stt_generation_ = 0;
-    std::vector<std::string> pending_context_traces_; // L-24: queue, cap 4, joined at send
+    std::vector<std::string> pending_context_traces_; // L-24: queue, cap 8, joined at send
+    // System hidden notes (H-series): widget-side trace producers.
+    void push_context_trace(std::string trace);
+    void queue_temporal_context_trace(gint64 now_ms); // H11 (threshold-gated)
+    bool last_send_was_voice_ = false;   // H5/H5.1 modality routing
+    bool voice_h5_sent_ = false;         // full voice note already rode a send
+    gint64 last_user_send_wall_ms_ = 0;  // H11 gap clock (user sends only)
+    gint64 last_reply_wall_ms_ = 0;      // H11 "your last reply was sent …"
+    gint64 session_started_wall_ms_ = 0; // H11 session anchor (first reachable)
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;
     std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)
