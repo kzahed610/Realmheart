@@ -470,6 +470,18 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
             failure.text = text;
             failure.user_text = sent_text;
             effects.push_back(std::move(failure));
+            // H4 (system hidden notes): delivery-failure continuity —
+            // queue a trace so the NEXT successful send tells the
+            // agent this message was never answered (it was restored
+            // to the user's editor instead).
+            Effect trace;
+            trace.kind = EffectKind::QueueContextTrace;
+            trace.text =
+                "System note: an earlier message failed to reach you "
+                "(gateway/bridge failure) and was handed back to the user "
+                "to resend or edit. It was never answered — don't treat "
+                "the topic as already discussed.";
+            effects.push_back(std::move(trace));
             if (voice_active_ && !quiet_active_) {
                 // Mirror the empty-completion voice path: re-arm listening.
                 state_ = CompanionState::Listening;
@@ -765,6 +777,20 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 recommend.kind = EffectKind::RecommendSessionRenewal;
                 recommend.text = std::to_string(clamped);
                 effects.push_back(std::move(recommend));
+                // H3 (system hidden notes): renewal-loss prevention —
+                // one hidden turn so the agent records open loops as
+                // agenda items before any fresh start loses them.
+                Effect hidden;
+                hidden.kind = EffectKind::SendHiddenTurn;
+                hidden.token = next_turn_token();
+                hidden.text =
+                    "System note: this session is long, and a fresh start has just been "
+                    "recommended to the user. Before they act on it, take a moment to "
+                    "record anything from this conversation that still matters after a "
+                    "restart — open loops, decisions, unfinished threads — as agenda "
+                    "items using the agenda tool. Then reply NO_REPLY and say nothing "
+                    "to the user.";
+                effects.push_back(std::move(hidden));
             }
         } else {
             renewal_recommended_ = false;

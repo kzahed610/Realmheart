@@ -670,8 +670,18 @@ void test_compaction_renewal_threshold() {
     require(!has(effects, EffectKind::RecommendSessionRenewal), "below threshold stays quiet");
     effects = core.handle(CompanionEvent::compaction_count_observed(3));
     require(has(effects, EffectKind::RecommendSessionRenewal), "third compaction recommends renewal");
+    // H3: the recommendation also carries ONE hidden turn telling the
+    // agent to record open loops as agenda items before a fresh start.
+    const Effect* hidden = find_kind(effects, EffectKind::SendHiddenTurn);
+    require(hidden != nullptr && !hidden->token.empty(),
+            "H3: renewal recommendation carries a hidden turn with a token");
+    require(hidden->text.find("fresh start has just been recommended") != std::string::npos &&
+                hidden->text.find("agenda") != std::string::npos &&
+                hidden->text.find("NO_REPLY") != std::string::npos,
+            "H3: hidden turn instructs agenda recording + silence");
     effects = core.handle(CompanionEvent::compaction_count_observed(4));
     require(!has(effects, EffectKind::RecommendSessionRenewal), "recommendation fires once");
+    require(!has(effects, EffectKind::SendHiddenTurn), "H3 hidden turn fires once with the latch");
     core.handle(CompanionEvent::compaction_count_observed(0));
     effects = core.handle(CompanionEvent::compaction_count_observed(3));
     require(has(effects, EffectKind::RecommendSessionRenewal), "fresh session re-arms the threshold");
@@ -1122,6 +1132,12 @@ void test_failed_completion_paths() {
         require(failure->user_text == "hello there",
                 "ReplyFailed carries the stashed user prompt for entry-restore");
         require_state(core, CompanionState::IdleVisible, "failed completion unsticks Thinking");
+        // H4: a delivery-failure trace is queued for the NEXT send.
+        const Effect* trace = find_kind(effects, EffectKind::QueueContextTrace);
+        require(trace != nullptr &&
+                    trace->text.find("failed to reach you") != std::string::npos &&
+                    trace->text.find("never answered") != std::string::npos,
+                "H4: failed completion queues the delivery-failure trace");
     }
     // Voice turn + failed: mirrors the empty-completion path (re-arm listening).
     {
