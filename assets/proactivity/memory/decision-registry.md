@@ -23,7 +23,7 @@ threshold changes). One entry per decision, newest first:
 | HEARTBEAT WAKE_TEMPLATE | `scripts/gate/heartbeat_check.py` | `bdc90973cb5875ff1588765cb233094bb6cbfb77386fdff4e19ac4fde23c86ba` | Slice 9; §21A/§21B paragraphs added 2026-12-12 (M-26, owner instruction) |
 | MINING WAKE_TEMPLATE | `scripts/gate/session_mine_scope.py` | `29f3279c5d0b4d0e3c7330a4ff757e2e37c5c9ecd5c01dc3233e5166c8454bf8` | Mining slice (plan slice 10) |
 | mining_extract_prompt.md (file bytes) | `scripts/gate/mining_extract_prompt.md` | `7a3ab57e83187354ef51ec7528ca6009b5ab8cfd00d94f65ac40241924385816` | Plan slice 10 ("approved") |
-| wizard_prompt.md (file bytes) | `scripts/onboarding/wizard_prompt.md` | `4e4c76961af5b4af31352645be2f0cbc1894aff8957a228a2a5fe89e65a4095e` | Onboarding wizard (slice 1–3) |
+| wizard_prompt.md (file bytes) | `scripts/onboarding/wizard_prompt.md` | `cf985f8c35104b072f1698832e6123ed64577429bd38485c42bbccab676052ef` | Onboarding wizard (slice 1–3); doctrine tooling line amended 2026-12-12 (owner instruction) |
 | Boot-briefing route prompt | Hermes `proactivity-boot-briefing` route config (EXTERNAL, outside repo) | — (external-owner; in-repo canonical payload is `boot_briefing.post_wake` in `scripts/gate/boot_briefing.py`) | External route registration |
 
 ## YYYY-MM-DD — <short title>

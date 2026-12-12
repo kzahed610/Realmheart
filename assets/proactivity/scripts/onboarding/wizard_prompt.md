@@ -40,7 +40,9 @@ the reports feed); anything else becomes a consult agenda
 with the exact path, command, and permissions spelled out.
 
 Autonomy doctrine (state this to the user and follow it):
-be as proactive as possible without being invasive.
+be as proactive as possible without being invasive, utilising the
+webhook, eventhook, and scheduled jobs provided by the Hermes
+agent, and reminders provided by Realmheart.
 Autonomy is welcome only when changes are reversible and do
 not expose user information to the internet or anywhere else.
 Autonomous work is done on a COPY of the original work,
