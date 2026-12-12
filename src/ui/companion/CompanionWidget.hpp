@@ -404,6 +404,10 @@ private:
     std::map<services::companion::TimeoutKind, std::pair<guint, TimeoutPayload*>> timeouts_;
     int hotspot_region_width_ = 0;
     int hotspot_region_height_ = 0;
+    // L-01: drag-down trigger state — per-drag latch (fire once per
+    // drag) + timestamp window suppressing the button's own clicked.
+    bool hotspot_drag_latched_ = false;
+    gint64 hotspot_drag_fired_us_ = 0;
 
     // Bridge worker (slice 2): owns the SessionBridge on its own thread;
     // commands flow UI→worker, events marshal back via idle callbacks.

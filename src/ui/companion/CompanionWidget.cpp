@@ -688,6 +688,37 @@ void CompanionController::build_hotspot() {
     gtk_widget_set_hexpand(button, TRUE);
     gtk_widget_set_vexpand(button, TRUE);
     g_signal_connect(button, "clicked", G_CALLBACK(on_hotspot_clicked), this);
+    // L-01: drag-down open trigger (the decided sidebar-style edge
+    // gesture): a downward drag past 16px toggles once per drag and
+    // suppresses the button's own clicked on release (timestamp
+    // window in on_hotspot_clicked). Plain click still toggles.
+    {
+        auto* drag = gtk_gesture_drag_new();
+        g_signal_connect(drag, "drag-begin",
+                         G_CALLBACK(+[](GtkGestureDrag* /*gesture*/, double /*start_x*/,
+                                        double /*start_y*/, gpointer data) {
+                             static_cast<CompanionController*>(data)->hotspot_drag_latched_ = false;
+                         }),
+                         this);
+        g_signal_connect(drag, "drag-update",
+                         G_CALLBACK(+[](GtkGestureDrag* /*gesture*/, double /*offset_x*/,
+                                        double offset_y, gpointer data) {
+                             auto* self = static_cast<CompanionController*>(data);
+                             if (!self->hotspot_drag_latched_ && offset_y > 16.0) {
+                                 self->hotspot_drag_latched_ = true;
+                                 self->hotspot_drag_fired_us_ = g_get_monotonic_time();
+                                 self->toggle();
+                             }
+                         }),
+                         this);
+        g_signal_connect(drag, "drag-end",
+                         G_CALLBACK(+[](GtkGestureDrag* /*gesture*/, double /*offset_x*/,
+                                        double /*offset_y*/, gpointer data) {
+                             static_cast<CompanionController*>(data)->hotspot_drag_latched_ = false;
+                         }),
+                         this);
+        gtk_widget_add_controller(button, GTK_EVENT_CONTROLLER(drag));
+    }
 
     // The sidebar hotspot carries a commit-pixel drawing area for a reason:
     // a fully transparent window may never commit a frame, and uncommitted
@@ -3505,7 +3536,15 @@ void CompanionController::on_send_clicked(GtkButton* /*button*/, gpointer data) 
 }
 
 void CompanionController::on_hotspot_clicked(GtkButton* /*button*/, gpointer data) {
-    static_cast<CompanionController*>(data)->toggle();
+    auto* self = static_cast<CompanionController*>(data);
+    // L-01: a drag-down that already toggled must not double-toggle
+    // via the button's own clicked on release (500ms window; the
+    // timestamp also self-expires if no clicked follows the drag).
+    if (g_get_monotonic_time() - self->hotspot_drag_fired_us_ < 500000) {
+        self->hotspot_drag_fired_us_ = 0;
+        return;
+    }
+    self->toggle();
 }
 
 void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer data) {
