@@ -3547,8 +3547,11 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                                     ? static_cast<int>(std::clamp(
                                           duration_value->as_int(4000), 500LL, 30000LL))
                                     : 4000;
-        ensure_annotation().show_shapes({std::move(shape)}, duration_ms);
-        return "point shown";
+        const std::size_t dropped =
+            ensure_annotation().show_shapes({std::move(shape)}, duration_ms);
+        // L-08: distinct ack when the cap evicted the oldest mark —
+        // the agent must know its earlier mark is gone.
+        return dropped > 0 ? "point shown (oldest mark dropped, cap 16)" : "point shown";
     }
     if (tool == "inbox_card") {
         std::string id = str_field("id");

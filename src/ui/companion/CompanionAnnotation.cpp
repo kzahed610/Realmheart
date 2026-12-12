@@ -119,7 +119,7 @@ void CompanionAnnotation::cancel_hide_timeout() {
     }
 }
 
-void CompanionAnnotation::show_shapes(std::vector<AnnotationShape> shapes, int duration_ms) {
+std::size_t CompanionAnnotation::show_shapes(std::vector<AnnotationShape> shapes, int duration_ms) {
     if (window_ == nullptr) {
         build_window();
     }
@@ -133,9 +133,16 @@ void CompanionAnnotation::show_shapes(std::vector<AnnotationShape> shapes, int d
         shapes_.push_back(std::move(shape));
     }
     constexpr std::size_t kMaxShapes = 16;
+    std::size_t dropped = 0;
     if (shapes_.size() > kMaxShapes) {
+        dropped = shapes_.size() - kMaxShapes;
+        // L-08: eviction is never silent — warn here and let the
+        // dispatch ack carry it back to the agent (below).
+        g_warning("companion annotation: mark cap %zu reached, "
+                  "dropping oldest %zu mark(s)",
+                  kMaxShapes, dropped);
         shapes_.erase(shapes_.begin(),
-                      shapes_.begin() + static_cast<long>(shapes_.size() - kMaxShapes));
+                      shapes_.begin() + static_cast<long>(dropped));
     }
     cancel_hide_timeout();
     gtk_widget_realize(window_);
@@ -145,6 +152,7 @@ void CompanionAnnotation::show_shapes(std::vector<AnnotationShape> shapes, int d
     if (duration_ms > 0) {
         hide_source_ = g_timeout_add(static_cast<guint>(duration_ms), on_hide_timeout, this);
     }
+    return dropped;
 }
 
 void CompanionAnnotation::begin_selection(SelectionCallback callback) {

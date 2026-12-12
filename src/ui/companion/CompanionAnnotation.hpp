@@ -45,7 +45,9 @@ public:
     CompanionAnnotation(const CompanionAnnotation&) = delete;
     CompanionAnnotation& operator=(const CompanionAnnotation&) = delete;
 
-    void show_shapes(std::vector<AnnotationShape> shapes, int duration_ms);
+    // Returns the number of oldest marks evicted by the cap (L-08),
+    // so callers can surface eviction instead of acking silent loss.
+    std::size_t show_shapes(std::vector<AnnotationShape> shapes, int duration_ms);
     void begin_selection(SelectionCallback callback);
     void set_motion_callback(MotionCallback callback) { motion_cb_ = std::move(callback); }
     void set_avoid_callback(AvoidCallback callback) { avoid_cb_ = std::move(callback); }
