@@ -1510,6 +1510,15 @@ void CompanionController::apply_evade_rect(const services::companion::EvadeRect&
                          static_cast<guint>(std::max(0, rect.y)));
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, 0);
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
+    // I-01: drive the docked-fraction morph from placement truth. At
+    // home the silhouette keeps its docked flare and corner input
+    // insets; anywhere else (evaded free placement) it morphs to the
+    // plain rounded rect and the corner zones stop consuming input.
+    // (Was permanently 1.0: flare + corner zones applied even when
+    // free-standing mid-screen.)
+    const services::companion::EvadeRect home = evader_.home_rect();
+    const bool at_home = rect.x == home.x && rect.y == home.y;
+    set_docked_fraction(at_home ? 1.0 : 0.0);
 }
 
 std::optional<std::string> CompanionController::focused_window_class() const {
