@@ -125,6 +125,29 @@ HyprlandSessionSnapshot HyprlandSession::parse(
                 client["focusHistoryID"].is_number_integer()) {
                 window.focus_history_id = client["focusHistoryID"].get<int>();
             }
+            // Geometry for point_at element lists (tolerant: missing
+            // or malformed at/size leaves has_geometry=false).
+            const auto read_pair = [&client](const char* key, int& first, int& second) {
+                if (!client.contains(key) || !client[key].is_array() ||
+                    client[key].size() != 2 ||
+                    !client[key][0].is_number() || !client[key][1].is_number()) {
+                    return false;
+                }
+                first = client[key][0].get<int>();
+                second = client[key][1].get<int>();
+                return true;
+            };
+            int size_w = 0;
+            int size_h = 0;
+            if (read_pair("at", window.at_x, window.at_y) &&
+                read_pair("size", size_w, size_h) && size_w > 0 && size_h > 0) {
+                window.width = size_w;
+                window.height = size_h;
+                window.has_geometry = true;
+            }
+            if (client.contains("monitor") && client["monitor"].is_number()) {
+                window.monitor_id = client["monitor"].get<int>();
+            }
             window.active = !active_address.empty() && window.address == active_address;
             // hyprctl reports fullscreen as a bool on older Hyprland and
             // an int mode (0/1/2) on newer ones — accept both.

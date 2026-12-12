@@ -76,7 +76,10 @@ TEST(HyprlandSessionTest, ParsesMappedClientsAndActiveWindow) {
             "class": "zen",
             "title": "Launcher design",
             "workspace": {"id": 2},
-            "focusHistoryID": 0
+            "focusHistoryID": 0,
+            "at": [100, 50],
+            "size": [1200, 800],
+            "monitor": 0
           },
           {
             "address": "0xdef",
@@ -96,6 +99,13 @@ TEST(HyprlandSessionTest, ParsesMappedClientsAndActiveWindow) {
     EXPECT_EQ(snapshot.windows[0].title, "Launcher design");
     EXPECT_EQ(snapshot.windows[0].workspace_id, 2);
     EXPECT_TRUE(snapshot.windows[0].active);
+    EXPECT_TRUE(snapshot.windows[0].has_geometry);
+    EXPECT_EQ(snapshot.windows[0].at_x, 100);
+    EXPECT_EQ(snapshot.windows[0].at_y, 50);
+    EXPECT_EQ(snapshot.windows[0].width, 1200);
+    EXPECT_EQ(snapshot.windows[0].height, 800);
+    EXPECT_EQ(snapshot.windows[0].monitor_id, 0);
+    EXPECT_FALSE(snapshot.windows[1].has_geometry);
     EXPECT_EQ(snapshot.windows[1].app_id, "kitty");
     EXPECT_FALSE(snapshot.windows[1].active);
 }
