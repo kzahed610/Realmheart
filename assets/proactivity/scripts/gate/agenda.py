@@ -32,6 +32,12 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import preferences as _preferences_mod
+except Exception:  # §21B promotion is an enhancement, never a reject dependency
+    _preferences_mod = None
+
 SENSITIVE_WORDS = (
     "payment", "password", "credential", "delete", "upload",
     "send ", "publish", "external", ".env",
@@ -233,6 +239,21 @@ def _reject_locked(root: Path, route: str, title: str, body: str, reason: str,
             changed = True
     if changed:
         _write_array(agenda_path, items)
+    # M-26 (§21B): an explicit never-again tap is also a live preference
+    # — promote it (confidence 1.0; live overrides mined priors).
+    # Best-effort: promotion failure never breaks the §7 reject record.
+    # While paused, append_preference refuses and the reject still lands.
+    if _preferences_mod is not None:
+        try:
+            _preferences_mod.append_preference(
+                root, action_class="never-again", user_response="rejected",
+                inferred=f"never re-propose: {title}",
+                confidence=1.0, source="agenda:reject",
+                agenda_id=digest[:12],
+                provenance=f"rejected route={route} hash={digest[:12]}",
+                now=now)
+        except Exception:
+            pass
     return {"rejected": True, "id": digest[:12]}
 
 
