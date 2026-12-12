@@ -46,6 +46,42 @@ class _Mutation:
     finalize: Callable[[], None] = lambda: None
 
 
+def remove_empty_proactivity_dirs(root: Path, removed_paths: list[str]) -> list[str]:
+    """I-04: after footprint execution, rmdir now-empty directories
+    inside the proactivity runtime tree (deepest first).
+
+    Preservation semantics are unchanged: user-edited files kept by
+    the footprint keep their directories (rmdir simply fails), and
+    symlinked dirs are never followed or removed. Only ancestors of
+    actually-removed paths under ``root`` are candidates, including
+    ``root`` itself when the whole tree emptied out. Returns the
+    removed dir paths (deepest first).
+    """
+    candidates: set[Path] = set()
+    for raw in removed_paths:
+        path = Path(raw)
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        parent = path.parent
+        while True:
+            candidates.add(parent)
+            if parent == root:
+                break
+            parent = parent.parent
+    removed_dirs: list[str] = []
+    for directory in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
+        if directory.is_symlink():
+            continue
+        try:
+            directory.rmdir()
+        except OSError:
+            continue  # non-empty (preserved files) or already gone
+        removed_dirs.append(str(directory))
+    return removed_dirs
+
+
 @dataclass(frozen=True)
 class _RuntimeUnitState:
     enabled: bool
@@ -356,6 +392,13 @@ class UninstallExecutor:
                 else:
                     self._remove_unprivileged(current, expected=entry.current_fingerprint, label=entry.artifact_id)
                 self._removed.append(entry.target)
+
+        # I-04: now-empty proactivity dirs go too (deepest first;
+        # preserved user files keep their directories — rmdir fails
+        # harmlessly on non-empty dirs, symlinks never followed).
+        proactivity_root = self.paths.config_home / "realmheart" / "proactivity"
+        self._removed.extend(remove_empty_proactivity_dirs(
+            proactivity_root, list(self._removed)))
 
     # ---- baseline / exact filesystem mutations ----------------------------
 

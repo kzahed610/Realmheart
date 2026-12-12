@@ -94,5 +94,77 @@ class UninstallFootprintTests(unittest.TestCase):
             self.assertEqual(pro, [])
 
 
+class EmptyDirCleanupTests(unittest.TestCase):
+    """I-04: empty proactivity dirs removed after footprint execution."""
+
+    def _helper(self):
+        from realmheart_installer.uninstall.engine import (
+            remove_empty_proactivity_dirs,
+        )
+        return remove_empty_proactivity_dirs
+
+    def test_emptied_tree_including_root_removed(self) -> None:
+        remove_empty = self._helper()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "proactivity"
+            deep = root / "scripts" / "gate"
+            deep.mkdir(parents=True)
+            victim = deep / "agenda.py"
+            victim.write_text("x", encoding="utf-8")
+            victim.unlink()
+            removed = remove_empty(root, [str(victim)])
+            self.assertFalse((root / "scripts").exists())
+            self.assertFalse(root.exists())
+            self.assertEqual(removed[0], str(deep))
+            self.assertEqual(removed[-1], str(root))
+
+    def test_preserved_file_keeps_parents(self) -> None:
+        remove_empty = self._helper()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "proactivity"
+            kept_dir = root / "config"
+            kept_dir.mkdir(parents=True)
+            (kept_dir / "mine.yaml").write_text("user edits", encoding="utf-8")
+            gone = root / "state" / "ledger.json"
+            gone.parent.mkdir(parents=True)
+            gone.write_text("[]", encoding="utf-8")
+            gone.unlink()
+            removed = remove_empty(root, [str(gone)])
+            self.assertTrue((kept_dir / "mine.yaml").is_file())
+            self.assertTrue(kept_dir.is_dir())
+            self.assertTrue(root.is_dir())  # still holds config/
+            self.assertFalse((root / "state").exists())
+            self.assertEqual([str(root / "state")], removed)
+
+    def test_symlink_dir_never_followed(self) -> None:
+        remove_empty = self._helper()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "proactivity"
+            real = Path(temp) / "real"
+            real.mkdir()
+            (real / "f.txt").write_text("x", encoding="utf-8")
+            link = root / "linkdir"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(real, target_is_directory=True)
+            victim = root / "state-dir" / "gone.txt"
+            victim.parent.mkdir(parents=True)
+            victim.write_text("x", encoding="utf-8")
+            victim.unlink()
+            remove_empty(root, [str(victim)])
+            self.assertTrue(link.is_symlink())
+            self.assertTrue((real / "f.txt").is_file())
+            self.assertFalse((root / "state-dir").exists())
+
+    def test_outside_paths_ignored(self) -> None:
+        remove_empty = self._helper()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "proactivity"
+            root.mkdir(parents=True)
+            outside = Path(temp) / "elsewhere.txt"
+            outside.write_text("x", encoding="utf-8")
+            self.assertEqual(remove_empty(root, [str(outside)]), [])
+            self.assertTrue(root.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()
