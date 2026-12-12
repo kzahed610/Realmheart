@@ -48,6 +48,11 @@ LEDGER_PRUNE_SECONDS = 7 * 24 * 3600
 
 # Approved tier-2 prompt (user R3 review). Tokens are
 # substituted via str.replace (values are plain text, no format).
+# M-31 (R3 amendment, owner 2026-12-12): the {rejected_digest}
+# line — §7 read-first: the decider sees a bounded digest of the
+# rejected file (sha + count + capped titles/reasons), not counts
+# only, so it can avoid re-proposing near-duplicates semantically.
+# Exact-hash dedupe in process() remains the hard layer.
 DECIDE_PROMPT = """You are the triage layer for a personal proactive assistant.
 Decide ONE verdict for the payload below. Rules:
 - SILENT: routine, expected, or already-handled; surfacing it
@@ -62,6 +67,7 @@ VERDICT: <SILENT|INBOX|APPROVAL|ESCALATE>
 REASON: <one line, plain words>
 CONFIDENCE: <0.0-1.0>
 Context (metadata only): {context_snapshot}
+Previously rejected ideas (never re-propose these or close variants): {rejected_digest}
 Route: {route}
 Payload: {title} :: {body}"""
 
@@ -344,6 +350,47 @@ def context_snapshot_text(root: Path) -> str:
     return (f"workspace={ctx.get('workspace')} focused={focused} "
             f"windows={','.join(classes) or 'none'} "
             f"agenda_open={agenda_open} rejected={rejected_count}")
+
+
+def rejected_digest_text(root: Path) -> str:
+    """M-31 (§7 read-first): bounded rejected-file digest for the
+    decider prompt — file sha256[:12] + count + most recent titles/
+    reasons, single-line scrubbed, per-field and total caps applied,
+    denylist-matching entries omitted entirely. Exact-hash dedupe
+    in process() stays the hard layer; this is the semantic layer."""
+    path = root / "state" / "rejected.json"
+    if not path.is_file():
+        return "sha=none count=0"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return "sha=unreadable count=unknown"
+    sha = hashlib.sha256(raw).hexdigest()[:12]
+    try:
+        entries = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return f"sha={sha} count=unknown (unreadable)"
+    if not isinstance(entries, list):
+        return f"sha={sha} count=unknown (unreadable)"
+    deny = load_denylist_patterns(root)
+    parts: list[str] = []
+    total = 0
+    for e in entries[-12:]:
+        if not isinstance(e, dict):
+            continue
+        title = " ".join(str(e.get("title") or "").split())[:80]
+        reason = " ".join(str(e.get("reason") or "").split())[:80]
+        if deny and any(_deny_search(p, f"{title} {reason}") for p in deny):
+            continue
+        item = f"{title} ({reason})" if reason else title
+        if not item.strip():
+            continue
+        if total + len(item) > 1200:
+            break
+        parts.append(item)
+        total += len(item) + 2
+    suffix = "; ".join(parts) if parts else "none"
+    return f"sha={sha} count={len(entries)}: {suffix}"
 
 
 def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
@@ -778,6 +825,7 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
         return {"outcome": None, "detail": "tier_unavailable:no_key", "attempts": 0}
     prompt = (DECIDE_PROMPT
               .replace("{context_snapshot}", context_snapshot_text(root))
+              .replace("{rejected_digest}", rejected_digest_text(root))
               .replace("{route}", route)
               .replace("{title}", title[:500])
               .replace("{body}", body[:2000]))

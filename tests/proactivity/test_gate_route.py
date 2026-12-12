@@ -392,6 +392,45 @@ class DeciderTests(unittest.TestCase):
             self.assertEqual(pending[0]["verdict"], "INBOX")
             self.assertEqual(len(calls), 1)
 
+    def test_decider_prompt_carries_rejected_digest_m31(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "rejected.json").write_text(json.dumps([
+                {"hash": "old1", "title": "Nightly noise\nreport",
+                 "route": "cron", "ts": 1, "reason": "too noisy"},
+                {"hash": "old2", "title": "Mention of secret-thing here",
+                 "route": "cron", "ts": 2, "reason": "denied topic"},
+            ]), encoding="utf-8")
+            (root / "config" / "denylist.yaml").write_text(
+                'deny_path_patterns:\n  - "secret-thing"\n', encoding="utf-8")
+            fn, calls = fake_transport([(200, "VERDICT: INBOX\nREASON: glanceable\nCONFIDENCE: 0.9")])
+            r = gate.process({"route": "manual-test", "title": "Fresh different thing", "body": ""},
+                             root, now=lambda: 1_700_000_000, transport=fn,
+                             sleep_fn=lambda s: None, env_file=env)
+            self.assertEqual(r["verdict"], "PASS")
+            prompt = calls[0]["prompt"]
+            self.assertIn("Previously rejected ideas", prompt)
+            self.assertIn("count=2", prompt)
+            self.assertIn("Nightly noise report (too noisy)", prompt)
+            # Denylist scrub: the denied entry never reaches the prompt.
+            self.assertNotIn("secret-thing", prompt)
+            self.assertNotIn("{rejected_digest}", prompt)
+
+    def test_rejected_digest_caps_fields_m31(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "rejected.json").write_text(json.dumps([
+                {"title": "T" * 300, "reason": "R" * 300},
+            ]), encoding="utf-8")
+            text = gate.rejected_digest_text(root)
+            self.assertLessEqual(len(text), 1200)
+            self.assertNotIn("T" * 100, text)
+
     def test_model_silent_drops_without_pending(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
