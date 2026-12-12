@@ -900,6 +900,16 @@ void CompanionController::queue_temporal_context_trace(gint64 now_ms) {
     push_context_trace(std::move(text));
 }
 
+void CompanionController::on_evade_home_timeout(guint generation) {
+    // see_screen evade return: only the latest evade's timer wins, and
+    // only while still evaded (toggle/show paths may have homed us).
+    if (generation != evade_home_gen_ || !evader_.moved_away()) {
+        return;
+    }
+    evader_.go_home();
+    apply_evade_rect(evader_.home_rect());
+}
+
 void CompanionController::apply_effects(const std::vector<services::companion::Effect>& effects) {
     using services::companion::EffectKind;
     bool suppress_show = false;
@@ -3444,6 +3454,22 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
     }
 }
 
+namespace {
+struct EvadeHomeRequest {
+    CompanionController* self = nullptr;
+    guint generation = 0;
+};
+} // namespace
+
+gboolean CompanionController::on_evade_home_timeout_cb(gpointer data) {
+    auto* request = static_cast<EvadeHomeRequest*>(data);
+    if (request->self != nullptr) {
+        request->self->on_evade_home_timeout(request->generation);
+    }
+    delete request;
+    return G_SOURCE_REMOVE;
+}
+
 std::string CompanionController::dispatch_panel_payload_inner(const std::string& line) {
     using services::companion::JsonValue;
     const auto parsed = JsonValue::parse(line);
@@ -3902,20 +3928,40 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                 }
                 evader_.set_avoid_rect(std::nullopt);
             }
-            const bool concealed = !evaded && revealed_;
-            if (concealed) {
-                set_revealed(false);
+            // Exclude the widget from the frame itself: instant
+            // visibility-off (set_revealed's clip animation keeps the
+            // window mapped ~280ms — the mark-mode flight path waits
+            // for unmap for the same reason), pump until unmapped,
+            // capture, then show again (clip state untouched, so the
+            // restore is instant; evaded widgets reappear at their
+            // evaded rect and return home when the marker expires).
+            const bool was_revealed = revealed_;
+            if (was_revealed || gtk_widget_get_mapped(window_)) {
+                gtk_widget_set_visible(window_, FALSE);
+                const gint64 deadline_us = g_get_monotonic_time() + 300000;
+                while (gtk_widget_get_mapped(window_) &&
+                       g_get_monotonic_time() < deadline_us) {
+                    g_main_context_iteration(nullptr, FALSE);
+                    g_usleep(5000);
+                }
             }
-            g_usleep(120 * 1000);
             services::companion::CaptureServiceRequest request;
             request.connector = monitor_connector();
             request.fullscreen = true;
             const auto outcome = services::companion::run_capture(request);
-            if (concealed) {
-                set_revealed(true);
+            if (was_revealed) {
+                gtk_widget_set_visible(window_, TRUE);
             }
             if (!outcome.ok) {
                 return "Error: see_screen capture failed (" + outcome.error + ")";
+            }
+            if (evaded) {
+                // Return home when the marker expires (was: stranded
+                // at the evaded rect until a manual toggle homed it).
+                const guint generation = ++evade_home_gen_;
+                auto* home_request = new EvadeHomeRequest{this, generation};
+                g_timeout_add(static_cast<guint>(std::max(0, duration_ms) + 250),
+                              on_evade_home_timeout_cb, home_request);
             }
             // Same-turn inline delivery: report the staged PNG path in
             // this reply; the plugin reads it and returns the

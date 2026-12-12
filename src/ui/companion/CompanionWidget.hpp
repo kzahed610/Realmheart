@@ -374,6 +374,9 @@ private:
     // reported as screenshot_path in the same UDS reply (cleared per
     // dispatch; consumed+unlinked by the plugin). UI-thread serial.
     std::string tool_screenshot_path_;
+    guint evade_home_gen_ = 0; // see_screen evade: return-home generation
+    void on_evade_home_timeout(guint generation);
+    static gboolean on_evade_home_timeout_cb(gpointer data);
     // System hidden notes (H-series): widget-side trace producers.
     void push_context_trace(std::string trace);
     void queue_temporal_context_trace(gint64 now_ms); // H11 (threshold-gated)
