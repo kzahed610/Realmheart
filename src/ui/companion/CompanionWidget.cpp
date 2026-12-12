@@ -3931,17 +3931,26 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             // Exclude the widget from the frame itself: instant
             // visibility-off (set_revealed's clip animation keeps the
             // window mapped ~280ms — the mark-mode flight path waits
-            // for unmap for the same reason), pump until unmapped,
-            // capture, then show again (clip state untouched, so the
-            // restore is instant; evaded widgets reappear at their
-            // evaded rect and return home when the marker expires).
+            // for unmap for the same reason), then wait for BOTH the
+            // GTK unmap AND a minimum settle floor (compositor must
+            // present widget-free frames before screencopy samples
+            // one — exiting on the GTK flag alone raced the frame and
+            // shipped the widget in the shot). Capture, then show
+            // again (clip state untouched, restore is instant; evaded
+            // widgets reappear at their evaded rect and return home
+            // when the marker expires).
             const bool was_revealed = revealed_;
             if (was_revealed || gtk_widget_get_mapped(window_)) {
                 gtk_widget_set_visible(window_, FALSE);
-                const gint64 deadline_us = g_get_monotonic_time() + 300000;
-                while (gtk_widget_get_mapped(window_) &&
-                       g_get_monotonic_time() < deadline_us) {
+                const gint64 hide_start_us = g_get_monotonic_time();
+                const gint64 deadline_us = hide_start_us + 1000000;
+                while (g_get_monotonic_time() < deadline_us) {
                     g_main_context_iteration(nullptr, FALSE);
+                    const gint64 now_us = g_get_monotonic_time();
+                    if (!gtk_widget_get_mapped(window_) &&
+                        now_us - hide_start_us >= 250000) {
+                        break;
+                    }
                     g_usleep(5000);
                 }
             }
