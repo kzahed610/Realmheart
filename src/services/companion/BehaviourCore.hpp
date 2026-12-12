@@ -33,7 +33,6 @@ enum class QuietReason {
 enum class NoticeSource {
     PluginTool,
     Cron,
-    Telemetry,
     Session,
 };
 
@@ -108,8 +107,11 @@ struct CompanionEvent {
         PromptSubmitRequested, // typed text path
         ReplyDelta,
         ReplyCompleted,
-        ProactiveNotice,       // plugin tool / cron / session notice
-        TelemetryNotice,       // intake seam: verdict already decided outside
+        ProactiveNotice,       // plugin tool / cron / session notice — the single
+                               // production intake contract (L-24: the separate
+                               // TelemetryNotice seam had no emitter and was removed;
+                               // alert/inbox_card plugin tools fire ProactiveNotice
+                               // from CompanionWidget dispatch)
         QuietContextChanged,
         WakeWordDetected,
         SpeechInterim,
@@ -158,8 +160,6 @@ struct CompanionEvent {
                                           bool not_admitted = false);
     static CompanionEvent proactive_notice(std::string notice_id, std::string summary,
                                            NoticeSource source, Urgency urgency);
-    static CompanionEvent telemetry_notice(std::string notice_id, std::string summary,
-                                           bool should_surface);
     static CompanionEvent voice_setup_finished(std::string engine, bool ok, std::string detail);
     static CompanionEvent quiet_context_changed(bool active, QuietReason reason);
     static CompanionEvent wake_word_detected();

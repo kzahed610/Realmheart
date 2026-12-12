@@ -595,15 +595,10 @@ void test_annotation_esc_and_typed_paths() {
             "early mark attaches to the next send");
 }
 
-void test_telemetry_seam_and_proactive_cards() {
-    BehaviourCore core = landed();
-    auto effects = core.handle(CompanionEvent::telemetry_notice("t-1", "ignored signal", false));
-    require_state(core, CompanionState::IdleHidden, "ignored telemetry changes nothing");
-    require(effects.empty(), "ignored telemetry emits nothing");
-
-    effects = core.handle(CompanionEvent::telemetry_notice("t-2", "fan is loud", true));
-    require(has(effects, EffectKind::PresentInboxCard), "surfaced telemetry presents a card");
-    require_state(core, CompanionState::IdleHidden, "plain card does not open the widget");
+void test_proactive_cards_and_quiet_queue() {
+    // L-24: the dead TelemetryNotice seam (no production emitter) was
+    // removed; ProactiveNotice from plugin tools is the intake contract.
+    std::vector<Effect> effects;
 
     // Quiet queues cards; quiet exit flushes them.
     BehaviourCore quiet = landed();
@@ -1321,7 +1316,7 @@ int main() {
     test_annotation_hold_voice_path();
     test_annotation_batch_and_generation();
     test_annotation_esc_and_typed_paths();
-    test_telemetry_seam_and_proactive_cards();
+    test_proactive_cards_and_quiet_queue();
     test_compaction_renewal_threshold();
     test_wake_and_close_interpretations();
     test_proactivity_paused_event();

@@ -88,16 +88,6 @@ CompanionEvent CompanionEvent::proactive_notice(std::string notice_id, std::stri
     return event;
 }
 
-CompanionEvent CompanionEvent::telemetry_notice(std::string notice_id, std::string summary,
-                                                bool should_surface) {
-    CompanionEvent event = simple(Kind::TelemetryNotice);
-    event.token = std::move(notice_id);
-    event.text = std::move(summary);
-    event.notice_source = NoticeSource::Telemetry;
-    event.flag = should_surface; // surface-or-ignore verdict decided outside the widget
-    return event;
-}
-
 CompanionEvent CompanionEvent::voice_setup_finished(std::string engine, bool ok,
                                                     std::string detail) {
     CompanionEvent event = simple(Kind::VoiceSetupFinished);
@@ -821,13 +811,6 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
 
     if (event.kind == CompanionEvent::Kind::ProactiveNotice) {
         queue_or_present_card(effects, event.token, event.text, event.urgency);
-        return effects;
-    }
-
-    if (event.kind == CompanionEvent::Kind::TelemetryNotice) {
-        if (event.flag) {
-            queue_or_present_card(effects, event.token, event.text, Urgency::Normal);
-        }
         return effects;
     }
 

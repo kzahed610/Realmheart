@@ -359,7 +359,7 @@ private:
     // listening): results stamped with an older generation are dropped,
     // so "mute" halts STT completely, in-flight jobs included.
     std::uint64_t stt_generation_ = 0;
-    std::string pending_context_trace_;
+    std::vector<std::string> pending_context_traces_; // L-24: queue, cap 4, joined at send
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;
     std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)

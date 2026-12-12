@@ -825,9 +825,16 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // Dropped submits (e.g. while Thinking) never reach here.
                 append_transcript(effect.text, true);
                 std::string prompt_text = effect.text;
-                if (!pending_context_trace_.empty()) {
-                    prompt_text = pending_context_trace_ + "\n" + prompt_text;
-                    pending_context_trace_.clear();
+                if (!pending_context_traces_.empty()) {
+                    // L-24: join the whole queued burst in order (was
+                    // single-slot: a second reflex action overwrote
+                    // the first trace).
+                    std::string joined;
+                    for (const std::string& trace : pending_context_traces_) {
+                        joined += trace + "\n";
+                    }
+                    prompt_text = joined + prompt_text;
+                    pending_context_traces_.clear();
                 }
                 BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, prompt_text, false};
                 submit_command.attachments = effect.attachments;
@@ -957,12 +964,18 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     effect_hook_(effect);
                 }
                 break;
-            case EffectKind::QueueContextTrace:
-                pending_context_trace_ = effect.text;
+            case EffectKind::QueueContextTrace: {
+                // L-24: small queue (cap 4, oldest dropped) joined at
+                // send time — bursts of reflex actions keep every trace.
+                pending_context_traces_.push_back(effect.text);
+                if (pending_context_traces_.size() > 4) {
+                    pending_context_traces_.erase(pending_context_traces_.begin());
+                }
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
                 break;
+            }
             case EffectKind::RecommendSessionRenewal:
                 set_subtitle("This session is getting long — a fresh one is recommended.");
                 break;
@@ -3881,6 +3894,9 @@ void CompanionController::bridge_worker_loop() {
                 first_submit = true;
                 delete_orphans();
                 marshal_seeded_transcript(bridge.take_seeded_transcript());
+                // L-24: capture BEFORE consumption — fresh_created is
+                // also the renewal-truth signal below.
+                const bool fresh_created = transcript_clear_pending;
                 if (transcript_clear_pending) {
                     // L-22: fresh-create bind (non-pinned delete path):
                     // no seed rows exist for a brand-new session, so
@@ -3891,12 +3907,20 @@ void CompanionController::bridge_worker_loop() {
                 set_reachable(true);
                 if (new_session_pending) {
                     new_session_pending = false;
-                    marshal_core_event(services::companion::CompanionEvent::session_renewed(true));
+                    // L-24: session_renewed(true) ONLY when a new
+                    // session was actually created (bind_new_session
+                    // success above, or this fresh-create bind). A
+                    // resume-fallback bind (bind_new_session failed,
+                    // pin resumed) emits false — the core then plays
+                    // the failed canned line and keeps the renewal
+                    // latch set instead of asserting a false success.
+                    marshal_core_event(services::companion::CompanionEvent::session_renewed(fresh_created));
                 }
             } else {
                 set_reachable(false);
-                // new_session_pending stays set until a bind succeeds: the
-                // retry loop's eventual success reports session_renewed(true).
+                // new_session_pending stays set until a bind succeeds;
+                // the retry loop then reports session_renewed with the
+                // truth (fresh-create vs resume-fallback; L-24).
                 std::unique_lock<std::mutex> lock(bridge_mutex_);
                 bridge_cv_.wait_for(lock, std::chrono::seconds(reconnect_backoff_s),
                                     [this] { return bridge_stop_.load(); });
