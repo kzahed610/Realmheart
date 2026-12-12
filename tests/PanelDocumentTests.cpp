@@ -598,6 +598,52 @@ void test_aggregate_budgets_and_quotes() {
     const auto escaped = parse_mermaid_diagram("graph TD\nA[\"a\\\";b\"] --> B\n");
     require(escaped.nodes.size() == 2 && escaped.edges.size() == 1,
             "mermaid: escaped quote does not split statement");
+    // L-05: diagram aggregate budget across blocks (4096 nodes).
+    // 17 blocks x 255 nodes = 4335 > cap; block 17 keeps 16 nodes with
+    // endpoint filtering, block 18 (room exhausted) degrades to title.
+    std::string diagram_json = "{\"blocks\":[";
+    for (int b = 0; b < 17; ++b) {
+        if (b > 0) diagram_json += ",";
+        diagram_json += "{\"kind\":\"diagram\",\"title\":\"D" + std::to_string(b) +
+                        "\",\"nodes\":[";
+        for (int i = 0; i < 255; ++i) {
+            if (i > 0) diagram_json += ",";
+            diagram_json += "{\"id\":\"b" + std::to_string(b) + "n" + std::to_string(i) + "\"}";
+        }
+        diagram_json += "],\"edges\":[";
+        for (int i = 0; i < 254; ++i) {
+            if (i > 0) diagram_json += ",";
+            diagram_json += "{\"from\":\"b" + std::to_string(b) + "n" + std::to_string(i) +
+                            "\",\"to\":\"b" + std::to_string(b) + "n" + std::to_string(i + 1) + "\"}";
+        }
+        diagram_json += "]}";
+    }
+    diagram_json += ",{\"kind\":\"diagram\",\"title\":\"OverflowDiagram\","
+                    "\"nodes\":[{\"id\":\"x1\"},{\"id\":\"x2\"}]}";
+    diagram_json += "]}";
+    const auto agg_doc = panel_document_from_json(JsonValue::parse(diagram_json).value());
+    require(agg_doc.has_value(), "aggregate diagrams: parses");
+    std::size_t total_nodes = 0;
+    for (const PanelBlock& block : agg_doc->blocks) {
+        if (block.kind == PanelBlockKind::Diagram) {
+            total_nodes += block.diagram.nodes.size();
+        }
+    }
+    require(total_nodes == 4096, "aggregate: diagram nodes capped at 4096");
+    const PanelBlock& partial = agg_doc->blocks[16];
+    require(partial.kind == PanelBlockKind::Diagram && partial.diagram.nodes.size() == 16,
+            "aggregate: partial block truncated to remaining room");
+    require(partial.diagram.edges.size() == 15,
+            "aggregate: edges to truncated nodes dropped");
+    for (const PanelEdge& edge : partial.diagram.edges) {
+        require(edge.to.find("n16") == std::string::npos &&
+                    edge.from.find("n16") == std::string::npos,
+                "aggregate: kept edges stay within kept nodes");
+    }
+    require(agg_doc->blocks.size() == 18 &&
+                agg_doc->blocks[17].kind == PanelBlockKind::Paragraph &&
+                runs_text(agg_doc->blocks[17].runs) == "OverflowDiagram",
+            "aggregate: emptied diagram degrades to title text");
 }
 
 void test_aggregate_budgets_and_layers() {

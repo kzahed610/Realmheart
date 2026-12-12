@@ -409,15 +409,27 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
                                 : 92.0;
     const double col_step =
         std::clamp((width - 48.0) / std::max(1, layout.layer_count), 18.0, 240.0);
+    // L-05: layers that fit at the 18px floor step inside the clamped
+    // allocation; deeper layers are counted and captioned below,
+    // never drawn off-canvas silently (256-layer chains used to
+    // vanish past ~130 layers).
+    const int fit_main = horizontal
+                             ? std::max(1, static_cast<int>((width - 48.0) / 18.0))
+                             : std::max(1, static_cast<int>((height - 48.0) / 18.0));
+    int skipped_nodes = 0;
     for (const PanelNode& node : diagram.nodes) {
         const int layer = layout.layer_of.at(node.id);
         const int slot = next_slot[layer]++;
+        const int eff_layer = flip_main ? (layout.layer_count - 1 - layer) : layer;
+        if (eff_layer >= fit_main) {
+            ++skipped_nodes;
+            continue;
+        }
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, node.label.c_str(), &ext);
         const double bw = ext.width + 24.0;
         const double bh = 34.0;
         box_size[node.id] = {bw, bh};
-        const int eff_layer = flip_main ? (layout.layer_count - 1 - layer) : layer;
         double x = 0.0;
         double y = 0.0;
         if (!horizontal) {
@@ -486,6 +498,9 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
 
     // Nodes.
     for (const PanelNode& node : diagram.nodes) {
+        if (center.count(node.id) == 0) {
+            continue; // L-05: layer beyond fit — counted in the caption
+        }
         const auto [bx, by] = corner(node.id);
         const auto [bw, bh] = box_size[node.id];
         cairo_set_source_rgba(cr, 0.22, 0.23, 0.28, 0.97);
@@ -500,6 +515,17 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         cairo_set_source_rgba(cr, 0.92, 0.92, 0.94, 1.0);
         cairo_move_to(cr, bx + (bw - ext.width) / 2.0, by + (bh + ext.height) / 2.0 - ext.y_bearing);
         cairo_show_text(cr, node.label.c_str());
+    }
+
+    if (skipped_nodes > 0) {
+        // L-05: truncation is visible, never silent off-canvas loss.
+        cairo_set_font_size(cr, 11.0);
+        cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
+        const std::string caption = "+" + std::to_string(skipped_nodes) +
+                                    " more node(s) — diagram truncated for display";
+        cairo_move_to(cr, 24.0, height - 10.0);
+        cairo_show_text(cr, caption.c_str());
+        cairo_set_font_size(cr, 12.0);
     }
 }
 

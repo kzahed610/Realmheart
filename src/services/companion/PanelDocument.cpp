@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 
 namespace realmheart::services::companion {
@@ -1492,9 +1493,18 @@ void enforce_image_budget(PanelDocument& document) {
     constexpr std::size_t kMaxTableCells = 4096;
     constexpr std::size_t kMaxListItems = 4096;
     constexpr std::size_t kMaxChartValues = 8192;
+    // L-05: diagrams had only per-block caps (256 nodes / 1024 edges),
+    // so a 512-block document could carry tens of thousands of nodes
+    // into one Cairo area per block. Aggregate node/edge budgets with
+    // endpoint-filtered truncation; emptied diagrams degrade to
+    // their title text (same pattern as over-budget images above).
+    constexpr std::size_t kMaxDiagramNodes = 4096;
+    constexpr std::size_t kMaxDiagramEdges = 4096;
     std::size_t cells = 0;
     std::size_t items = 0;
     std::size_t values = 0;
+    std::size_t diagram_nodes = 0;
+    std::size_t diagram_edges = 0;
     for (PanelBlock& block : document.blocks) {
         switch (block.kind) {
         case PanelBlockKind::Table: {
@@ -1529,6 +1539,47 @@ void enforce_image_budget(PanelDocument& document) {
                 }
                 values += series.values.size();
             }
+            break;
+        }
+        case PanelBlockKind::Diagram: {
+            const std::size_t node_room =
+                diagram_nodes >= kMaxDiagramNodes ? 0 : kMaxDiagramNodes - diagram_nodes;
+            if (block.diagram.nodes.size() > node_room) {
+                block.diagram.nodes.resize(node_room);
+            }
+            diagram_nodes += block.diagram.nodes.size();
+            if (block.diagram.nodes.empty()) {
+                PanelBlock degraded;
+                degraded.kind = PanelBlockKind::Paragraph;
+                if (!block.diagram.title.empty()) {
+                    PanelRun run;
+                    run.text = block.diagram.title;
+                    degraded.runs.push_back(std::move(run));
+                }
+                block = std::move(degraded);
+                break;
+            }
+            // Keep only edges whose endpoints survived truncation and
+            // that fit the aggregate edge room.
+            const std::size_t edge_room =
+                diagram_edges >= kMaxDiagramEdges ? 0 : kMaxDiagramEdges - diagram_edges;
+            std::unordered_set<std::string> kept_ids;
+            kept_ids.reserve(block.diagram.nodes.size() * 2);
+            for (const PanelNode& node : block.diagram.nodes) {
+                kept_ids.insert(node.id);
+            }
+            std::vector<PanelEdge> kept_edges;
+            kept_edges.reserve(std::min(block.diagram.edges.size(), edge_room));
+            for (const PanelEdge& edge : block.diagram.edges) {
+                if (kept_edges.size() >= edge_room) {
+                    break;
+                }
+                if (kept_ids.count(edge.from) != 0 && kept_ids.count(edge.to) != 0) {
+                    kept_edges.push_back(edge);
+                }
+            }
+            diagram_edges += kept_edges.size();
+            block.diagram.edges = std::move(kept_edges);
             break;
         }
         default:
