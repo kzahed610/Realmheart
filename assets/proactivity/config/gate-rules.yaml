@@ -16,6 +16,12 @@ pass_routes:
   - reminder
 # Interrupt budget (slice 8): max widget cards delivered per day.
 # Over-budget verdicts still record pending+audit, just no card.
+# Friction decay (slice 14; L-16 semantics): labeling is
+# explicit-signal only (ledger PASS = shown, never-again =
+# dismissed; no acted/ignored inference in the Python tier).
+# Decay uses the gate ledger's 7-day window on purpose — shorter
+# than the 30-day log retention (prune.py) so decay reacts to
+# recent behaviour only. See friction.py header.
 friction:
   decay_ratio: 0.8
   decay_min_shown: 5

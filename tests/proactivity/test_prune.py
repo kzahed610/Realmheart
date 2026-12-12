@@ -49,6 +49,58 @@ class PruneTests(unittest.TestCase):
             self.assertTrue(result.get("paused"))
             self.assertEqual((root / "logs" / "audit.jsonl").read_text(), original)
 
+    def test_reports_and_outcomes_pruned_l16(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True)
+            old = NOW - 40 * 86400
+            fresh = NOW - 3600
+            for name in ("reports.jsonl", "reminder-outcomes.jsonl"):
+                (root / "state" / name).write_text(
+                    json.dumps({"ts": old}) + "\n"
+                    + json.dumps({"ts": fresh}) + "\n", encoding="utf-8")
+            result = prune_mod.prune(root, retention_days=30, now=lambda: NOW)
+            self.assertEqual(result["reports"], 1)
+            self.assertEqual(result["reminder_outcomes"], 1)
+            for name in ("reports.jsonl", "reminder-outcomes.jsonl"):
+                kept = (root / "state" / name).read_text()
+                self.assertIn(str(fresh), kept)
+                self.assertNotIn(str(old), kept)
+
+    def test_unparseable_dropped_after_three_passes_l16(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "logs").mkdir(parents=True)
+            fresh = NOW - 3600
+            (root / "logs" / "audit.jsonl").write_text(
+                json.dumps({"ts": fresh}) + "\ngarbage-line\n", encoding="utf-8")
+            for _ in range(2):
+                result = prune_mod.prune(root, retention_days=30,
+                                         now=lambda: NOW)
+                self.assertEqual(result["dropped_unparseable"], 0)
+                self.assertIn("garbage-line",
+                              (root / "logs" / "audit.jsonl").read_text())
+            result = prune_mod.prune(root, retention_days=30, now=lambda: NOW)
+            self.assertEqual(result["dropped_unparseable"], 1)
+            self.assertEqual(result["audit_dropped_unparseable"], 1)
+            kept = (root / "logs" / "audit.jsonl").read_text()
+            self.assertNotIn("garbage-line", kept)
+            self.assertIn(str(fresh), kept)
+
+    def test_invalid_utf8_does_not_crash_l16(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "logs").mkdir(parents=True)
+            fresh = NOW - 3600
+            (root / "logs" / "audit.jsonl").write_bytes(
+                b"\xff\xfe broken\n"
+                + (json.dumps({"ts": fresh}) + "\n").encode())
+            result = prune_mod.prune(root, retention_days=30, now=lambda: NOW)
+            self.assertEqual(result["audit"], 0)
+            self.assertIn(str(fresh),
+                          (root / "logs" / "audit.jsonl").read_text(
+                              encoding="utf-8", errors="replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

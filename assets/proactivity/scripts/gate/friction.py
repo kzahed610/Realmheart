@@ -1,6 +1,21 @@
 #!/usr/bin/env python3
 """Friction ledger (Phase 8 slice 14, SS12 passive labeling).
 
+Labeling semantics (L-16, explicit amendment): this derivation is
+EXPLICIT-SIGNAL ONLY. "shown" = ledger PASS entries; "dismissed" =
+explicit never-again entries in rejected.json. §12's acted/ignored
+passive inference is NOT implemented — the Python tier has no
+reliable "user acted on this card" signal to infer from (reminder
+outcomes are tallied below but never joined to routes). The decay
+therefore reacts to the bluntest signal only; anything stronger
+needs a widget-side acted/dismissed tap record first.
+
+Window note (L-16): the ledger window here is the gate's 7-day
+self-prune (LEDGER_PRUNE_SECONDS), deliberately shorter than the
+30-day log retention in prune.py — decay math sees recent behaviour
+only, while audit history stays answerable for a month. Intentional
+divergence, documented in both places.
+
 Derives per-route shown/dismissed stats from records that
 already exist (gate ledger PASS entries + rejected.json
 never-again entries) plus reminder outcome tallies. A route
