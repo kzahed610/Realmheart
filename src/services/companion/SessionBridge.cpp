@@ -34,9 +34,29 @@ namespace {
 class GSocketByteStream final : public ByteStream {
 public:
     explicit GSocketByteStream(GSocketConnection* connection)
-        : connection_(connection), fd_(g_socket_get_fd(g_socket_connection_get_socket(connection))) {
+        : connection_(connection) {
+        GSocket* socket = g_socket_connection_get_socket(connection);
         // Writes poll for POLLOUT under a deadline instead of blocking forever.
-        g_socket_set_blocking(g_socket_connection_get_socket(connection_), FALSE);
+        g_socket_set_blocking(socket, FALSE);
+        // L-23: worker I/O runs on an owned dup() of the socket fd,
+        // held via shared_ptr. An in-flight poll/send/recv keeps the
+        // fd number valid until it finishes even when interrupt()
+        // closes the transport from another thread; only the
+        // GSocketConnection's own fd is released by unref. (The old
+        // cached raw fd_ could be closed under the worker and the
+        // number recycled by an unrelated open — cross-talk class.)
+        const int raw_fd = g_socket_get_fd(socket);
+        int owned_fd = ::fcntl(raw_fd, F_DUPFD_CLOEXEC, 0);
+        const bool owned = owned_fd >= 0;
+        if (!owned) {
+            owned_fd = raw_fd; // dup failed (EMFILE): unowned fallback
+        }
+        fd_holder_ = std::shared_ptr<int>(new int(owned_fd), [owned](int* p) {
+            if (owned && *p >= 0) {
+                ::close(*p);
+            }
+            delete p;
+        });
     }
 
     ~GSocketByteStream() override { close(); }
@@ -52,8 +72,16 @@ public:
                 error = "write timed out";
                 return false;
             }
+            // L-23: snapshot per iteration — the holder copy keeps
+            // this fd number valid for the whole poll+send below.
+            const std::shared_ptr<int> holder = fd_snapshot();
+            if (!holder || *holder < 0) {
+                error = "transport closed";
+                return false;
+            }
+            const int fd = *holder;
             pollfd pfd{};
-            pfd.fd = fd_;
+            pfd.fd = fd;
             pfd.events = POLLOUT;
             int ready = 0;
             do {
@@ -70,7 +98,7 @@ public:
                 }
                 continue;
             }
-            const ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
+            const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                     continue;
@@ -88,8 +116,15 @@ public:
     }
 
     std::optional<std::vector<std::uint8_t>> read_some(int timeout_ms) override {
+        // L-23: snapshot keeps the fd valid for this poll+recv even
+        // if interrupt() closes the transport concurrently.
+        const std::shared_ptr<int> holder = fd_snapshot();
+        if (!holder || *holder < 0) {
+            return std::vector<std::uint8_t>{}; // closed: EOF
+        }
+        const int fd = *holder;
         pollfd pfd{};
-        pfd.fd = fd_;
+        pfd.fd = fd;
         pfd.events = POLLIN;
         int ready = 0;
         do {
@@ -105,7 +140,7 @@ public:
             return std::nullopt;
         }
         std::vector<std::uint8_t> buffer(65536);
-        const ssize_t n = ::recv(fd_, buffer.data(), buffer.size(), 0);
+        const ssize_t n = ::recv(fd, buffer.data(), buffer.size(), 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                 return std::nullopt;
@@ -117,16 +152,38 @@ public:
     }
 
     void close() override {
+        // L-23: null the member under the mutex (new snapshots see
+        // closed), shutdown() to wake any poll blocked on another
+        // thread, then release the connection. Our local holder
+        // copy — and any in-flight op's copy — keeps the dup fd
+        // number valid until the last user drops it.
+        std::shared_ptr<int> holder;
+        {
+            std::lock_guard<std::mutex> lock(fd_mutex_);
+            holder = std::move(fd_holder_);
+            fd_holder_ = nullptr;
+        }
+        if (holder && *holder >= 0) {
+            ::shutdown(*holder, SHUT_RDWR);
+        }
         if (connection_ != nullptr) {
             g_object_unref(connection_);
             connection_ = nullptr;
-            fd_ = -1;
         }
     }
 
 private:
+    // connection_ is touched only from ctor/close/destructor, which
+    // SessionBridge serialises via transport_mutex_; worker I/O
+    // threads never read it (they snapshot fd_holder_ under fd_mutex_).
+    [[nodiscard]] std::shared_ptr<int> fd_snapshot() const {
+        std::lock_guard<std::mutex> lock(fd_mutex_);
+        return fd_holder_;
+    }
+
     GSocketConnection* connection_ = nullptr;
-    int fd_ = -1;
+    mutable std::mutex fd_mutex_;
+    std::shared_ptr<int> fd_holder_;
     int write_timeout_ms_ = 10000;
 };
 
