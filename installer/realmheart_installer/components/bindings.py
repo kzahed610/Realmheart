@@ -82,9 +82,15 @@ def _find_hermes() -> str | None:
     `shutil.which` alone trusts the first PATH match; an attacker-
     writable directory ahead on PATH could plant a fake `hermes`.
     Accept only an absolute, user/right-owned, non-group/world-
-    writable executable whose parent directory is likewise not
-    group/world-writable. Anything else is treated as absent (the
-    caller records an honest warning instead of executing it).
+    writable executable. Ownership/writability are checked on the
+    *resolved* target and its parent (the object actually executed,
+    returned below), and — when the PATH candidate is absolute — on
+    the candidate's own parent directory as well, so a group/world-
+    writable PATH entry is rejected even before resolution. A
+    symlink swap between check and execution (same-uid attacker)
+    remains a theoretical TOCTOU window. Anything failing a check
+    is treated as absent (the caller records an honest warning
+    instead of executing it).
     """
     candidate = shutil.which("hermes")
     if not candidate:
@@ -95,7 +101,12 @@ def _find_hermes() -> str | None:
         if not resolved.is_absolute() or not resolved.is_file():
             return None
         allowed_uids = {os.getuid(), 0}
-        for checked in (resolved, resolved.parent):
+        checked_paths = [resolved, resolved.parent]
+        if path.is_absolute():
+            # L-19: the PATH entry that produced the candidate must
+            # itself be user/root-owned and not group/world-writable.
+            checked_paths.append(path.parent)
+        for checked in checked_paths:
             info = checked.stat()
             if info.st_uid not in allowed_uids:
                 return None
