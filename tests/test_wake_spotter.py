@@ -5,7 +5,9 @@ Run: python3 -m unittest tests.test_wake_spotter
      proactivity/installer Python suites' manual-discover convention)
 """
 
+import array
 import importlib.util
+import math
 import unittest
 from pathlib import Path
 
@@ -46,6 +48,41 @@ class PhraseMatcherTests(unittest.TestCase):
         targets, greetings = wake_spotter.phrase_matchers("Hey Assistant")
         self.assertFalse(wake_spotter.window_matches("hey there friend", targets, greetings))
         self.assertFalse(wake_spotter.window_matches("", targets, greetings))
+
+
+class EnergyGateTests(unittest.TestCase):
+    """M-14 duty-cycle gate: silence never reaches the server."""
+
+    def _tone(self, amplitude: int, seconds: float = 1.0) -> array.array:
+        n = int(wake_spotter.SAMPLE_RATE * seconds)
+        return array.array(
+            "h",
+            (int(amplitude * math.sin(2 * math.pi * 220 * i / wake_spotter.SAMPLE_RATE))
+             for i in range(n)))
+
+    def test_silence_gate_closed(self):
+        silence = array.array("h", bytes(2 * wake_spotter.SAMPLE_RATE))
+        self.assertEqual(wake_spotter.window_rms(silence), 0.0)
+        self.assertFalse(wake_spotter.energy_gate_open(silence))
+
+    def test_loud_tone_gate_open(self):
+        tone = self._tone(12000)
+        self.assertGreater(wake_spotter.window_rms(tone), 0.2)
+        self.assertTrue(wake_spotter.energy_gate_open(tone))
+
+    def test_quiet_but_real_speech_level_open(self):
+        # Constant 1000 (~-30 dBFS RMS) is quiet speech level — must pass.
+        quiet = array.array("h", [1000] * wake_spotter.SAMPLE_RATE)
+        self.assertAlmostEqual(wake_spotter.window_rms(quiet), 1000 / 32768, places=5)
+        self.assertTrue(wake_spotter.energy_gate_open(quiet))
+
+    def test_near_silence_gate_closed(self):
+        # Constant 50 (~-56 dBFS) is below the conservative floor.
+        faint = array.array("h", [50] * wake_spotter.SAMPLE_RATE)
+        self.assertFalse(wake_spotter.energy_gate_open(faint))
+
+    def test_empty_window_closed(self):
+        self.assertFalse(wake_spotter.energy_gate_open(array.array("h")))
 
 
 if __name__ == "__main__":

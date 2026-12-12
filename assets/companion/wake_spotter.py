@@ -10,6 +10,12 @@ transcription against the locally pulled parakeet-server (already part
 of the STT stack), trading a little CPU (~0.2s transcribe per 1s hop)
 for reliable recall.
 
+M-14 duty cycle (2026-12-12): an RMS energy gate now sits in front of
+transcribe — silence-level windows never reach the server, so true
+idle cost is an RMS pass, not a transcription per hop. The accepted
+budget deviation + measured numbers live in
+assets/companion/WAKE_BUDGET.md.
+
 Protocol (all on stdout, line-buffered; stderr unused):
   -> prints "READY" once the transcription server answers
   -> prints "WAKE" when a window's transcript matches the phrase
@@ -25,6 +31,7 @@ import array
 import ctypes
 import io
 import json
+import math
 import re
 import signal
 import socket
@@ -74,6 +81,27 @@ def window_matches(text: str, targets: set, greetings: set) -> bool:
     # ordinary speech like "hey here..." and varied run-to-run with set
     # iteration order. Exact target token only.
     return has_target and (has_greeting or toks[0] in targets)
+
+
+# M-14 duty-cycle gate: normalized RMS (full-scale = 1.0) below this
+# floor is silence for gating purposes and never reaches the server.
+# Conservative on purpose (recall protection): conversational speech
+# at laptop-mic distance sits orders of magnitude above it, while
+# digital silence / muted room tone sits below it.
+ENERGY_RMS_FLOOR = 0.004
+
+
+def window_rms(samples: array.array) -> float:
+    if not samples:
+        return 0.0
+    total = 0
+    for value in samples:
+        total += value * value
+    return math.sqrt(total / len(samples)) / 32768.0
+
+
+def energy_gate_open(samples: array.array, floor: float = ENERGY_RMS_FLOOR) -> bool:
+    return window_rms(samples) >= floor
 
 
 def wav_bytes(samples: array.array) -> bytes:
@@ -258,6 +286,12 @@ def main() -> int:
             with ring_lock:
                 state["processed_until"] = window_end
             if window is None:
+                continue
+            # M-14 duty cycle: silence windows skip the server entirely.
+            # processed_until already advanced above, so gating never
+            # stalls the ring. Gate-open windows transcribe exactly as
+            # before (recall path unchanged for any real utterance).
+            if not energy_gate_open(window):
                 continue
             try:
                 text = transcribe(port, window)
