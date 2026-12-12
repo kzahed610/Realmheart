@@ -370,6 +370,10 @@ private:
     // so "mute" halts STT completely, in-flight jobs included.
     std::uint64_t stt_generation_ = 0;
     std::vector<std::string> pending_context_traces_; // L-24: queue, cap 8, joined at send
+    // point_at see_screen side-channel: PNG staged by the dispatch,
+    // reported as screenshot_path in the same UDS reply (cleared per
+    // dispatch; consumed+unlinked by the plugin). UI-thread serial.
+    std::string tool_screenshot_path_;
     // System hidden notes (H-series): widget-side trace producers.
     void push_context_trace(std::string trace);
     void queue_temporal_context_trace(gint64 now_ms); // H11 (threshold-gated)

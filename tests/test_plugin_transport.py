@@ -75,6 +75,46 @@ class FiniteNumberTests(unittest.TestCase):
         finally:
             plugin._send = original
 
+    def test_point_at_see_screen_returns_multimodal_envelope(self) -> None:
+        import base64
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            shot = Path(temp) / "shot.png"
+            shot.write_bytes(b"\x89PNG-fake")
+            original = plugin._send
+            plugin._send = lambda payload: {
+                "result": "point shown; screenshot attached inline",
+                "screenshot_path": str(shot),
+            }
+            try:
+                out = plugin._companion_point_at(
+                    {"x": 10, "y": 20, "see_screen": True})
+            finally:
+                plugin._send = original
+            self.assertIsInstance(out, dict)
+            self.assertIs(out.get("_multimodal"), True)
+            texts = [p for p in out["content"] if p.get("type") == "text"]
+            images = [p for p in out["content"] if p.get("type") == "image_url"]
+            self.assertEqual(len(texts), 1)
+            self.assertEqual(len(images), 1)
+            url = images[0]["image_url"]["url"]
+            self.assertTrue(url.startswith("data:image/png;base64,"))
+            self.assertEqual(base64.b64decode(url.split(",", 1)[1]),
+                             b"\x89PNG-fake")
+            self.assertFalse(shot.exists())  # consumed + unlinked
+
+    def test_point_at_see_screen_missing_file_falls_back_to_text(self) -> None:
+        original = plugin._send
+        plugin._send = lambda payload: {
+            "result": "screenshot captured",
+            "screenshot_path": "/nonexistent/shot.png",
+        }
+        try:
+            out = plugin._companion_point_at({"x": 0, "y": 0, "see_screen": True})
+        finally:
+            plugin._send = original
+        self.assertEqual(out, "screenshot captured")
+
 
 class ErrorBoundTests(unittest.TestCase):
     def test_err_bounded_single_line(self) -> None:

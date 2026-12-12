@@ -2343,8 +2343,15 @@ void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* re
         self->panel_reads_.erase(state);
     }
     if (self != nullptr && state->output != nullptr) {
+        services::companion::JsonValue::Object reply_object{
+            {"result", services::companion::JsonValue(result_text)}};
+        if (!self->tool_screenshot_path_.empty()) {
+            reply_object.emplace_back(
+                "screenshot_path",
+                services::companion::JsonValue(self->tool_screenshot_path_));
+        }
         const services::companion::JsonValue reply(
-            services::companion::JsonValue::Object{{"result", services::companion::JsonValue(result_text)}});
+            services::companion::JsonValue(std::move(reply_object)));
         const std::string payload = reply.dump() + "\n";
         GError* write_error = nullptr;
         g_output_stream_write_all(state->output, payload.data(), payload.size(), nullptr, nullptr,
@@ -3422,6 +3429,7 @@ void CompanionController::tts_chunk_played(std::uint64_t generation) {
 }
 
 std::string CompanionController::dispatch_panel_payload(const std::string& line) {
+    tool_screenshot_path_.clear();
     // M-11: never-raise boundary. The socket is the untrusted-input
     // seam (agent-supplied JSON/documents); an escaping exception
     // (e.g. bad_alloc under a maximal payload) would terminate the
@@ -3909,26 +3917,13 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             if (!outcome.ok) {
                 return "Error: see_screen capture failed (" + outcome.error + ")";
             }
-            // Inline delivery: follow-up hidden turn carrying the PNG
-            // (bridge attachments; vision-capable models see it,
-            // others receive only the text). The window list below
-            // rides this tool result immediately either way.
-            const std::string token =
-                "ext-hidden-" + std::to_string(++panel_notice_seq_);
-            const std::string text =
-                "System note: screenshot of the user's screen, captured because you "
-                "asked to see it via companion_point_at see_screen (the companion "
-                "widget was " +
-                std::string(evaded ? "moved aside" : "hidden") +
-                " for the shot). The image is inline context for you only. "
-                "Recognized windows were listed in your tool result. Reply "
-                "NO_REPLY unless you need to act on what you see.";
-            outstanding_tokens_[token] = OutstandingInfo{
-                g_get_monotonic_time() + 120LL * 1000000LL, true, text, false};
-            BridgeCommand command{BridgeCommand::Kind::Submit, token, text, true};
-            command.attachments = {outcome.image_path};
-            enqueue_bridge_command(std::move(command));
-            suffix = "; screenshot attached in a follow-up hidden message";
+            // Same-turn inline delivery: report the staged PNG path in
+            // this reply; the plugin reads it and returns the
+            // multimodal envelope, so the model sees the screenshot in
+            // THIS tool result (no follow-up turn). The 64KB UDS reply
+            // cap can't carry pixels — the path can.
+            tool_screenshot_path_ = outcome.image_path;
+            suffix = "; screenshot attached inline in this tool result";
             if (const auto snapshot = hyprland_snapshot_bounded();
                 snapshot.has_value() && snapshot->available) {
                 int shown = 0;
