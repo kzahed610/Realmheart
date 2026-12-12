@@ -3833,7 +3833,13 @@ void CompanionController::bridge_worker_loop() {
     bool bound = false;
     bool first_submit = true;
     bool new_session_pending = false;
+    // L-21: exponential reconnect backoff (1s -> 60s cap, reset on a
+    // successful bind). The old fixed 1s cadence respawned the attach
+    // discovery subprocess roughly once a second forever when the
+    // gateway/Hermes was absent — perpetual process churn as the
+    // steady state, against the §10 idle budget.
 
+    int reconnect_backoff_s = 1;
     const auto set_reachable = [this](bool reachable) {
         marshal_core_event(services::companion::CompanionEvent::gateway_reachability(reachable));
     };
@@ -3842,6 +3848,7 @@ void CompanionController::bridge_worker_loop() {
         if (!bound) {
             if (bridge.connect(error) && bridge.bind_session(error)) {
                 bound = true;
+                reconnect_backoff_s = 1; // L-21: success resets backoff
                 first_submit = true;
                 delete_orphans();
                 marshal_seeded_transcript(bridge.take_seeded_transcript());
@@ -3855,8 +3862,9 @@ void CompanionController::bridge_worker_loop() {
                 // new_session_pending stays set until a bind succeeds: the
                 // retry loop's eventual success reports session_renewed(true).
                 std::unique_lock<std::mutex> lock(bridge_mutex_);
-                bridge_cv_.wait_for(lock, std::chrono::seconds(1),
+                bridge_cv_.wait_for(lock, std::chrono::seconds(reconnect_backoff_s),
                                     [this] { return bridge_stop_.load(); });
+                reconnect_backoff_s = std::min(60, reconnect_backoff_s * 2);
             }
         }
 
