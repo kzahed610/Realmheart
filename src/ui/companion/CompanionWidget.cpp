@@ -1007,6 +1007,20 @@ void CompanionController::build_window() {
     // Screenshot hook: REALMHEART_COMPANION_STRIP=1 forces strip mode
     // shortly after first show (core ShowWidget would undo an
     // immediate call).
+    // Screenshot hook: REALMHEART_COMPANION_DEMO_ROWS=1 seeds sample
+    // transcript rows (avatar/L-strip/font verification).
+    if (const char* env_rows = g_getenv("REALMHEART_COMPANION_DEMO_ROWS");
+        env_rows != nullptr && env_rows[0] == '1') {
+        append_transcript_row(
+            "The gate is steadier now — heartbeat delivered, agenda "
+            "checked, nothing needs you. I will keep watching the "
+            "schedule hypothesis and surface anything that shifts.",
+            false, nullptr);
+        append_transcript_row("nice, keep it that way", true, nullptr);
+        append_transcript_row(
+            "Done. Auto-renewal stays off until you say otherwise.",
+            false, nullptr);
+    }
     if (const char* env_strip = g_getenv("REALMHEART_COMPANION_STRIP");
         env_strip != nullptr && env_strip[0] == '1') {
         g_timeout_add(1800,
@@ -1845,7 +1859,7 @@ void CompanionController::on_agent_pfp_chosen(const std::string& path) {
     }
     agent_avatar_tex_ = tex;
     for (GtkWidget* pic : agent_pictures_) {
-        gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
+        gtk_image_set_from_paintable(GTK_IMAGE(pic), GDK_PAINTABLE(tex));
     }
     set_subtitle("Agent picture updated");
 }
@@ -1877,9 +1891,11 @@ GtkWidget* CompanionController::make_avatar_widget(bool agent) {
     GdkTexture* tex = agent ? agent_avatar_tex_ : user_avatar_tex_;
     GtkWidget* inner = nullptr;
     if (tex != nullptr) {
-        GtkWidget* pic = GTK_WIDGET(gtk_picture_new_for_paintable(GDK_PAINTABLE(tex)));
-        gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
-        gtk_widget_set_size_request(pic, 30, 30);
+        GtkWidget* pic = gtk_image_new_from_paintable(GDK_PAINTABLE(tex));
+        // pixel_size is the image's natural size from creation — the
+        // 96px texture must never leak into row allocation (avatars
+        // rendered huge first, then shrank; owner review 12-13h).
+        gtk_image_set_pixel_size(GTK_IMAGE(pic), 26);
         gtk_widget_set_valign(pic, GTK_ALIGN_START);
         gtk_widget_add_css_class(pic, agent ? "realmheart-companion-pfp-agent"
                                             : "realmheart-companion-pfp-user");
@@ -1891,7 +1907,7 @@ GtkWidget* CompanionController::make_avatar_widget(bool agent) {
         auto* label = gtk_label_new(agent ? "◆" : "Y");
         gtk_widget_add_css_class(label, agent ? "realmheart-companion-pfp-agent"
                                               : "realmheart-companion-pfp-user");
-        gtk_widget_set_size_request(label, 30, 30);
+        gtk_widget_set_size_request(label, 26, 26);
         gtk_widget_set_valign(label, GTK_ALIGN_START);
         inner = label;
     }
