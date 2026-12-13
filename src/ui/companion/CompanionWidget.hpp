@@ -175,6 +175,14 @@ private:
     static gboolean on_core_timeout(gpointer data);
     static void on_entry_activate(GtkEntry* /*entry*/, gpointer data);
     static void on_send_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_rail_clicked(GtkButton* button, gpointer data);
+    static void on_entry_changed(GtkEditable* /*editable*/, gpointer data);
+    static void on_mark_right_clicked(GtkGestureClick* gesture, int n_press,
+                                      double x, double y, gpointer data);
+    void start_manual_voice();
+    void refresh_readouts();
+    void set_renewal_visible(bool visible);
+    void select_rail_view(const std::string& view);
     static void on_hotspot_clicked(GtkButton* /*button*/, gpointer data);
     static void on_new_session_clicked(GtkButton* /*button*/, gpointer data);
     static void on_mark_clicked(GtkButton* /*button*/, gpointer data);
@@ -205,6 +213,15 @@ private:
     GtkWidget* entry_ = nullptr;
     GtkWidget* send_button_ = nullptr; // L-03: sensitivity follows gateway reachability
     GtkWidget* renewal_button_ = nullptr; // L-02: compaction-renewal affordance (hidden until recommended)
+    GtkWidget* renewal_banner_ = nullptr; // hybrid: banner row wrapping renewal_button_
+    GtkWidget* rail_chat_btn_ = nullptr;
+    GtkWidget* rail_cards_btn_ = nullptr;
+    GtkWidget* rail_reminders_btn_ = nullptr;
+    GtkWidget* rail_settings_btn_ = nullptr;
+    GtkWidget* cards_badge_ = nullptr;
+    GtkWidget* reminders_dot_ = nullptr;
+    std::string rail_view_ = "chat";
+    int compactions_seen_ = 0; // readouts CTX segment
     GtkWidget* overlay_ = nullptr;
     GtkWidget* input_row_ = nullptr;
     GtkWidget* footer_row_ = nullptr;

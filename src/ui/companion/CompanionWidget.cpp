@@ -615,23 +615,92 @@ void CompanionController::build_window() {
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(backdrop_contour_), draw_backdrop_contour, this, nullptr);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), backdrop_contour_);
 
-    auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_widget_set_margin_start(content, 24);
-    gtk_widget_set_margin_end(content, 24);
-    gtk_widget_set_margin_top(content, 20);
-    gtk_widget_set_margin_bottom(content, 16);
+    auto* shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_margin_start(shell, 12);
+    gtk_widget_set_margin_end(shell, 24);
+    gtk_widget_set_margin_top(shell, 20);
+    gtk_widget_set_margin_bottom(shell, 16);
 
-    auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    auto* title = gtk_label_new("Widget Companion");
+    // Hybrid rail: new-session on top (impossible to miss, rarely
+    // clicked), views in the middle, settings anchored bottom.
+    auto* rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_size_request(rail, 44, -1);
+    gtk_widget_set_hexpand(rail, FALSE);
+    auto* rail_new = gtk_button_new_with_label("✦");
+    gtk_widget_set_size_request(rail_new, 40, 40);
+    gtk_widget_set_halign(rail_new, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(rail_new, "realmheart-companion-rail-new");
+    gtk_widget_set_tooltip_text(rail_new, "New session");
+    g_signal_connect(rail_new, "clicked", G_CALLBACK(on_new_session_clicked), this);
+    gtk_box_append(GTK_BOX(rail), rail_new);
+    const auto rail_button = [&](const char* glyph, const char* view,
+                                 const char* tip, GtkWidget** badge_out) {
+        auto* wrap = gtk_overlay_new();
+        gtk_widget_set_size_request(wrap, 40, 40);
+        gtk_widget_set_halign(wrap, GTK_ALIGN_CENTER);
+        gtk_widget_set_hexpand(wrap, FALSE);
+        auto* btn = gtk_button_new_with_label(glyph);
+        gtk_widget_set_size_request(btn, 38, 38);
+        gtk_widget_add_css_class(btn, "realmheart-companion-rail-btn");
+        gtk_widget_set_tooltip_text(btn, tip);
+        g_object_set_data_full(G_OBJECT(btn), "rail-view", g_strdup(view), g_free);
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_rail_clicked), this);
+        gtk_overlay_set_child(GTK_OVERLAY(wrap), btn);
+        if (badge_out != nullptr) {
+            auto* badge = gtk_label_new("");
+            gtk_widget_add_css_class(badge, "realmheart-companion-rail-badge");
+            gtk_widget_set_halign(badge, GTK_ALIGN_END);
+            gtk_widget_set_valign(badge, GTK_ALIGN_START);
+            gtk_widget_set_margin_end(badge, 1);
+            gtk_widget_set_margin_top(badge, 1);
+            gtk_widget_set_visible(badge, FALSE);
+            gtk_overlay_add_overlay(GTK_OVERLAY(wrap), badge);
+            *badge_out = badge;
+        }
+        gtk_box_append(GTK_BOX(rail), wrap);
+        return btn;
+    };
+    rail_chat_btn_ = rail_button("⌂", "chat", "Chat", nullptr);
+    gtk_widget_add_css_class(rail_chat_btn_, "rail-active");
+    rail_cards_btn_ = rail_button("▤", "cards", "Cards — scheduled job output",
+                                  &cards_badge_);
+    rail_reminders_btn_ = rail_button("◷", "reminders", "Reminders", &reminders_dot_);
+    if (reminders_dot_ != nullptr) {
+        gtk_widget_remove_css_class(reminders_dot_, "realmheart-companion-rail-badge");
+        gtk_widget_add_css_class(reminders_dot_, "realmheart-companion-rail-dot");
+        gtk_label_set_text(GTK_LABEL(reminders_dot_), "●");
+    }
+    auto* rail_spacer = gtk_label_new("");
+    gtk_widget_set_vexpand(rail_spacer, TRUE);
+    gtk_box_append(GTK_BOX(rail), rail_spacer);
+    rail_settings_btn_ = rail_button("⚙", "settings", "Settings", nullptr);
+    gtk_box_append(GTK_BOX(shell), rail);
+
+    auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_hexpand(content, TRUE);
+    gtk_box_append(GTK_BOX(shell), content);
+
+    auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    auto* medallion = gtk_label_new("◆");
+    gtk_widget_add_css_class(medallion, "realmheart-companion-medallion");
+    gtk_widget_set_size_request(medallion, 36, 36);
+    gtk_widget_set_valign(medallion, GTK_ALIGN_CENTER);
+    auto* title = gtk_label_new("Realmheart Companion");
     gtk_widget_add_css_class(title, "realmheart-companion-title");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_widget_set_valign(title, GTK_ALIGN_CENTER);
     status_label_ = gtk_label_new("");
     gtk_widget_add_css_class(status_label_, "realmheart-companion-status");
     gtk_widget_set_hexpand(status_label_, TRUE);
     gtk_label_set_xalign(GTK_LABEL(status_label_), 1.0f);
+    gtk_widget_set_valign(status_label_, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(header), medallion);
     gtk_box_append(GTK_BOX(header), title);
     gtk_box_append(GTK_BOX(header), status_label_);
     gtk_box_append(GTK_BOX(content), header);
+    auto* gold_rule = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(gold_rule, "realmheart-companion-rule");
+    gtk_box_append(GTK_BOX(content), gold_rule);
 
     scrolled_ = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scrolled_, TRUE);
@@ -656,19 +725,40 @@ void CompanionController::build_window() {
     gtk_widget_set_size_request(subtitle_label_, -1, 18);
     gtk_box_append(GTK_BOX(content), subtitle_label_);
 
-    auto* input_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    auto* input_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     input_row_ = input_row;
+    gtk_widget_add_css_class(input_row, "realmheart-companion-entryrow");
+    // Hybrid entry-left mark button: left-click = mark area,
+    // right-click = fullscreen capture (gesture below).
+    auto* mark_entry_button = gtk_button_new_with_label("⌗");
+    gtk_widget_add_css_class(mark_entry_button, "realmheart-companion-mark-entry");
+    gtk_widget_set_tooltip_text(mark_entry_button,
+                                "Mark area (right-click: fullscreen capture)");
+    g_signal_connect(mark_entry_button, "clicked", G_CALLBACK(on_mark_clicked), this);
+    {
+        auto* right_gesture = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right_gesture),
+                                      GDK_BUTTON_SECONDARY);
+        g_signal_connect(right_gesture, "pressed",
+                         G_CALLBACK(on_mark_right_clicked), this);
+        gtk_widget_add_controller(mark_entry_button,
+                                  GTK_EVENT_CONTROLLER(right_gesture));
+    }
+    gtk_box_append(GTK_BOX(input_row), mark_entry_button);
     entry_ = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message…");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message, or press ◎ and speak…");
     gtk_widget_add_css_class(entry_, "realmheart-companion-entry");
     gtk_widget_set_hexpand(entry_, TRUE);
     // L-03: starts insensitive — gateway reachability is unknown
     // until the first bind; SetGatewayStatus enables on connect.
     gtk_widget_set_sensitive(entry_, FALSE);
     g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
-    auto* send_button = gtk_button_new_with_label("Send");
+    g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
+    // Morph button: ◎ manual voice while empty, gold ➤ send with text.
+    auto* send_button = gtk_button_new_with_label("◎");
     send_button_ = send_button;
     gtk_widget_add_css_class(send_button, "realmheart-companion-send");
+    gtk_widget_set_tooltip_text(send_button, "Speak (manual voice)");
     gtk_widget_set_sensitive(send_button, FALSE); // L-03 (see above)
     g_signal_connect(send_button, "clicked", G_CALLBACK(on_send_clicked), this);
     gtk_box_append(GTK_BOX(input_row), entry_);
@@ -676,37 +766,34 @@ void CompanionController::build_window() {
     attachment_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_visible(attachment_box_, FALSE);
     gtk_box_append(GTK_BOX(content), attachment_box_);
+    // Renewal banner (hybrid): full-width gold row above the entry;
+    // visibility follows the L-02 recommendation latch.
+    renewal_banner_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(renewal_banner_, "realmheart-companion-renewal-banner");
+    auto* renewal_label =
+        gtk_label_new("◆ Session is long — a fresh one is recommended.");
+    gtk_widget_add_css_class(renewal_label, "realmheart-companion-renewal-label");
+    gtk_label_set_xalign(GTK_LABEL(renewal_label), 0.0f);
+    gtk_widget_set_hexpand(renewal_label, TRUE);
+    gtk_box_append(GTK_BOX(renewal_banner_), renewal_label);
+    renewal_button_ = gtk_button_new_with_label("Start fresh");
+    gtk_widget_add_css_class(renewal_button_, "realmheart-companion-renewal");
+    g_signal_connect(renewal_button_, "clicked", G_CALLBACK(on_new_session_clicked), this);
+    gtk_box_append(GTK_BOX(renewal_banner_), renewal_button_);
+    gtk_widget_set_visible(renewal_banner_, FALSE);
+    gtk_box_append(GTK_BOX(content), renewal_banner_);
     gtk_box_append(GTK_BOX(content), input_row);
 
+    // footer_row_ kept (empty): set_voice_strip toggles it; the rail
+    // and entry absorbed its buttons. No session SWITCH control by
+    // design today — pinned-HOME retains only the current pin
+    // locally; switch needs pin-history (Architecture §5.1, L-02).
     auto* footer_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     footer_row_ = footer_row;
-    auto* new_session = gtk_button_new_with_label("New session");
-    gtk_widget_add_css_class(new_session, "realmheart-companion-new-session");
-    g_signal_connect(new_session, "clicked", G_CALLBACK(on_new_session_clicked), this);
-    gtk_box_append(GTK_BOX(footer_row), new_session);
-    // L-02: compaction-renewal affordance — hidden until the core
-    // recommends renewal, then visible as the actionable prompt
-    // (same handler/path as New session). NOTE: no explicit session
-    // SWITCH control by design today — the pinned-HOME design retains
-    // only the current pin locally (successors stay in Desktop
-    // history); switch needs pin-history + bind-to-id (Architecture
-    // §5.1 amendment, L-02 deferral record).
-    renewal_button_ = gtk_button_new_with_label("Start fresh session");
-    gtk_widget_add_css_class(renewal_button_, "realmheart-companion-renewal");
-    gtk_widget_set_visible(renewal_button_, FALSE);
-    g_signal_connect(renewal_button_, "clicked", G_CALLBACK(on_new_session_clicked), this);
-    gtk_box_append(GTK_BOX(footer_row), renewal_button_);
-    auto* mark_button = gtk_button_new_with_label("Mark area");
-    gtk_widget_add_css_class(mark_button, "realmheart-companion-mark");
-    g_signal_connect(mark_button, "clicked", G_CALLBACK(on_mark_clicked), this);
-    gtk_box_append(GTK_BOX(footer_row), mark_button);
-    auto* fullscreen_button = gtk_button_new_with_label("Fullscreen");
-    gtk_widget_add_css_class(fullscreen_button, "realmheart-companion-fullscreen");
-    g_signal_connect(fullscreen_button, "clicked", G_CALLBACK(on_fullscreen_clicked), this);
-    gtk_box_append(GTK_BOX(footer_row), fullscreen_button);
+    gtk_widget_set_visible(footer_row_, FALSE);
     gtk_box_append(GTK_BOX(content), footer_row);
 
-    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), content);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), shell);
     {
         auto* strip_gesture = gtk_gesture_click_new();
         gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(strip_gesture), GDK_BUTTON_PRIMARY);
@@ -974,8 +1061,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             }
             case EffectKind::SetGatewayStatus:
                 gateway_reachable_ = effect.gateway_reachable;
-                if (status_label_ != nullptr) {
-                    gtk_label_set_text(GTK_LABEL(status_label_), effect.text.c_str());
+                refresh_readouts();
+                if (!gateway_reachable_) {
+                    set_subtitle(effect.text);
                 }
                 // L-03/§8: disabled-with-reason — entry + Send go
                 // insensitive while unreachable (the status label
@@ -1259,9 +1347,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 set_subtitle("This session is getting long — a fresh one is recommended.");
                 // L-02: actionable renewal affordance (was subtitle-only,
                 // competing with voice/error subtitles for one label).
-                if (renewal_button_ != nullptr) {
-                    gtk_widget_set_visible(renewal_button_, TRUE);
-                }
+                set_renewal_visible(true);
                 break;
         }
     }
@@ -4119,7 +4205,113 @@ void CompanionController::on_entry_activate(GtkEntry* /*entry*/, gpointer data) 
 }
 
 void CompanionController::on_send_clicked(GtkButton* /*button*/, gpointer data) {
-    static_cast<CompanionController*>(data)->submit_entry_text();
+    auto* self = static_cast<CompanionController*>(data);
+    // Morph button: empty entry = manual voice start (no wake word
+    // needed); any text = ordinary send.
+    const char* raw = self->entry_ != nullptr
+                          ? gtk_editable_get_text(GTK_EDITABLE(self->entry_))
+                          : nullptr;
+    const std::string text = raw != nullptr ? raw : "";
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+        self->start_manual_voice();
+        return;
+    }
+    self->submit_entry_text();
+}
+
+void CompanionController::on_entry_changed(GtkEditable* editable, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->send_button_ == nullptr) {
+        return;
+    }
+    const char* raw = gtk_editable_get_text(editable);
+    const std::string text = raw != nullptr ? raw : "";
+    const bool has_text = text.find_first_not_of(" \t\r\n") != std::string::npos;
+    gtk_button_set_label(GTK_BUTTON(self->send_button_), has_text ? "➤" : "◎");
+    if (has_text) {
+        gtk_widget_add_css_class(self->send_button_, "morph-send");
+    } else {
+        gtk_widget_remove_css_class(self->send_button_, "morph-send");
+    }
+    gtk_widget_set_tooltip_text(self->send_button_,
+                                has_text ? "Send" : "Speak (manual voice)");
+}
+
+void CompanionController::on_mark_right_clicked(GtkGestureClick* /*gesture*/,
+                                                int n_press, double /*x*/,
+                                                double /*y*/, gpointer data) {
+    if (n_press < 1) {
+        return;
+    }
+    static_cast<CompanionController*>(data)->begin_fullscreen_capture();
+}
+
+void CompanionController::on_rail_clicked(GtkButton* button, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const char* view = static_cast<const char*>(
+        g_object_get_data(G_OBJECT(button), "rail-view"));
+    if (self != nullptr && view != nullptr) {
+        self->select_rail_view(view);
+    }
+}
+
+void CompanionController::select_rail_view(const std::string& view) {
+    rail_view_ = view;
+    const std::pair<GtkWidget*, const char*> buttons[] = {
+        {rail_chat_btn_, "chat"},
+        {rail_cards_btn_, "cards"},
+        {rail_reminders_btn_, "reminders"},
+        {rail_settings_btn_, "settings"}};
+    for (const auto& [btn, name] : buttons) {
+        if (btn == nullptr) {
+            continue;
+        }
+        if (view == name) {
+            gtk_widget_add_css_class(btn, "rail-active");
+        } else {
+            gtk_widget_remove_css_class(btn, "rail-active");
+        }
+    }
+    // P3/P4 replace these stubs with real views (stack switching).
+    if (view == "cards") {
+        set_subtitle("Cards — scheduled job output (rail views landing)");
+    } else if (view == "reminders") {
+        set_subtitle("Reminders — missed list (rail views landing)");
+    } else if (view == "settings") {
+        set_subtitle("Settings (rail views landing)");
+    }
+}
+
+void CompanionController::start_manual_voice() {
+    // Manual voice start from the morph button: same transition as a
+    // wake-word spot (Spotting -> Listening), minus the spotter.
+    if (voice_phase_ == VoicePhase::Idle) {
+        start_voice_spotting();
+    }
+    if (voice_phase_ == VoicePhase::Spotting) {
+        on_wake_spotted();
+        return;
+    }
+    if (voice_phase_ == VoicePhase::Idle) {
+        set_subtitle("Voice unavailable — check voice setup");
+    }
+}
+
+void CompanionController::refresh_readouts() {
+    if (status_label_ == nullptr) {
+        return;
+    }
+    std::string text = gateway_reachable_ ? "GW UP" : "GW DOWN";
+    if (compactions_seen_ > 0) {
+        text += " · CTX ×" + std::to_string(compactions_seen_);
+    }
+    gtk_label_set_text(GTK_LABEL(status_label_), text.c_str());
+}
+
+void CompanionController::set_renewal_visible(bool visible) {
+    if (renewal_banner_ != nullptr) {
+        gtk_widget_set_visible(renewal_banner_, visible);
+    }
 }
 
 void CompanionController::on_hotspot_clicked(GtkButton* /*button*/, gpointer data) {
@@ -4138,8 +4330,8 @@ void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer
     auto* self = static_cast<CompanionController*>(data);
     // L-02: starting a fresh session (either button) dismisses the
     // renewal affordance; the permanent New session button remains.
-    if (self->renewal_button_ != nullptr) {
-        gtk_widget_set_visible(self->renewal_button_, FALSE);
+    if (self->renewal_banner_ != nullptr) {
+        self->set_renewal_visible(false);
     }
     self->fire_core(
         services::companion::CompanionEvent::user_requested_new_session());
@@ -4438,6 +4630,8 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             // M-04: honour compressions carried on the completion itself
             // when present (worker also re-reads session.stats on settle).
             if (event.compressions >= 0) {
+                compactions_seen_ = static_cast<int>(event.compressions);
+                refresh_readouts();
                 fire_core(services::companion::CompanionEvent::compaction_count_observed(
                     static_cast<int>(event.compressions)));
             }

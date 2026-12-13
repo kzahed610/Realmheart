@@ -189,3 +189,126 @@
   font-size: 11px;
 }
 
+/* Hybrid chrome (2026-12-12): Medallion Court x Command Deck.
+   Appended last so these rules win over the legacy ones above. */
+.realmheart-companion-medallion {
+  color: @rh_taskbar_gold;
+  border: 1.5px solid @rh_taskbar_gold;
+  border-radius: 999px;
+  font-size: 15px;
+}
+.realmheart-companion-title {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.realmheart-companion-status {
+  font-family: monospace;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+.realmheart-companion-rule {
+  background-image: linear-gradient(90deg, transparent, @rh_taskbar_gold, transparent);
+  min-height: 1px;
+}
+.realmheart-companion-rail-btn {
+  background-color: transparent;
+  border: 1px solid alpha(@rh_outline, 0.55);
+  border-radius: 11px;
+  color: @rh_text_muted;
+  font-size: 18px;
+  padding: 7px 0;
+}
+.realmheart-companion-rail-btn:hover {
+  color: @rh_text;
+  background-color: alpha(@rh_text, 0.07);
+}
+.realmheart-companion-rail-btn.rail-active {
+  background-color: @rh_surface_variant;
+  color: @rh_taskbar_gold;
+  border-color: @rh_taskbar_gold;
+}
+.realmheart-companion-rail-new {
+  background-color: @rh_surface_variant;
+  color: @rh_taskbar_gold;
+  border: 1.5px solid @rh_taskbar_gold;
+  border-radius: 12px;
+  font-size: 17px;
+  padding: 8px 0;
+  margin-bottom: 8px;
+}
+.realmheart-companion-rail-badge {
+  background-color: #f38ba8;
+  color: #11111b;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  font-family: monospace;
+}
+.realmheart-companion-rail-dot {
+  color: #f38ba8;
+  font-size: 9px;
+}
+.realmheart-companion-entryrow {
+  background-color: @rh_surface_variant;
+  border: 1px solid @rh_outline;
+  border-radius: 999px;
+  padding: 4px 6px 4px 5px;
+}
+.realmheart-companion-entry {
+  background-color: transparent;
+  border: none;
+  padding: 4px 6px;
+}
+.realmheart-companion-send {
+  border-radius: 999px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  font-size: 15px;
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid @rh_outline;
+}
+.realmheart-companion-send.morph-send {
+  background-color: @rh_taskbar_gold;
+  color: #20180a;
+  border-color: transparent;
+  font-weight: 700;
+}
+.realmheart-companion-mark-entry {
+  border-radius: 999px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  font-size: 14px;
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid transparent;
+}
+.realmheart-companion-mark-entry:hover {
+  color: @rh_taskbar_gold;
+  border-color: @rh_outline;
+}
+.realmheart-companion-renewal-banner {
+  background-color: alpha(@rh_taskbar_gold, 0.12);
+  border: 1px solid @rh_taskbar_gold;
+  border-radius: 12px;
+  padding: 7px 12px;
+}
+.realmheart-companion-renewal-label {
+  color: @rh_text;
+  font-size: 12px;
+}
+.realmheart-companion-renewal {
+  background-color: @rh_taskbar_gold;
+  color: #20180a;
+  border: none;
+  border-radius: 8px;
+  padding: 4px 12px;
+  font-weight: 700;
+  font-size: 12px;
+}
+
