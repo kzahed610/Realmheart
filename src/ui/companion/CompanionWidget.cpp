@@ -95,10 +95,16 @@ SilhouetteParams silhouette_params(double docked) {
 #pragma GCC diagnostic pop
 }
 
+// Mana-core speak glyph (owner review 12-13g): faceted diamond core
+// (the widget's diamond motif) with twin sound arcs — deliberately
+// not the stock microphone silhouette.
 const char* kMorphMicSvg =
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
-    "<path fill='#a89f96' d='M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z'/>"
-    "<path fill='#a89f96' d='M17 11c0 3.04-2.46 5.5-5.5 5.5S6 14.04 6 11H4c0 3.53 2.61 6.43 6 6.92V21h4v-3.08c3.39-.49 6-3.39 6-6.92h-2z'/>"
+    "<path fill='none' stroke='#b3a794' stroke-width='1.7' stroke-linecap='round' "
+    "d='M17.5 9.7a3.4 3.4 0 0 1 0 4.6M19.3 7.9a6.2 6.2 0 0 1 0 8.2'/>"
+    "<path fill='none' stroke='#b3a794' stroke-width='1.7' stroke-linecap='round' "
+    "d='M6.5 9.7a3.4 3.4 0 0 0 0 4.6M4.7 7.9a6.2 6.2 0 0 0 0 8.2'/>"
+    "<path fill='#b3a794' d='M12 4l4.5 8L12 20l-4.5-8z'/>"
     "</svg>";
 const char* kMorphSendSvg =
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
@@ -882,6 +888,7 @@ void CompanionController::build_window() {
                                 "Mark area (right-click: fullscreen capture)");
     gtk_widget_set_cursor_from_name(mark_entry_button, "pointer");
     gtk_widget_set_size_request(mark_entry_button, 36, 36);
+    gtk_widget_set_valign(mark_entry_button, GTK_ALIGN_CENTER);
     g_signal_connect(mark_entry_button, "clicked", G_CALLBACK(on_mark_clicked), this);
     {
         auto* right_gesture = gtk_gesture_click_new();
@@ -904,8 +911,8 @@ void CompanionController::build_window() {
     g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
     // Morph button: circular SVG mic while empty, gold circular send
     // plane with text (owner review 12-13f).
-    morph_speak_pixbuf_ = make_svg_pixbuf(kMorphMicSvg, 18);
-    morph_send_pixbuf_ = make_svg_pixbuf(kMorphSendSvg, 18);
+    morph_speak_pixbuf_ = make_svg_pixbuf(kMorphMicSvg, 22);
+    morph_send_pixbuf_ = make_svg_pixbuf(kMorphSendSvg, 22);
     auto* send_button = gtk_button_new();
     send_button_ = send_button;
     if (morph_speak_pixbuf_ != nullptr) {
@@ -913,6 +920,9 @@ void CompanionController::build_window() {
                              morph_image_from_pixbuf(morph_speak_pixbuf_));
     }
     gtk_widget_set_size_request(send_button, 36, 36);
+    // Center-valign is what keeps it CIRCULAR: default fill stretches
+    // the button to the entry row height (taller than wide oval).
+    gtk_widget_set_valign(send_button, GTK_ALIGN_CENTER);
     gtk_widget_set_cursor_from_name(send_button, "pointer");
     gtk_widget_add_css_class(send_button, "realmheart-companion-send");
     gtk_widget_set_tooltip_text(send_button, "Speak (manual voice)");
