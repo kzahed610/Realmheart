@@ -1021,6 +1021,64 @@ void CompanionController::build_window() {
             "Done. Auto-renewal stays off until you say otherwise.",
             false, nullptr);
     }
+    // Screenshot hook: REALMHEART_COMPANION_DEMO_CARDS=1 seeds sample
+    // report cards (visual reference for the Cards view).
+    if (const char* env_cards = g_getenv("REALMHEART_COMPANION_DEMO_CARDS");
+        env_cards != nullptr && env_cards[0] == '1') {
+        struct Sample {
+            const char* meta;
+            const char* title;
+            const char* detail;
+        };
+        const Sample samples[] = {
+            {"13 Dec 09:00 \u00b7 morning-briefing",
+             "Morning briefing delivered",
+             "Agenda clear. Two schedule hypotheses unchanged; "
+             "battery and weather normal. No blockers."},
+            {"13 Dec 07:30 \u00b7 schedule-sweep",
+             "Schedule hypothesis: practicals week",
+             "Exam-season pattern holds: late-night activity down, "
+             "long gaps before 10:00. Confidence 0.81."},
+            {"12 Dec 22:15 \u00b7 heartbeat",
+             "Heartbeat skipped: quiet hours",
+             "User inactive 42m during quiet window; agenda item "
+             "carried to next cycle without paging."},
+        };
+        // Select first: switching refreshes from disk (wiping these
+        // samples), so append only after the refresh has run.
+        select_rail_view("cards");
+        // Inline clear (clear_box_children is defined below build_window).
+        for (GtkWidget* child = gtk_widget_get_first_child(cards_list_box_);
+             child != nullptr;) {
+            GtkWidget* next = gtk_widget_get_next_sibling(child);
+            gtk_box_remove(GTK_BOX(cards_list_box_), child);
+            child = next;
+        }
+        for (const Sample& sample : samples) {
+            auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+            gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+            auto* meta_label = gtk_label_new(sample.meta);
+            gtk_widget_add_css_class(meta_label,
+                                     "realmheart-companion-list-time");
+            gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
+            auto* title = gtk_label_new(sample.title);
+            gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+            gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+            gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+            gtk_widget_add_css_class(title, "realmheart-companion-list-title");
+            auto* detail_label = gtk_label_new(sample.detail);
+            gtk_label_set_wrap(GTK_LABEL(detail_label), TRUE);
+            gtk_label_set_wrap_mode(GTK_LABEL(detail_label),
+                                    PANGO_WRAP_WORD_CHAR);
+            gtk_label_set_xalign(GTK_LABEL(detail_label), 0.0f);
+            gtk_widget_add_css_class(detail_label,
+                                     "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(row), meta_label);
+            gtk_box_append(GTK_BOX(row), title);
+            gtk_box_append(GTK_BOX(row), detail_label);
+            gtk_box_append(GTK_BOX(cards_list_box_), row);
+        }
+    }
     if (const char* env_strip = g_getenv("REALMHEART_COMPANION_STRIP");
         env_strip != nullptr && env_strip[0] == '1') {
         g_timeout_add(1800,
@@ -1952,7 +2010,25 @@ void CompanionController::append_transcript_row(const std::string& text,
         gtk_widget_set_halign(body_label, GTK_ALIGN_END);
     }
     gtk_box_append(GTK_BOX(body), who);
-    gtk_box_append(GTK_BOX(body), body_label);
+    if (from_user) {
+        gtk_box_append(GTK_BOX(body), body_label);
+    } else {
+        // Gradient L-strip (owner review 12-13j): real separator
+        // widgets so both edges fade at their ends — CSS borders
+        // cannot fade per-edge. Geometry preserved from round 8:
+        // text 12px from chat edge, gold line 8px, ~8px below text.
+        auto* content_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        auto* vstrip = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+        gtk_widget_add_css_class(vstrip, "realmheart-companion-row-vstrip");
+        gtk_box_append(GTK_BOX(content_row), vstrip);
+        gtk_box_append(GTK_BOX(content_row), body_label);
+        gtk_box_append(GTK_BOX(body), content_row);
+        auto* hstrip = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_add_css_class(hstrip, "realmheart-companion-row-hstrip");
+        gtk_widget_set_margin_start(hstrip, 12); // 2 strip + 10 gap
+        gtk_widget_set_margin_end(hstrip, 8);
+        gtk_box_append(GTK_BOX(body), hstrip);
+    }
     GtkWidget* avatar = make_avatar_widget(!from_user);
     if (from_user) {
         gtk_box_append(GTK_BOX(row), body);
@@ -5237,6 +5313,15 @@ void CompanionController::refresh_cards_view() {
     }
     clear_box_children(cards_list_box_);
     auto entries = read_jsonl_tail(proactivity_root() + "/state/reports.jsonl", 30);
+    if (!entries.empty()) {
+        auto* head = gtk_label_new(
+            ("JOB OUTPUT \u00b7 newest first \u00b7 " +
+             std::to_string(entries.size()))
+                .c_str());
+        gtk_widget_add_css_class(head, "realmheart-companion-section-head");
+        gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
+        gtk_box_append(GTK_BOX(cards_list_box_), head);
+    }
     if (entries.empty()) {
         auto* empty = gtk_label_new(
             "No job output yet — cards appear here when scheduled jobs report.");
@@ -5286,48 +5371,99 @@ void CompanionController::refresh_reminders_view() {
     clear_box_children(reminders_list_box_);
     auto rows = parse_reminders(proactivity_root() + "/state/reminders.json");
     if (rows.empty()) {
-        auto* empty = gtk_label_new("No reminders yet.");
+        auto* empty = gtk_label_new(
+            "No reminders yet.\n\n"
+            "Reminders you miss will wait here under MISSED, and "
+            "upcoming ones under UPCOMING.");
         gtk_widget_add_css_class(empty, "realmheart-companion-empty-note");
+        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
         gtk_box_append(GTK_BOX(reminders_list_box_), empty);
         return;
     }
-    std::sort(rows.begin(), rows.end(), [](const ReminderRow& a,
-                                            const ReminderRow& b) {
-        return a.due_ts > b.due_ts;
-    });
     const long long now_s = g_get_real_time() / 1000000;
+    const auto rel_span = [](long long delta_s) {
+        const long long mag = delta_s >= 0 ? delta_s : -delta_s;
+        std::string span;
+        if (mag < 60) {
+            span = "just now";
+        } else if (mag < 3600) {
+            span = std::to_string(mag / 60) + "m";
+        } else if (mag < 86400) {
+            span = std::to_string(mag / 3600) + "h";
+        } else {
+            span = std::to_string(mag / 86400) + "d";
+        }
+        if (span == "just now") {
+            return span;
+        }
+        return delta_s >= 0 ? ("in " + span) : (span + " ago");
+    };
+    struct Section {
+        const char* heading;
+        std::vector<const ReminderRow*> items;
+    };
+    std::vector<Section> sections{{"MISSED", {}}, {"UPCOMING", {}}, {"DONE", {}}};
     for (const ReminderRow& entry : rows) {
         const bool pending = reminder_pending(entry);
         const bool overdue = pending && entry.due_ts > 0 && entry.due_ts < now_s;
-        auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
-        std::string meta;
         if (overdue) {
-            meta = "MISSED · due " +
-                   format_wall_local(entry.due_ts * 1000LL, "%d %b %H:%M");
-        } else if (entry.due_ts > 0) {
-            meta = "due " + format_wall_local(entry.due_ts * 1000LL, "%d %b %H:%M");
+            sections[0].items.push_back(&entry);
+        } else if (pending) {
+            sections[1].items.push_back(&entry);
         } else {
-            meta = "no due time";
+            sections[2].items.push_back(&entry);
         }
-        auto* meta_label = gtk_label_new(meta.c_str());
-        gtk_widget_add_css_class(meta_label, overdue
-                                                 ? "realmheart-companion-list-missed"
-                                                 : "realmheart-companion-list-time");
-        gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
-        auto* title = gtk_label_new(entry.title.c_str());
-        gtk_label_set_wrap(GTK_LABEL(title), TRUE);
-        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
-        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-        gtk_widget_add_css_class(title, "realmheart-companion-list-title");
-        auto* state_label = gtk_label_new(
-            pending ? (overdue ? "missed" : "pending") : entry.completion.c_str());
-        gtk_widget_add_css_class(state_label, "realmheart-companion-list-detail");
-        gtk_label_set_xalign(GTK_LABEL(state_label), 0.0f);
-        gtk_box_append(GTK_BOX(row), meta_label);
-        gtk_box_append(GTK_BOX(row), title);
-        gtk_box_append(GTK_BOX(row), state_label);
-        gtk_box_append(GTK_BOX(reminders_list_box_), row);
+    }
+    const auto by_due_desc = [](const ReminderRow* a, const ReminderRow* b) {
+        return a->due_ts > b->due_ts;
+    };
+    for (Section& section : sections) {
+        std::sort(section.items.begin(), section.items.end(), by_due_desc);
+        if (section.items.empty()) {
+            continue;
+        }
+        auto* head = gtk_label_new(
+            (std::string(section.heading) + " \u00b7 " +
+             std::to_string(section.items.size()))
+                .c_str());
+        gtk_widget_add_css_class(head, "realmheart-companion-section-head");
+        gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
+        gtk_box_append(GTK_BOX(reminders_list_box_), head);
+        for (const ReminderRow* entry : section.items) {
+            const bool pending = reminder_pending(*entry);
+            const bool overdue =
+                pending && entry->due_ts > 0 && entry->due_ts < now_s;
+            auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+            gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+            std::string meta;
+            if (entry->due_ts > 0) {
+                meta = format_wall_local(entry->due_ts * 1000LL, "%d %b %H:%M") +
+                       " \u00b7 " + rel_span(entry->due_ts - now_s);
+            } else {
+                meta = "no due time";
+            }
+            auto* meta_label = gtk_label_new(meta.c_str());
+            gtk_widget_add_css_class(
+                meta_label, overdue ? "realmheart-companion-list-missed"
+                                    : "realmheart-companion-list-time");
+            gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
+            auto* title = gtk_label_new(entry->title.c_str());
+            gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+            gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+            gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+            gtk_widget_add_css_class(title, "realmheart-companion-list-title");
+            auto* state_label = gtk_label_new(
+                pending ? (overdue ? "Missed — it fired while you were away"
+                                   : "Waiting for its time")
+                        : entry->completion.c_str());
+            gtk_widget_add_css_class(state_label,
+                                     "realmheart-companion-list-detail");
+            gtk_label_set_xalign(GTK_LABEL(state_label), 0.0f);
+            gtk_box_append(GTK_BOX(row), meta_label);
+            gtk_box_append(GTK_BOX(row), title);
+            gtk_box_append(GTK_BOX(row), state_label);
+            gtk_box_append(GTK_BOX(reminders_list_box_), row);
+        }
     }
 }
 
