@@ -704,6 +704,7 @@ void CompanionController::build_window() {
 
     // Rail views (hybrid): chat page holds the conversation chrome;
     // cards/reminders/settings swap in via the rail.
+    load_avatars();
     view_stack_ = gtk_stack_new();
     gtk_widget_set_vexpand(view_stack_, TRUE);
     gtk_stack_set_transition_type(GTK_STACK(view_stack_),
@@ -724,10 +725,36 @@ void CompanionController::build_window() {
     make_list_page("cards", &cards_list_box_);
     make_list_page("reminders", &reminders_list_box_);
     auto* settings_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    auto* settings_stub = gtk_label_new("Settings — landing next pass.");
-    gtk_widget_add_css_class(settings_stub, "realmheart-companion-empty-note");
-    gtk_box_append(GTK_BOX(settings_page), settings_stub);
+    settings_page_ = settings_page;
     gtk_stack_add_named(GTK_STACK(view_stack_), settings_page, "settings");
+    build_settings_page();
+
+    // Voice strip row (hybrid A×C): agent picture, pulsing diamond,
+    // live EQ bars, quiet mute chip. Visible only in strip mode
+    // (set_voice_strip); captions stay in subtitle_label_ below.
+    strip_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_add_css_class(strip_box_, "realmheart-companion-strip");
+    gtk_box_append(GTK_BOX(strip_box_), make_avatar_widget(true));
+    auto* strip_dia = gtk_label_new("◆");
+    gtk_widget_add_css_class(strip_dia, "realmheart-companion-strip-dia");
+    gtk_widget_set_valign(strip_dia, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(strip_box_), strip_dia);
+    strip_bars_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(strip_bars_, 64, 20);
+    gtk_widget_set_valign(strip_bars_, GTK_ALIGN_CENTER);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(strip_bars_),
+                                   draw_strip_bars, this, nullptr);
+    gtk_box_append(GTK_BOX(strip_box_), strip_bars_);
+    auto* strip_spacer = gtk_label_new("");
+    gtk_widget_set_hexpand(strip_spacer, TRUE);
+    gtk_box_append(GTK_BOX(strip_box_), strip_spacer);
+    auto* strip_mute = gtk_button_new_with_label("mute");
+    gtk_widget_add_css_class(strip_mute, "realmheart-companion-strip-mute");
+    gtk_widget_set_valign(strip_mute, GTK_ALIGN_CENTER);
+    g_signal_connect(strip_mute, "clicked", G_CALLBACK(on_strip_mute_clicked), this);
+    gtk_box_append(GTK_BOX(strip_box_), strip_mute);
+    gtk_widget_set_visible(strip_box_, FALSE);
+    gtk_box_append(GTK_BOX(chat_page), strip_box_);
 
     scrolled_ = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scrolled_, TRUE);
@@ -735,7 +762,6 @@ void CompanionController::build_window() {
     transcript_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_valign(transcript_box_, GTK_ALIGN_START);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_box_);
-    load_avatars();
     gtk_box_append(GTK_BOX(chat_page), scrolled_);
 
     inbox_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -823,6 +849,19 @@ void CompanionController::build_window() {
     if (const char* env_view = g_getenv("REALMHEART_COMPANION_RAIL_VIEW");
         env_view != nullptr && env_view[0] != '\0') {
         select_rail_view(env_view);
+    }
+    // Screenshot hook: REALMHEART_COMPANION_STRIP=1 forces strip mode
+    // shortly after first show (core ShowWidget would undo an
+    // immediate call).
+    if (const char* env_strip = g_getenv("REALMHEART_COMPANION_STRIP");
+        env_strip != nullptr && env_strip[0] == '1') {
+        g_timeout_add(1800,
+                      +[](gpointer data) -> gboolean {
+                          static_cast<CompanionController*>(data)
+                              ->set_voice_strip(true);
+                          return G_SOURCE_REMOVE;
+                      },
+                      this);
     }
     {
         auto* strip_gesture = gtk_gesture_click_new();
@@ -3293,6 +3332,18 @@ void CompanionController::set_voice_strip(bool strip) {
     if (strip && rail_view_ != "chat") {
         select_rail_view("chat"); // voice exchange lives in chat view
     }
+    if (strip_box_ != nullptr) {
+        gtk_widget_set_visible(strip_box_, strip);
+    }
+    if (strip) {
+        if (strip_eq_source_ == 0) {
+            strip_eq_source_ = g_timeout_add(120, on_strip_eq_tick, this);
+        }
+    } else if (strip_eq_source_ != 0) {
+        g_source_remove(strip_eq_source_);
+        strip_eq_source_ = 0;
+        voice_level_.store(0.0);
+    }
     if (scrolled_ != nullptr) {
         gtk_widget_set_visible(scrolled_, !strip);
     }
@@ -3327,6 +3378,19 @@ void CompanionController::on_strip_button_pressed(GtkGestureClick* /*gesture*/, 
 }
 
 void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_t count) {
+    // Strip EQ level: cheap RMS over the frame (drives strip bars in
+    // Listening/Spotting; decays via the strip tick when silent).
+    if (count > 0 && (voice_phase_ == VoicePhase::Listening ||
+                       voice_phase_ == VoicePhase::Spotting ||
+                       voice_phase_ == VoicePhase::Speaking)) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const double v = static_cast<double>(samples[i]) / 32768.0;
+            sum += v * v;
+        }
+        const double rms = std::sqrt(sum / static_cast<double>(count));
+        voice_level_.store(std::clamp(rms * 4.0, 0.0, 1.0));
+    }
     switch (voice_phase_) {
         case VoicePhase::Spotting: {
             if (voice_debug_enabled()) {
@@ -4629,6 +4693,8 @@ void CompanionController::select_rail_view(const std::string& view) {
         refresh_cards_view();
     } else if (view == "reminders") {
         refresh_reminders_view();
+    } else if (view == "settings") {
+        refresh_settings_view();
     }
     update_rail_badges();
 }
@@ -4737,6 +4803,226 @@ bool reminder_pending(const ReminderRow& row) {
 }
 
 } // namespace
+
+void CompanionController::build_settings_page() {
+    if (settings_page_ == nullptr) {
+        return;
+    }
+    auto* box = GTK_BOX(settings_page_);
+    const auto make_row = [&](const char* title) {
+        auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+        auto* title_label = gtk_label_new(title);
+        gtk_widget_add_css_class(title_label, "realmheart-companion-list-title");
+        gtk_label_set_xalign(GTK_LABEL(title_label), 0.0f);
+        gtk_box_append(GTK_BOX(row), title_label);
+        gtk_box_append(box, row);
+        return row;
+    };
+    auto* heading = gtk_label_new("Settings");
+    gtk_widget_add_css_class(heading, "realmheart-companion-settings-heading");
+    gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
+    gtk_box_append(box, heading);
+
+    // Agent picture (click avatar to change — same flow as transcript).
+    {
+        auto* row = make_row("Agent picture");
+        auto* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        gtk_box_append(GTK_BOX(inner), make_avatar_widget(true));
+        auto* note = gtk_label_new(
+            "Click the picture to change it. Default: the packaged "
+            "Realmheart icon; your choice persists on this machine.");
+        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(inner), note);
+        gtk_box_append(GTK_BOX(row), inner);
+    }
+    // Proactivity pause toggle (sentinel file is the mechanism).
+    {
+        auto* row = make_row("Proactivity");
+        auto* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        pause_state_label_ = gtk_label_new("");
+        gtk_widget_add_css_class(pause_state_label_,
+                                 "realmheart-companion-list-detail");
+        gtk_label_set_xalign(GTK_LABEL(pause_state_label_), 0.0f);
+        gtk_widget_set_hexpand(pause_state_label_, TRUE);
+        gtk_box_append(GTK_BOX(inner), pause_state_label_);
+        pause_btn_ = gtk_button_new_with_label("Pause");
+        gtk_widget_add_css_class(pause_btn_, "realmheart-companion-settings-btn");
+        g_signal_connect(pause_btn_, "clicked",
+                         G_CALLBACK(on_pause_toggle_clicked), this);
+        gtk_box_append(GTK_BOX(inner), pause_btn_);
+        gtk_box_append(GTK_BOX(row), inner);
+    }
+    // Voice summary (read-only; editing stays with voice_configure).
+    {
+        auto* row = make_row("Voice");
+        voice_summary_label_ = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(voice_summary_label_), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(voice_summary_label_), 0.0f);
+        gtk_widget_add_css_class(voice_summary_label_,
+                                 "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(row), voice_summary_label_);
+    }
+    // Heartbeat summary (read-only mirror of schedules.yaml + budget).
+    {
+        auto* row = make_row("Heartbeat");
+        heartbeat_summary_label_ = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(heartbeat_summary_label_), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(heartbeat_summary_label_), 0.0f);
+        gtk_widget_add_css_class(heartbeat_summary_label_,
+                                 "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(row), heartbeat_summary_label_);
+    }
+    auto* footnote = gtk_label_new(
+        "Deep configuration lives in ~/.config/realmheart/proactivity/config/ "
+        "and the onboarding wizard — this page mirrors the glanceable state.");
+    gtk_label_set_wrap(GTK_LABEL(footnote), TRUE);
+    gtk_widget_add_css_class(footnote, "realmheart-companion-empty-note");
+    gtk_box_append(box, footnote);
+}
+
+void CompanionController::refresh_settings_view() {
+    const std::string root = proactivity_root();
+    const bool paused = g_file_test((root + "/pause").c_str(), G_FILE_TEST_EXISTS);
+    if (pause_state_label_ != nullptr) {
+        gtk_label_set_text(GTK_LABEL(pause_state_label_),
+                           paused ? "Paused — proactive surfaces stay silent"
+                                  : "Active");
+    }
+    if (pause_btn_ != nullptr) {
+        gtk_button_set_label(GTK_BUTTON(pause_btn_), paused ? "Resume" : "Pause");
+    }
+    if (voice_summary_label_ != nullptr) {
+        const services::companion::VoiceConfig& config = voice_config();
+        using namespace services::companion;
+        std::string text = std::string(config.enabled ? "On" : "Off") +
+                           " · wake \"" +
+                           (config.wake.phrase.empty() ? "Hey Assistant"
+                                                       : config.wake.phrase) +
+                           "\" · STT " + voice_backend_name(config.stt.backend) +
+                           " · TTS " + voice_backend_name(config.tts.backend);
+        if (!config.tts.voice.empty()) {
+            text += " (" + config.tts.voice + ")";
+        }
+        gtk_label_set_text(GTK_LABEL(voice_summary_label_), text.c_str());
+    }
+    if (heartbeat_summary_label_ != nullptr) {
+        std::string enabled = "unknown";
+        std::string every = "30m";
+        std::ifstream in(root + "/config/schedules.yaml");
+        std::string line;
+        bool in_heartbeat = false;
+        while (std::getline(in, line)) {
+            const std::string stripped =
+                line.substr(line.find_first_not_of(" \t"));
+            if (stripped == "heartbeat:") {
+                in_heartbeat = true;
+                continue;
+            }
+            if (in_heartbeat && stripped.rfind("enabled:", 0) == 0) {
+                enabled = stripped.substr(8);
+                const auto first = enabled.find_first_not_of(" \t");
+                const auto last = enabled.find_last_not_of(" \t\r\n");
+                if (first != std::string::npos) {
+                    enabled = enabled.substr(first, last - first + 1);
+                }
+            } else if (in_heartbeat && stripped.rfind("every:", 0) == 0) {
+                every = stripped.substr(6);
+                const auto first = every.find_first_not_of(" \t");
+                const auto last = every.find_last_not_of(" \t\r\n");
+                if (first != std::string::npos) {
+                    every = every.substr(first, last - first + 1);
+                }
+            } else if (in_heartbeat && !line.empty() &&
+                       line[0] != ' ' && line[0] != '\t') {
+                in_heartbeat = false;
+            }
+        }
+        long long wakes = 0;
+        {
+            std::ifstream budget(root + "/state/heartbeat-budget.json");
+            std::string text((std::istreambuf_iterator<char>(budget)),
+                             std::istreambuf_iterator<char>());
+            if (auto parsed = services::companion::JsonValue::parse(text);
+                parsed.has_value() && parsed->is_object()) {
+                wakes = json_int_field(*parsed, "wakes");
+            }
+        }
+        const std::string text = "Heartbeat " + enabled + " · every " + every +
+                                 " · wakes today " + std::to_string(wakes) + "/12";
+        gtk_label_set_text(GTK_LABEL(heartbeat_summary_label_), text.c_str());
+    }
+}
+
+void CompanionController::on_pause_toggle_clicked(GtkButton* /*button*/,
+                                                  gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    const std::string sentinel = self->proactivity_root() + "/pause";
+    if (g_file_test(sentinel.c_str(), G_FILE_TEST_EXISTS)) {
+        if (::unlink(sentinel.c_str()) == 0) {
+            self->set_subtitle("Proactivity resumed");
+        }
+    } else {
+        std::ofstream out(sentinel);
+        if (out) {
+            out.close();
+            self->set_subtitle("Proactivity paused");
+        }
+    }
+    self->refresh_settings_view();
+}
+
+void CompanionController::on_strip_mute_clicked(GtkButton* /*button*/,
+                                                gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    if (self->voice_phase_ == VoicePhase::Listening ||
+        self->voice_phase_ == VoicePhase::Speaking) {
+        self->fire_core(services::companion::CompanionEvent::speech_final("mute"));
+    }
+}
+
+void CompanionController::draw_strip_bars(GtkDrawingArea* /*area*/,
+                                          cairo_t* cr, int width, int height,
+                                          gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const double level = self != nullptr
+                             ? std::clamp(self->voice_level_.load(), 0.0, 1.0)
+                             : 0.0;
+    static constexpr double kPattern[6] = {0.55, 0.9, 1.0, 0.7, 0.85, 0.45};
+    cairo_set_source_rgba(cr, 0.78, 0.65, 0.99, 0.9);
+    const double bar_w = 3.0;
+    const double gap = 2.5;
+    const double total_w = 6 * bar_w + 5 * gap;
+    double x = std::max(0.0, (width - total_w) / 2.0);
+    for (double pattern : kPattern) {
+        const double h = std::max(
+            2.0, std::min(static_cast<double>(height),
+                          (2.0 + pattern * level * (height - 2.0))));
+        cairo_rectangle(cr, x, height - h, bar_w, h);
+        cairo_fill(cr);
+        x += bar_w + gap;
+    }
+}
+
+gboolean CompanionController::on_strip_eq_tick(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    self->voice_level_.store(self->voice_level_.load() * 0.82);
+    if (self->strip_bars_ != nullptr) {
+        gtk_widget_queue_draw(self->strip_bars_);
+    }
+    return G_SOURCE_CONTINUE;
+}
 
 void CompanionController::refresh_cards_view() {
     if (cards_list_box_ == nullptr) {

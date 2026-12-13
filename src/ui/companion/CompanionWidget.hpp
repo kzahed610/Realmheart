@@ -246,6 +246,22 @@ private:
     void refresh_reminders_view();
     void update_rail_badges();
     [[nodiscard]] std::string proactivity_root() const;
+    GtkWidget* settings_page_ = nullptr;
+    GtkWidget* pause_btn_ = nullptr;
+    GtkWidget* pause_state_label_ = nullptr;
+    GtkWidget* voice_summary_label_ = nullptr;
+    GtkWidget* heartbeat_summary_label_ = nullptr;
+    void build_settings_page();
+    void refresh_settings_view();
+    static void on_pause_toggle_clicked(GtkButton* /*button*/, gpointer data);
+    GtkWidget* strip_box_ = nullptr;
+    GtkWidget* strip_bars_ = nullptr;
+    guint strip_eq_source_ = 0;
+    std::atomic<double> voice_level_{0.0};
+    static void on_strip_mute_clicked(GtkButton* /*button*/, gpointer data);
+    static void draw_strip_bars(GtkDrawingArea* area, cairo_t* cr, int width,
+                               int height, gpointer data);
+    static gboolean on_strip_eq_tick(gpointer data);
     int compactions_seen_ = 0; // readouts CTX segment
     GtkWidget* overlay_ = nullptr;
     GtkWidget* input_row_ = nullptr;

@@ -397,3 +397,47 @@
   padding: 18px 10px;
 }
 
+/* Hybrid settings page + voice strip (2026-12-12). */
+.realmheart-companion-settings-heading {
+  color: @rh_taskbar_gold;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 16px;
+  font-weight: 600;
+  padding: 2px 2px 6px;
+}
+.realmheart-companion-settings-btn {
+  background-color: @rh_surface_variant;
+  color: @rh_text;
+  border: 1px solid @rh_outline;
+  border-radius: 9px;
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.realmheart-companion-settings-btn:hover {
+  color: @rh_taskbar_gold;
+  border-color: @rh_taskbar_gold;
+}
+.realmheart-companion-strip {
+  background-color: @rh_surface_variant;
+  border: 1px solid @rh_outline;
+  border-radius: 999px;
+  padding: 7px 14px 7px 9px;
+}
+.realmheart-companion-strip-dia {
+  color: @rh_taskbar_gold;
+  font-size: 12px;
+}
+.realmheart-companion-strip-mute {
+  background-color: transparent;
+  border: 1px solid @rh_outline;
+  border-radius: 999px;
+  color: @rh_text_muted;
+  font-size: 11px;
+  padding: 4px 12px;
+}
+.realmheart-companion-strip-mute:hover {
+  color: @rh_taskbar_gold;
+  border-color: @rh_taskbar_gold;
+}
+
