@@ -29,8 +29,12 @@ namespace {
 
 constexpr double kQuarterEllipseKappa = 0.5522847498307936;
 constexpr double kFreeCornerRadius = 26.0;
-constexpr double kDockedInset = 56.0;
-constexpr double kDockedDepth = 68.0;
+constexpr double kDockedInset = 28.0;
+// BarBackdrop cap hooks, rotated (owner review 12-13b): tall narrow
+// sweep — drops 56px from the edge travelling only 28px along it,
+// like stat-pill caps hooking around the bar ends. (56x32 read as
+// bulging domes; do not invert back.)
+constexpr double kDockedDepth = 56.0;
 
 struct SilhouetteParams {
     double inset = kFreeCornerRadius; // horizontal inset of the flare at the top edge
@@ -57,20 +61,22 @@ void append_silhouette_path(cairo_t* cr, int width, int height, double docked) {
     const SilhouetteParams p = silhouette_params(docked);
     const double k = kQuarterEllipseKappa;
 
-    // Flipped 2026-12-13 (owner visual review): shoulders flare
-    // OUTWARD to the screen-edge corners (quarter ellipses bulging
-    // toward (0,0)/(w,0)), body sides inset below depth. At docked=0
-    // inset=depth=r so this degenerates to a plain border-radius rect.
+    // BarBackdrop cap language, rotated (owner review 12-13): the
+    // shoulder leaves the screen-edge corner TANGENTIALLY along the
+    // edge (horizontal tangent at the corner) and lands vertically
+    // on the body side — quarter ellipse centred on the edge line,
+    // exactly like the taskbar stat-pill caps. At docked=0
+    // inset=depth=r so this degenerates to a plain border radius.
     cairo_move_to(cr, 0.0, 0.0);
     cairo_line_to(cr, w, 0.0);
-    cairo_curve_to(cr, w, k * p.depth, w - p.inset + k * p.inset, p.depth,
-                   w - p.inset, p.depth);
+    cairo_curve_to(cr, w - k * p.inset, 0.0, w - p.inset,
+                   p.depth - k * p.depth, w - p.inset, p.depth);
     cairo_line_to(cr, w - p.inset, h - r);
     cairo_arc(cr, w - p.inset - r, h - r, r, 0.0, G_PI_2);
     cairo_line_to(cr, p.inset + r, h);
     cairo_arc(cr, p.inset + r, h - r, r, G_PI_2, G_PI);
     cairo_line_to(cr, p.inset, p.depth);
-    cairo_curve_to(cr, p.inset - k * p.inset, p.depth, 0.0, k * p.depth,
+    cairo_curve_to(cr, p.inset, p.depth - k * p.depth, k * p.inset, 0.0,
                    0.0, 0.0);
     cairo_close_path(cr);
 }
@@ -83,15 +89,15 @@ void append_contour_path(cairo_t* cr, int width, int height, double docked) {
     const double k = kQuarterEllipseKappa;
 
     cairo_move_to(cr, 0.0, 0.0);
-    cairo_curve_to(cr, 0.0, k * p.depth, p.inset - k * p.inset, p.depth,
+    cairo_curve_to(cr, k * p.inset, 0.0, p.inset, p.depth - k * p.depth,
                    p.inset, p.depth);
     cairo_line_to(cr, p.inset, h - r);
     cairo_arc_negative(cr, p.inset + r, h - r, r, G_PI, G_PI_2);
     cairo_line_to(cr, w - p.inset - r, h);
     cairo_arc_negative(cr, w - p.inset - r, h - r, r, G_PI_2, 0.0);
     cairo_line_to(cr, w - p.inset, p.depth);
-    cairo_curve_to(cr, w - p.inset + k * p.inset, p.depth, w, k * p.depth,
-                   w, 0.0);
+    cairo_curve_to(cr, w - p.inset, p.depth - k * p.depth, w - k * p.inset,
+                   0.0, w, 0.0);
 }
 
 void draw_backdrop_fill(GtkDrawingArea* area, cairo_t* cr, int width, int height, gpointer data) {
@@ -585,12 +591,12 @@ void CompanionController::build_window() {
     spec.exclusive_zone = 0;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
-    gtk_window_set_default_size(GTK_WINDOW(window_), 640, 360);
+    gtk_window_set_default_size(GTK_WINDOW(window_), 700, 360);
     // Minimum size enforcement: content natural height dropped below
     // 360 once scrolled propagate-natural went off (hybrid stack);
     // without this the layer surface shrinks to content and the
     // chat chrome collapses out of the frame.
-    gtk_widget_set_size_request(window_, 640, 360);
+    gtk_widget_set_size_request(window_, 700, 360);
     // Centre the fixed-width surface: double-anchoring would stretch it, and
     // a size-requested window sits at the left margin — so compute the
     // margin from the resolved monitor once realized.
@@ -599,7 +605,7 @@ void CompanionController::build_window() {
                          if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
                              GdkRectangle geometry{};
                              gdk_monitor_get_geometry(monitor, &geometry);
-                             const int margin = std::max(0, (geometry.width - 640) / 2);
+                             const int margin = std::max(0, (geometry.width - 700) / 2);
                              gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
                                                   static_cast<guint>(margin));
                          }
@@ -608,7 +614,7 @@ void CompanionController::build_window() {
 
     auto* overlay = gtk_overlay_new();
     overlay_ = overlay;
-    gtk_widget_set_size_request(overlay, 640, 360);
+    gtk_widget_set_size_request(overlay, 700, 360);
     gtk_widget_set_halign(overlay, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(overlay, GTK_ALIGN_START);
 
@@ -907,7 +913,7 @@ void CompanionController::build_window() {
     reveal_ = realmheart_vertical_reveal_clip_new(overlay, 480, 340, 18);
     // The reveal clip allocates its child at full allocation, ignoring the
     // child's halign/size-request — centre the clip itself in a plain box so
-    // the widget gets its natural 640px width in the middle of the surface.
+    // the widget gets its natural 700px width in the middle of the surface.
     gtk_widget_set_halign(reveal_, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(reveal_, FALSE);
     auto* centering = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -1513,8 +1519,10 @@ void CompanionController::update_input_region(int width, int height) {
             const int band_height = std::min(band, height - y);
             double inset = 0.0;
             if (y < params.depth) {
+                // Ellipse centred on the edge line (BarBackdrop cap):
+                // boundary x(y) = inset - inset*sqrt(1-(y/depth)^2).
                 const double t = static_cast<double>(y) / params.depth;
-                inset = params.inset * (1.0 - std::sqrt(std::max(0.0, 1.0 - (1.0 - t) * (1.0 - t))));
+                inset = params.inset * (1.0 - std::sqrt(std::max(0.0, 1.0 - t * t)));
             } else if (y > height - static_cast<int>(kFreeCornerRadius)) {
                 const double dy = static_cast<double>(y + band_height - (height - kFreeCornerRadius));
                 const double frac = std::clamp(dy / kFreeCornerRadius, 0.0, 1.0);
@@ -2284,7 +2292,7 @@ void CompanionController::begin_manual_capture() {
     // CursorEvader. Tracking exists only while selecting.
     {
         const auto [mon_w, mon_h] = monitor_geometry_size();
-        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 640;
+        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 700;
         const int widget_h = gtk_widget_get_height(window_) > 0 ? gtk_widget_get_height(window_) : 360;
         evade_screen_width_ = mon_w;
         evade_screen_height_ = mon_h;
@@ -3388,11 +3396,11 @@ void CompanionController::set_voice_strip(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, 640, strip ? 96 : 360);
+        gtk_widget_set_size_request(overlay_, 700, strip ? 96 : 360);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), 640, strip ? 96 : 360);
-        gtk_widget_set_size_request(window_, 640, strip ? 96 : 360);
+        gtk_window_set_default_size(GTK_WINDOW(window_), 700, strip ? 96 : 360);
+        gtk_widget_set_size_request(window_, 700, strip ? 96 : 360);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
@@ -4452,7 +4460,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             const auto [mon_w, mon_h] = monitor_geometry_size();
             const int win_w = gtk_widget_get_width(window_) > 0
                                   ? gtk_widget_get_width(window_)
-                                  : 640;
+                                  : 700;
             const int win_h = gtk_widget_get_height(window_) > 0
                                   ? gtk_widget_get_height(window_)
                                   : 600;
@@ -5164,7 +5172,7 @@ void CompanionController::update_rail_badges() {
     int recent = 0;
     for (const auto& entry :
          read_jsonl_tail(proactivity_root() + "/state/reports.jsonl", 200)) {
-        if (json_int_field(entry, "ts") >= now_s - 86400) {
+        if (json_int_field(entry, "ts") >= now_s - 87000) {
             ++recent;
         }
     }
