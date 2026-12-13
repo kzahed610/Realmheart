@@ -208,6 +208,10 @@ private:
     GtkWidget* window_ = nullptr;
     GtkWidget* hotspot_window_ = nullptr;
     GtkWidget* reveal_ = nullptr;
+    GtkWidget* header_box_ = nullptr; // hidden in voice-strip mode
+    GtkWidget* gold_rule_ = nullptr;
+    GtkWidget* rail_box_ = nullptr;
+    GtkWidget* rail_sep_ = nullptr;
     GtkWidget* backdrop_fill_ = nullptr;
     GtkWidget* backdrop_contour_ = nullptr;
     GtkWidget* transcript_box_ = nullptr; // hybrid rows (was single label)

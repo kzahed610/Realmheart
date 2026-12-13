@@ -706,6 +706,7 @@ void CompanionController::build_window() {
     // Hybrid rail: new-session on top (impossible to miss, rarely
     // clicked), views in the middle, settings anchored bottom.
     auto* rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    rail_box_ = rail;
     gtk_widget_set_size_request(rail, 44, -1);
     gtk_widget_set_hexpand(rail, FALSE);
     auto* rail_new = gtk_button_new_with_label("✦");
@@ -764,6 +765,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(shell), rail);
 
     auto* rail_sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    rail_sep_ = rail_sep;
     gtk_widget_add_css_class(rail_sep, "realmheart-companion-rail-sep");
     gtk_box_append(GTK_BOX(shell), rail_sep);
 
@@ -772,6 +774,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(shell), content);
 
     auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    header_box_ = header;
     auto* title = gtk_label_new("Realmheart Companion");
     gtk_widget_add_css_class(title, "realmheart-companion-title");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
@@ -786,6 +789,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(header), status_label_);
     gtk_box_append(GTK_BOX(content), header);
     auto* gold_rule = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gold_rule_ = gold_rule;
     gtk_widget_add_css_class(gold_rule, "realmheart-companion-rule");
     gtk_box_append(GTK_BOX(content), gold_rule);
 
@@ -836,6 +840,7 @@ void CompanionController::build_window() {
     // live EQ bars, quiet mute chip. Visible only in strip mode
     // (set_voice_strip); captions stay in subtitle_label_ below.
     strip_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_halign(strip_box_, GTK_ALIGN_CENTER); // strip-only floating pill
     gtk_widget_add_css_class(strip_box_, "realmheart-companion-strip");
     gtk_box_append(GTK_BOX(strip_box_), make_avatar_widget(true));
     auto* strip_dia = gtk_label_new("◆");
@@ -1695,6 +1700,32 @@ void CompanionController::update_input_region(int width, int height) {
         return;
     }
     cairo_region_t* region = cairo_region_create();
+    if (revealed_ && voice_strip_ && strip_box_ != nullptr) {
+        // Strip-only: input region is just the pill (+ captions),
+        // never the (hidden) card silhouette.
+        const auto add_bounds = [&](GtkWidget* widget) {
+            if (widget == nullptr || !gtk_widget_get_visible(widget)) {
+                return;
+            }
+            graphene_rect_t bounds{};
+            if (gtk_widget_compute_bounds(widget, window_, &bounds)) {
+                cairo_rectangle_int_t rect{
+                    .x = static_cast<int>(bounds.origin.x) - 2,
+                    .y = static_cast<int>(bounds.origin.y) - 2,
+                    .width = static_cast<int>(bounds.size.width) + 4,
+                    .height = static_cast<int>(bounds.size.height) + 4,
+                };
+                if (rect.width > 0 && rect.height > 0) {
+                    cairo_region_union_rectangle(region, &rect);
+                }
+            }
+        };
+        add_bounds(strip_box_);
+        add_bounds(subtitle_label_);
+        gdk_surface_set_input_region(surface, region);
+        cairo_region_destroy(region);
+        return;
+    }
     if (revealed_ && width > 0 && height > 0) {
         graphene_rect_t wrapper_bounds{};
         const bool bounds_ok = gtk_widget_compute_bounds(backdrop_fill_, window_, &wrapper_bounds);
@@ -2412,10 +2443,15 @@ void CompanionController::apply_evade_rect(const services::companion::EvadeRect&
     gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, FALSE);
     gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
     gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
+    const services::companion::EvadeRect home_pre = evader_.home_rect();
+    const bool at_home_pre = rect.x == home_pre.x && rect.y == home_pre.y;
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
                          static_cast<guint>(std::max(0, rect.x)));
+    // Strip mode at home floats 12px below the edge — premium gap,
+    // never flush (owner review 12-13k).
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
-                         static_cast<guint>(std::max(0, rect.y)));
+                         static_cast<guint>(std::max(0, rect.y)) +
+                             ((at_home_pre && voice_strip_) ? 12u : 0u));
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_RIGHT, 0);
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
     // I-01: drive the docked-fraction morph from placement truth. At
@@ -3592,6 +3628,18 @@ void CompanionController::set_voice_strip(bool strip) {
         strip_eq_source_ = 0;
         voice_level_.store(0.0);
     }
+    // Strip-only presentation (owner review 12-13k): no card
+    // backdrop/contour, no header/rule/rail — just the floating
+    // pill (+ captions) near the top edge.
+    for (GtkWidget* chrome : {header_box_, gold_rule_, rail_box_, rail_sep_,
+                              backdrop_fill_, backdrop_contour_}) {
+        if (chrome != nullptr) {
+            gtk_widget_set_visible(chrome, !strip);
+        }
+    }
+    if (subtitle_label_ != nullptr) {
+        gtk_label_set_xalign(GTK_LABEL(subtitle_label_), strip ? 0.5f : 0.0f);
+    }
     if (scrolled_ != nullptr) {
         gtk_widget_set_visible(scrolled_, !strip);
     }
@@ -3611,6 +3659,17 @@ void CompanionController::set_voice_strip(bool strip) {
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
     }
+    // Float gap at home: adjust ONLY the top margin (never re-apply
+    // the full evade rect — pre-reset current_rect() is empty and
+    // would zero the left placement; DEMO_STRIP ctor path hit this).
+    if (window_ != nullptr && docked_fraction_ >= 1.0) {
+        const auto home = evader_.home_rect();
+        gtk_layer_set_margin(
+            GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
+            static_cast<guint>(std::max(0, home.y)) + (strip ? 12u : 0u));
+    }
+    update_input_region(gtk_widget_get_width(reveal_),
+                        gtk_widget_get_height(reveal_));
 }
 
 void CompanionController::expand_voice_strip() {
