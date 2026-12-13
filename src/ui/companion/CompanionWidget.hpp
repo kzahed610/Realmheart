@@ -205,7 +205,25 @@ private:
     GtkWidget* reveal_ = nullptr;
     GtkWidget* backdrop_fill_ = nullptr;
     GtkWidget* backdrop_contour_ = nullptr;
-    GtkWidget* transcript_label_ = nullptr;
+    GtkWidget* transcript_box_ = nullptr; // hybrid rows (was single label)
+    GtkWidget* stream_label_ = nullptr;   // live agent row being streamed
+    bool stream_row_open_ = false;
+    std::size_t stream_reply_start_ = 0;
+    GdkTexture* user_avatar_tex_ = nullptr;
+    GdkTexture* agent_avatar_tex_ = nullptr;
+    std::vector<GtkWidget*> agent_pictures_;
+    void clear_transcript_rows();
+    void append_transcript_row(const std::string& text, bool from_user,
+                               GtkWidget** label_out = nullptr);
+    void ensure_stream_row();
+    void close_stream_row();
+    void scroll_transcript_bottom();
+    GtkWidget* make_avatar_widget(bool agent);
+    void load_avatars();
+    void on_agent_pfp_chosen(const std::string& path);
+    static void on_agent_pfp_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_agent_pfp_dialog_done(GObject* source,
+                                         GAsyncResult* result, gpointer data);
     guint delta_flush_source_id_ = 0; // L-04: coalesced transcript-label flush (idle)
     GtkWidget* scrolled_ = nullptr;
     GtkWidget* subtitle_label_ = nullptr;

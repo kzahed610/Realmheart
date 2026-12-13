@@ -312,3 +312,53 @@
   font-size: 12px;
 }
 
+/* Hybrid transcript rows + profile pictures (2026-12-12). */
+.realmheart-companion-pfp-agent {
+  border-radius: 999px;
+  border: 1.5px solid @rh_taskbar_gold;
+  color: @rh_taskbar_gold;
+  font-size: 14px;
+}
+.realmheart-companion-pfp-user {
+  border-radius: 999px;
+  border: 1.5px solid #8b7fd4;
+  color: #b4befe;
+  font-size: 13px;
+  font-weight: 700;
+}
+.realmheart-companion-pfp-btn {
+  background-color: transparent;
+  border: none;
+  padding: 0;
+  border-radius: 999px;
+}
+.realmheart-companion-pfp-btn:hover {
+  box-shadow: 0 0 10px alpha(@rh_taskbar_gold, 0.55);
+}
+.realmheart-companion-row-who-agent {
+  color: @rh_taskbar_gold;
+  font-size: 9px;
+  letter-spacing: 0.2em;
+  font-weight: 700;
+}
+.realmheart-companion-row-who-user {
+  color: #b4befe;
+  font-size: 9px;
+  letter-spacing: 0.2em;
+  font-weight: 700;
+}
+.realmheart-companion-row-agent {
+  color: @rh_text;
+  font-size: 13.5px;
+  border-left: 2px solid alpha(@rh_taskbar_gold, 0.55);
+  padding-left: 10px;
+}
+.realmheart-companion-row-user {
+  color: @rh_text;
+  font-size: 13.5px;
+  background-color: alpha(@rh_primary, 0.22);
+  border: 1px solid alpha(@rh_text, 0.18);
+  border-radius: 13px 13px 4px 13px;
+  padding: 7px 12px;
+}
+

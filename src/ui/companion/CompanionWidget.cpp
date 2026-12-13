@@ -705,13 +705,10 @@ void CompanionController::build_window() {
     scrolled_ = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scrolled_, TRUE);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scrolled_), 190);
-    transcript_label_ = gtk_label_new("");
-    gtk_label_set_wrap(GTK_LABEL(transcript_label_), TRUE);
-    gtk_label_set_wrap_mode(GTK_LABEL(transcript_label_), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_xalign(GTK_LABEL(transcript_label_), 0.0f);
-    gtk_label_set_yalign(GTK_LABEL(transcript_label_), 0.0f);
-    gtk_widget_add_css_class(transcript_label_, "realmheart-companion-transcript");
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_label_);
+    transcript_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_valign(transcript_box_, GTK_ALIGN_START);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_box_);
+    load_avatars();
     gtk_box_append(GTK_BOX(content), scrolled_);
 
     inbox_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -1059,11 +1056,14 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             }
-            case EffectKind::SetGatewayStatus:
+            case EffectKind::SetGatewayStatus: {
+                const bool was_reachable = gateway_reachable_;
                 gateway_reachable_ = effect.gateway_reachable;
                 refresh_readouts();
                 if (!gateway_reachable_) {
                     set_subtitle(effect.text);
+                } else if (!was_reachable) {
+                    set_subtitle(""); // clear the down-reason on recovery
                 }
                 // L-03/§8: disabled-with-reason — entry + Send go
                 // insensitive while unreachable (the status label
@@ -1082,6 +1082,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     pump_hidden_queue();
                 }
                 break;
+            }
             case EffectKind::ShowSubtitle:
                 set_subtitle(effect.text);
                 break;
@@ -1098,20 +1099,25 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 if (!effect.text.empty()) {
                     ++transcript_generation_;
                 }
+                ensure_stream_row();
                 transcript_text_ += effect.text;
                 // L-04: coalesce label updates — every delta used to
                 // reset the ENTIRE transcript label (O(n²) over a long
                 // reply, full re-layout per token). Append to the
                 // string now; one idle flush sets the label once for
                 // the whole queued burst.
-                if (transcript_label_ != nullptr && delta_flush_source_id_ == 0) {
+                if (transcript_box_ != nullptr && delta_flush_source_id_ == 0) {
                     delta_flush_source_id_ = g_idle_add(
                         +[](gpointer data) -> gboolean {
                             auto* self = static_cast<CompanionController*>(data);
                             self->delta_flush_source_id_ = 0;
-                            if (self->transcript_label_ != nullptr) {
-                                gtk_label_set_text(GTK_LABEL(self->transcript_label_),
-                                                   self->transcript_text_.c_str());
+                            if (self->stream_label_ != nullptr) {
+                                const std::string text = self->transcript_text_.substr(
+                                    std::min(self->stream_reply_start_,
+                                             self->transcript_text_.size()));
+                                gtk_label_set_text(GTK_LABEL(self->stream_label_),
+                                                   text.c_str());
+                                self->scroll_transcript_bottom();
                             }
                             return G_SOURCE_REMOVE;
                         },
@@ -1429,8 +1435,320 @@ void CompanionController::set_subtitle(const std::string& text) {
     }
 }
 
+namespace {
+
+// Circle-cropped 96px texture from an image file (PFP rendering at
+// 30px display size; source may be any size — the 3840x4800 ~/.face
+// is why this center-crops + downscales at load, once). Pixel-level
+// alpha mask avoids deprecated gdk-cairo pixbuf drawing APIs.
+GdkTexture* load_circle_texture(const std::string& path) {
+    GError* error = nullptr;
+    GdkPixbuf* src = gdk_pixbuf_new_from_file(path.c_str(), &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (src == nullptr) {
+        return nullptr;
+    }
+    const int side = std::min(gdk_pixbuf_get_width(src),
+                              gdk_pixbuf_get_height(src));
+    GdkPixbuf* square = gdk_pixbuf_new_subpixbuf(
+        src, (gdk_pixbuf_get_width(src) - side) / 2,
+        (gdk_pixbuf_get_height(src) - side) / 2, side, side);
+    g_object_unref(src);
+    if (square == nullptr) {
+        return nullptr;
+    }
+    GdkPixbuf* scaled = gdk_pixbuf_scale_simple(square, 96, 96,
+                                                GDK_INTERP_BILINEAR);
+    g_object_unref(square);
+    if (scaled == nullptr) {
+        return nullptr;
+    }
+    if (!gdk_pixbuf_get_has_alpha(scaled)) {
+        GdkPixbuf* with_alpha = gdk_pixbuf_add_alpha(scaled, FALSE, 0, 0, 0);
+        g_object_unref(scaled);
+        scaled = with_alpha;
+    }
+    if (scaled == nullptr || gdk_pixbuf_get_n_channels(scaled) != 4) {
+        if (scaled != nullptr) {
+            g_object_unref(scaled);
+        }
+        return nullptr;
+    }
+    // Alpha-mask outside the inscribed circle (1px anti-aliased band).
+    const int w = gdk_pixbuf_get_width(scaled);
+    const int h = gdk_pixbuf_get_height(scaled);
+    const int stride = gdk_pixbuf_get_rowstride(scaled);
+    guchar* pixels = gdk_pixbuf_get_pixels(scaled);
+    const double cx = (w - 1) / 2.0;
+    const double cy = (h - 1) / 2.0;
+    const double radius = std::min(w, h) / 2.0;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const double dx = x - cx;
+            const double dy = y - cy;
+            const double dist = std::sqrt(dx * dx + dy * dy);
+            if (dist > radius) {
+                pixels[y * stride + x * 4 + 3] = 0;
+            } else if (dist > radius - 1.0) {
+                guchar& alpha = pixels[y * stride + x * 4 + 3];
+                alpha = static_cast<guchar>(
+                    alpha * (radius - dist));
+            }
+        }
+    }
+    GBytes* bytes = g_bytes_new(pixels, static_cast<gsize>(stride) * h);
+    GdkTexture* tex = gdk_memory_texture_new(w, h, GDK_MEMORY_R8G8B8A8, bytes, stride);
+    g_bytes_unref(bytes);
+    g_object_unref(scaled);
+    return tex;
+}
+
+bool regular_file_exists(const std::string& path) {
+    return !path.empty() && g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR);
+}
+
+} // namespace
+
+void CompanionController::load_avatars() {
+    const std::string home = g_get_home_dir() != nullptr ? g_get_home_dir() : "";
+    // User: freedesktop ~/.face.icon, then ~/.face.
+    for (const std::string& candidate :
+         {home + "/.face.icon", home + "/.face"}) {
+        if (user_avatar_tex_ == nullptr && regular_file_exists(candidate)) {
+            user_avatar_tex_ = load_circle_texture(candidate);
+        }
+    }
+    // Agent: env override -> click-chosen persisted path -> packaged
+    // icon candidates -> glyph fallback (make_avatar_widget).
+    std::vector<std::string> candidates;
+    if (const char* env = g_getenv("REALMHEART_AGENT_AVATAR");
+        env != nullptr && env[0] != '\0') {
+        candidates.emplace_back(env);
+    }
+    if (const char* state = g_get_user_state_dir();
+        state != nullptr && state[0] != '\0') {
+        const std::string override_path =
+            std::string(state) + "/realmheart/companion/agent-avatar.path";
+        std::ifstream in(override_path);
+        std::string chosen;
+        if (in && std::getline(in, chosen)) {
+            const auto end = chosen.find_last_not_of(" \t\r\n");
+            if (end != std::string::npos) {
+                candidates.push_back(chosen.substr(0, end + 1));
+            }
+        }
+    }
+    if (const char* data = g_get_user_data_dir();
+        data != nullptr && data[0] != '\0') {
+        candidates.push_back(std::string(data) +
+                             "/realmheart/assets/Realmheart-Icons/"
+                             "realmheart-icon.png");
+    }
+    candidates.push_back("/usr/share/realmheart/assets/Realmheart-Icons/"
+                         "realmheart-icon.png");
+    candidates.push_back(home + "/Realmheart/assets/Realmheart-Icons/"
+                                "realmheart-icon.png");
+    for (const std::string& candidate : candidates) {
+        if (agent_avatar_tex_ != nullptr) {
+            break;
+        }
+        if (regular_file_exists(candidate)) {
+            agent_avatar_tex_ = load_circle_texture(candidate);
+        }
+    }
+}
+
+void CompanionController::on_agent_pfp_clicked(GtkButton* /*button*/,
+                                               gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->window_ == nullptr) {
+        return;
+    }
+    auto* dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Choose agent picture");
+    gtk_file_dialog_set_modal(dialog, TRUE);
+    gtk_file_dialog_open(dialog, GTK_WINDOW(self->window_), nullptr,
+                         on_agent_pfp_dialog_done, self);
+}
+
+void CompanionController::on_agent_pfp_dialog_done(GObject* source,
+                                                   GAsyncResult* result,
+                                                   gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    GError* error = nullptr;
+    GFile* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result,
+                                              &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (self != nullptr && file != nullptr) {
+        char* path = g_file_get_path(file);
+        if (path != nullptr) {
+            self->on_agent_pfp_chosen(path);
+            g_free(path);
+        }
+    }
+    if (file != nullptr) {
+        g_object_unref(file);
+    }
+    g_object_unref(source);
+}
+
+void CompanionController::on_agent_pfp_chosen(const std::string& path) {
+    GdkTexture* tex = load_circle_texture(path);
+    if (tex == nullptr) {
+        set_subtitle("Could not load that picture — keeping current one");
+        return;
+    }
+    if (const char* state = g_get_user_state_dir();
+        state != nullptr && state[0] != '\0') {
+        const std::string dir = std::string(state) + "/realmheart/companion";
+        g_mkdir_with_parents(dir.c_str(), 0700);
+        std::ofstream out(dir + "/agent-avatar.path");
+        if (out) {
+            out << path << "\n";
+        }
+    }
+    if (agent_avatar_tex_ != nullptr) {
+        g_object_unref(agent_avatar_tex_);
+    }
+    agent_avatar_tex_ = tex;
+    for (GtkWidget* pic : agent_pictures_) {
+        gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
+    }
+    set_subtitle("Agent picture updated");
+}
+
+void CompanionController::scroll_transcript_bottom() {
+    if (scrolled_ != nullptr) {
+        GtkAdjustment* adjustment =
+            gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled_));
+        gtk_adjustment_set_value(adjustment, gtk_adjustment_get_upper(adjustment));
+    }
+}
+
+void CompanionController::clear_transcript_rows() {
+    stream_label_ = nullptr;
+    stream_row_open_ = false;
+    agent_pictures_.clear();
+    if (transcript_box_ == nullptr) {
+        return;
+    }
+    GtkWidget* child = gtk_widget_get_first_child(transcript_box_);
+    while (child != nullptr) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(GTK_BOX(transcript_box_), child);
+        child = next;
+    }
+}
+
+GtkWidget* CompanionController::make_avatar_widget(bool agent) {
+    GdkTexture* tex = agent ? agent_avatar_tex_ : user_avatar_tex_;
+    GtkWidget* inner = nullptr;
+    if (tex != nullptr) {
+        GtkWidget* pic = GTK_WIDGET(gtk_picture_new_for_paintable(GDK_PAINTABLE(tex)));
+        gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
+        gtk_widget_set_size_request(pic, 30, 30);
+        gtk_widget_set_valign(pic, GTK_ALIGN_START);
+        gtk_widget_add_css_class(pic, agent ? "realmheart-companion-pfp-agent"
+                                            : "realmheart-companion-pfp-user");
+        inner = pic;
+        if (agent) {
+            agent_pictures_.push_back(pic);
+        }
+    } else {
+        auto* label = gtk_label_new(agent ? "◆" : "Y");
+        gtk_widget_add_css_class(label, agent ? "realmheart-companion-pfp-agent"
+                                              : "realmheart-companion-pfp-user");
+        gtk_widget_set_size_request(label, 30, 30);
+        gtk_widget_set_valign(label, GTK_ALIGN_START);
+        inner = label;
+    }
+    if (!agent) {
+        return inner;
+    }
+    // Agent picture is clickable (change it): flat button wrapper.
+    auto* btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "realmheart-companion-pfp-btn");
+    gtk_widget_set_tooltip_text(btn, "Agent picture — click to change");
+    gtk_widget_set_valign(btn, GTK_ALIGN_START);
+    gtk_button_set_child(GTK_BUTTON(btn), inner);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_agent_pfp_clicked), this);
+    return btn;
+}
+
+void CompanionController::append_transcript_row(const std::string& text,
+                                                bool from_user,
+                                                GtkWidget** label_out) {
+    if (transcript_box_ == nullptr) {
+        return;
+    }
+    if (text.empty() && label_out == nullptr) {
+        return;
+    }
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    auto* body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(body, TRUE);
+    auto* who = gtk_label_new(from_user ? "You" : "Companion");
+    gtk_widget_add_css_class(who, from_user ? "realmheart-companion-row-who-user"
+                                             : "realmheart-companion-row-who-agent");
+    gtk_label_set_xalign(GTK_LABEL(who), from_user ? 1.0f : 0.0f);
+    auto* body_label = gtk_label_new(text.c_str());
+    gtk_label_set_wrap(GTK_LABEL(body_label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(body_label), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_xalign(GTK_LABEL(body_label), from_user ? 1.0f : 0.0f);
+    gtk_label_set_yalign(GTK_LABEL(body_label), 0.0f);
+    gtk_widget_add_css_class(body_label, from_user
+                                             ? "realmheart-companion-row-user"
+                                             : "realmheart-companion-row-agent");
+    if (from_user) {
+        gtk_widget_set_halign(body_label, GTK_ALIGN_END);
+    }
+    gtk_box_append(GTK_BOX(body), who);
+    gtk_box_append(GTK_BOX(body), body_label);
+    GtkWidget* avatar = make_avatar_widget(!from_user);
+    if (from_user) {
+        gtk_box_append(GTK_BOX(row), body);
+        gtk_box_append(GTK_BOX(row), avatar);
+    } else {
+        gtk_box_append(GTK_BOX(row), avatar);
+        gtk_box_append(GTK_BOX(row), body);
+    }
+    gtk_box_append(GTK_BOX(transcript_box_), row);
+    if (label_out != nullptr) {
+        *label_out = body_label;
+    }
+}
+
+void CompanionController::ensure_stream_row() {
+    if (stream_row_open_) {
+        return;
+    }
+    if (!transcript_text_.empty() && transcript_text_.back() != '\n') {
+        transcript_text_ += "\n";
+    }
+    stream_reply_start_ = transcript_text_.size();
+    stream_label_ = nullptr;
+    append_transcript_row("", false, &stream_label_);
+    stream_row_open_ = stream_label_ != nullptr;
+}
+
+void CompanionController::close_stream_row() {
+    if (stream_label_ != nullptr && stream_row_open_) {
+        const std::string text =
+            transcript_text_.substr(std::min(stream_reply_start_,
+                                              transcript_text_.size()));
+        gtk_label_set_text(GTK_LABEL(stream_label_), text.c_str());
+    }
+    stream_label_ = nullptr;
+    stream_row_open_ = false;
+}
+
 void CompanionController::append_transcript(const std::string& text, bool from_user) {
     ++transcript_generation_;
+    close_stream_row();
     if (!transcript_text_.empty() && transcript_text_.back() != '\n') {
         transcript_text_ += "\n";
     }
@@ -1439,13 +1757,8 @@ void CompanionController::append_transcript(const std::string& text, bool from_u
     }
     transcript_text_ += text;
     transcript_text_ += "\n";
-    if (transcript_label_ != nullptr) {
-        gtk_label_set_text(GTK_LABEL(transcript_label_), transcript_text_.c_str());
-    }
-    if (scrolled_ != nullptr) {
-        GtkAdjustment* adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled_));
-        gtk_adjustment_set_value(adjustment, gtk_adjustment_get_upper(adjustment));
-    }
+    append_transcript_row(text, from_user);
+    scroll_transcript_bottom();
 }
 
 void CompanionController::present_inbox_card(const std::string& notice_id, const std::string& summary) {
@@ -4456,9 +4769,7 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
             self->transcript_generation_ == heap->transcript_generation;
         if (!rows->empty() && (generation_unchanged || self->transcript_text_.empty())) {
             self->transcript_text_.clear();
-            if (self->transcript_label_ != nullptr) {
-                gtk_label_set_text(GTK_LABEL(self->transcript_label_), "");
-            }
+            self->clear_transcript_rows();
             ++self->transcript_generation_;
             for (const auto& [text, from_user] : *rows) {
                 self->append_transcript(text, from_user);
@@ -4474,9 +4785,7 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
             self->transcript_text_.clear();
             self->inflight_reply_buffer_.clear();
             self->inflight_buffering_ = false;
-            if (self->transcript_label_ != nullptr) {
-                gtk_label_set_text(GTK_LABEL(self->transcript_label_), "");
-            }
+            self->clear_transcript_rows();
             self->append_transcript("— new session —", false);
         }
     }
@@ -4626,6 +4935,7 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             last_reply_wall_ms_ = g_get_real_time() / 1000; // H11 anchor
             current_turn_hidden_ = event.hidden;
             flush_inflight_reply();
+            close_stream_row();
             inflight_token_.clear();
             // M-04: honour compressions carried on the completion itself
             // when present (worker also re-reads session.stats on settle).
