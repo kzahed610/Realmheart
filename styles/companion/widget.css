@@ -288,7 +288,8 @@
   transition: color 150ms ease-in-out, background-color 150ms ease-in-out, border-color 150ms ease-in-out;
 }
 .realmheart-companion-send:hover {
-  color: @rh_text;
+  color: @rh_taskbar_gold;
+  border-color: @rh_taskbar_gold;
 }
 .realmheart-companion-send.morph-send {
   background-color: @rh_taskbar_gold;

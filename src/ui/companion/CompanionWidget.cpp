@@ -108,7 +108,7 @@ const char* kMorphMicSvg =
     "</svg>";
 const char* kMorphSendSvg =
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
-    "<path fill='#20180a' d='M2 21l21-9L2 3v7l15 2-15 2z'/>"
+    "<path fill='#20180a' transform='translate(1.3,0)' d='M2 21l21-9L2 3v7l15 2-15 2z'/>"
     "</svg>";
 
 void append_silhouette_path(cairo_t* cr, int width, int height, double docked) {
@@ -912,6 +912,15 @@ void CompanionController::build_window() {
     // Morph button: circular SVG mic while empty, gold circular send
     // plane with text (owner review 12-13f).
     morph_speak_pixbuf_ = make_svg_pixbuf(kMorphMicSvg, 22);
+    {
+        std::string gold_svg = kMorphMicSvg;
+        const std::string muted = "#b3a794";
+        for (std::size_t pos = gold_svg.find(muted); pos != std::string::npos;
+             pos = gold_svg.find(muted, pos + 7)) {
+            gold_svg.replace(pos, muted.size(), "#ffd66b");
+        }
+        morph_speak_gold_pixbuf_ = make_svg_pixbuf(gold_svg.c_str(), 22);
+    }
     morph_send_pixbuf_ = make_svg_pixbuf(kMorphSendSvg, 22);
     auto* send_button = gtk_button_new();
     send_button_ = send_button;
@@ -927,6 +936,12 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(send_button, "realmheart-companion-send");
     gtk_widget_set_tooltip_text(send_button, "Speak (manual voice)");
     gtk_widget_set_sensitive(send_button, FALSE); // L-03 (see above)
+    {
+        auto* hover = gtk_event_controller_motion_new();
+        g_signal_connect(hover, "enter", G_CALLBACK(on_morph_hover_enter), this);
+        g_signal_connect(hover, "leave", G_CALLBACK(on_morph_hover_leave), this);
+        gtk_widget_add_controller(send_button, hover);
+    }
     g_signal_connect(send_button, "clicked", G_CALLBACK(on_send_clicked), this);
     gtk_box_append(GTK_BOX(input_row), entry_);
     gtk_box_append(GTK_BOX(input_row), send_button);
@@ -4777,6 +4792,31 @@ void CompanionController::on_entry_changed(GtkEditable* editable, gpointer data)
     }
     gtk_widget_set_tooltip_text(self->send_button_,
                                 has_text ? "Send" : "Speak (manual voice)");
+}
+
+void CompanionController::on_morph_hover_enter(GtkEventControllerMotion* /*motion*/,
+                                                 double /*x*/, double /*y*/,
+                                                 gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->send_button_ == nullptr ||
+        gtk_widget_has_css_class(self->send_button_, "morph-send") ||
+        self->morph_speak_gold_pixbuf_ == nullptr) {
+        return; // gold hover glyph is for the speak state only
+    }
+    gtk_button_set_child(GTK_BUTTON(self->send_button_),
+                         morph_image_from_pixbuf(self->morph_speak_gold_pixbuf_));
+}
+
+void CompanionController::on_morph_hover_leave(GtkEventControllerMotion* /*motion*/,
+                                               gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->send_button_ == nullptr ||
+        gtk_widget_has_css_class(self->send_button_, "morph-send") ||
+        self->morph_speak_pixbuf_ == nullptr) {
+        return;
+    }
+    gtk_button_set_child(GTK_BUTTON(self->send_button_),
+                         morph_image_from_pixbuf(self->morph_speak_pixbuf_));
 }
 
 void CompanionController::on_mark_right_clicked(GtkGestureClick* /*gesture*/,
