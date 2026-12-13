@@ -239,6 +239,13 @@ private:
     GtkWidget* cards_badge_ = nullptr;
     GtkWidget* reminders_dot_ = nullptr;
     std::string rail_view_ = "chat";
+    GtkWidget* view_stack_ = nullptr;
+    GtkWidget* cards_list_box_ = nullptr;
+    GtkWidget* reminders_list_box_ = nullptr;
+    void refresh_cards_view();
+    void refresh_reminders_view();
+    void update_rail_badges();
+    [[nodiscard]] std::string proactivity_root() const;
     int compactions_seen_ = 0; // readouts CTX segment
     GtkWidget* overlay_ = nullptr;
     GtkWidget* input_row_ = nullptr;

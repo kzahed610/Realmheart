@@ -702,6 +702,33 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(gold_rule, "realmheart-companion-rule");
     gtk_box_append(GTK_BOX(content), gold_rule);
 
+    // Rail views (hybrid): chat page holds the conversation chrome;
+    // cards/reminders/settings swap in via the rail.
+    view_stack_ = gtk_stack_new();
+    gtk_widget_set_vexpand(view_stack_, TRUE);
+    gtk_stack_set_transition_type(GTK_STACK(view_stack_),
+                                  GTK_STACK_TRANSITION_TYPE_NONE);
+    gtk_box_append(GTK_BOX(content), view_stack_);
+    auto* chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_vexpand(chat_page, TRUE);
+    gtk_stack_add_named(GTK_STACK(view_stack_), chat_page, "chat");
+    const auto make_list_page = [&](const char* name, GtkWidget** box_out) {
+        auto* scroll = gtk_scrolled_window_new();
+        gtk_widget_set_vexpand(scroll, TRUE);
+        auto* list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_set_valign(list_box, GTK_ALIGN_START);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list_box);
+        gtk_stack_add_named(GTK_STACK(view_stack_), scroll, name);
+        *box_out = list_box;
+    };
+    make_list_page("cards", &cards_list_box_);
+    make_list_page("reminders", &reminders_list_box_);
+    auto* settings_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    auto* settings_stub = gtk_label_new("Settings — landing next pass.");
+    gtk_widget_add_css_class(settings_stub, "realmheart-companion-empty-note");
+    gtk_box_append(GTK_BOX(settings_page), settings_stub);
+    gtk_stack_add_named(GTK_STACK(view_stack_), settings_page, "settings");
+
     scrolled_ = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scrolled_, TRUE);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scrolled_), 190);
@@ -709,18 +736,18 @@ void CompanionController::build_window() {
     gtk_widget_set_valign(transcript_box_, GTK_ALIGN_START);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_box_);
     load_avatars();
-    gtk_box_append(GTK_BOX(content), scrolled_);
+    gtk_box_append(GTK_BOX(chat_page), scrolled_);
 
     inbox_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(inbox_box_, "realmheart-companion-inbox");
     gtk_widget_set_visible(inbox_box_, FALSE);
-    gtk_box_append(GTK_BOX(content), inbox_box_);
+    gtk_box_append(GTK_BOX(chat_page), inbox_box_);
 
     subtitle_label_ = gtk_label_new("");
     gtk_widget_add_css_class(subtitle_label_, "realmheart-companion-subtitle");
     gtk_label_set_xalign(GTK_LABEL(subtitle_label_), 0.0f);
     gtk_widget_set_size_request(subtitle_label_, -1, 18);
-    gtk_box_append(GTK_BOX(content), subtitle_label_);
+    gtk_box_append(GTK_BOX(chat_page), subtitle_label_);
 
     auto* input_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     input_row_ = input_row;
@@ -762,7 +789,7 @@ void CompanionController::build_window() {
     gtk_box_append(GTK_BOX(input_row), send_button);
     attachment_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_visible(attachment_box_, FALSE);
-    gtk_box_append(GTK_BOX(content), attachment_box_);
+    gtk_box_append(GTK_BOX(chat_page), attachment_box_);
     // Renewal banner (hybrid): full-width gold row above the entry;
     // visibility follows the L-02 recommendation latch.
     renewal_banner_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -778,8 +805,8 @@ void CompanionController::build_window() {
     g_signal_connect(renewal_button_, "clicked", G_CALLBACK(on_new_session_clicked), this);
     gtk_box_append(GTK_BOX(renewal_banner_), renewal_button_);
     gtk_widget_set_visible(renewal_banner_, FALSE);
-    gtk_box_append(GTK_BOX(content), renewal_banner_);
-    gtk_box_append(GTK_BOX(content), input_row);
+    gtk_box_append(GTK_BOX(chat_page), renewal_banner_);
+    gtk_box_append(GTK_BOX(chat_page), input_row);
 
     // footer_row_ kept (empty): set_voice_strip toggles it; the rail
     // and entry absorbed its buttons. No session SWITCH control by
@@ -788,9 +815,15 @@ void CompanionController::build_window() {
     auto* footer_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     footer_row_ = footer_row;
     gtk_widget_set_visible(footer_row_, FALSE);
-    gtk_box_append(GTK_BOX(content), footer_row);
+    gtk_box_append(GTK_BOX(chat_page), footer_row);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), shell);
+    // Dev/screenshot hook: REALMHEART_COMPANION_RAIL_VIEW=cards|reminders|settings
+    // selects the initial rail view (also handy for support screenshots).
+    if (const char* env_view = g_getenv("REALMHEART_COMPANION_RAIL_VIEW");
+        env_view != nullptr && env_view[0] != '\0') {
+        select_rail_view(env_view);
+    }
     {
         auto* strip_gesture = gtk_gesture_click_new();
         gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(strip_gesture), GDK_BUTTON_PRIMARY);
@@ -1024,6 +1057,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     voice_expanded_ = false;
                 }
                 set_revealed(true);
+                update_rail_badges();
                 break;
             case EffectKind::HideWidget:
                 // M-05: a core-driven hide invalidates any in-flight
@@ -3256,6 +3290,9 @@ void CompanionController::set_voice_strip(bool strip) {
         return;
     }
     voice_strip_ = strip;
+    if (strip && rail_view_ != "chat") {
+        select_rail_view("chat"); // voice exchange lives in chat view
+    }
     if (scrolled_ != nullptr) {
         gtk_widget_set_visible(scrolled_, !strip);
     }
@@ -4585,13 +4622,246 @@ void CompanionController::select_rail_view(const std::string& view) {
             gtk_widget_remove_css_class(btn, "rail-active");
         }
     }
-    // P3/P4 replace these stubs with real views (stack switching).
+    if (view_stack_ != nullptr) {
+        gtk_stack_set_visible_child_name(GTK_STACK(view_stack_), view.c_str());
+    }
     if (view == "cards") {
-        set_subtitle("Cards — scheduled job output (rail views landing)");
+        refresh_cards_view();
     } else if (view == "reminders") {
-        set_subtitle("Reminders — missed list (rail views landing)");
-    } else if (view == "settings") {
-        set_subtitle("Settings (rail views landing)");
+        refresh_reminders_view();
+    }
+    update_rail_badges();
+}
+
+std::string CompanionController::proactivity_root() const {
+    const char* cfg = g_get_user_config_dir();
+    const std::string base = (cfg != nullptr && cfg[0] != '\0')
+                                 ? cfg
+                                 : std::string(g_get_home_dir()) + "/.config";
+    return base + "/realmheart/proactivity";
+}
+
+namespace {
+
+void clear_box_children(GtkWidget* box) {
+    if (box == nullptr) {
+        return;
+    }
+    GtkWidget* child = gtk_widget_get_first_child(box);
+    while (child != nullptr) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(GTK_BOX(box), child);
+        child = next;
+    }
+}
+
+std::vector<services::companion::JsonValue> read_jsonl_tail(
+    const std::string& path, std::size_t keep) {
+    using services::companion::JsonValue;
+    std::vector<JsonValue> out;
+    std::ifstream in(path);
+    if (!in) {
+        return out;
+    }
+    std::deque<JsonValue> recent;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        if (auto parsed = JsonValue::parse(line);
+            parsed.has_value() && parsed->is_object()) {
+            recent.push_back(std::move(*parsed));
+            while (recent.size() > keep) {
+                recent.pop_front();
+            }
+        }
+    }
+    out.assign(recent.begin(), recent.end());
+    return out;
+}
+
+std::string json_str_field(const services::companion::JsonValue& obj,
+                           const char* key) {
+    const auto* v = obj.find(key);
+    return v != nullptr ? v->as_string("") : std::string{};
+}
+
+long long json_int_field(const services::companion::JsonValue& obj,
+                         const char* key, long long fallback = 0) {
+    const auto* v = obj.find(key);
+    return v != nullptr ? v->as_int(fallback) : fallback;
+}
+
+struct ReminderRow {
+    long long due_ts = 0;
+    long long created_ts = 0;
+    std::string title;
+    std::string completion; // "" = pending
+};
+
+std::vector<ReminderRow> parse_reminders(const std::string& path) {
+    using services::companion::JsonValue;
+    std::vector<ReminderRow> rows;
+    std::ifstream in(path);
+    if (!in) {
+        return rows;
+    }
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    auto parsed = JsonValue::parse(text);
+    if (!parsed.has_value() || !parsed->is_array()) {
+        return rows;
+    }
+    for (const JsonValue& item : *parsed->as_array()) {
+        if (!item.is_object()) {
+            continue;
+        }
+        ReminderRow row;
+        row.due_ts = json_int_field(item, "due_ts");
+        row.created_ts = json_int_field(item, "created_ts");
+        row.title = json_str_field(item, "title");
+        const JsonValue* completion = item.find("completion");
+        row.completion = completion != nullptr ? completion->as_string("") : "";
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+bool reminder_pending(const ReminderRow& row) {
+    std::string c = row.completion;
+    for (char& ch : c) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return c.empty() || c == "none" || c == "null" || c == "pending";
+}
+
+} // namespace
+
+void CompanionController::refresh_cards_view() {
+    if (cards_list_box_ == nullptr) {
+        return;
+    }
+    clear_box_children(cards_list_box_);
+    auto entries = read_jsonl_tail(proactivity_root() + "/state/reports.jsonl", 30);
+    if (entries.empty()) {
+        auto* empty = gtk_label_new(
+            "No job output yet — cards appear here when scheduled jobs report.");
+        gtk_widget_add_css_class(empty, "realmheart-companion-empty-note");
+        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
+        gtk_box_append(GTK_BOX(cards_list_box_), empty);
+        return;
+    }
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+        std::string meta = format_wall_local(json_int_field(*it, "ts") * 1000LL,
+                                             "%d %b %H:%M");
+        const std::string kind = json_str_field(*it, "kind");
+        if (!kind.empty()) {
+            meta += " · " + kind;
+        }
+        auto* meta_label = gtk_label_new(meta.c_str());
+        gtk_widget_add_css_class(meta_label, "realmheart-companion-list-time");
+        gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
+        auto* title = gtk_label_new(json_str_field(*it, "title").c_str());
+        gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_widget_add_css_class(title, "realmheart-companion-list-title");
+        gtk_box_append(GTK_BOX(row), meta_label);
+        gtk_box_append(GTK_BOX(row), title);
+        const std::string detail = json_str_field(*it, "detail");
+        if (!detail.empty()) {
+            auto* detail_label = gtk_label_new(detail.c_str());
+            gtk_label_set_wrap(GTK_LABEL(detail_label), TRUE);
+            gtk_label_set_wrap_mode(GTK_LABEL(detail_label),
+                                    PANGO_WRAP_WORD_CHAR);
+            gtk_label_set_xalign(GTK_LABEL(detail_label), 0.0f);
+            gtk_widget_add_css_class(detail_label,
+                                     "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(row), detail_label);
+        }
+        gtk_box_append(GTK_BOX(cards_list_box_), row);
+    }
+}
+
+void CompanionController::refresh_reminders_view() {
+    if (reminders_list_box_ == nullptr) {
+        return;
+    }
+    clear_box_children(reminders_list_box_);
+    auto rows = parse_reminders(proactivity_root() + "/state/reminders.json");
+    if (rows.empty()) {
+        auto* empty = gtk_label_new("No reminders yet.");
+        gtk_widget_add_css_class(empty, "realmheart-companion-empty-note");
+        gtk_box_append(GTK_BOX(reminders_list_box_), empty);
+        return;
+    }
+    std::sort(rows.begin(), rows.end(), [](const ReminderRow& a,
+                                            const ReminderRow& b) {
+        return a.due_ts > b.due_ts;
+    });
+    const long long now_s = g_get_real_time() / 1000000;
+    for (const ReminderRow& entry : rows) {
+        const bool pending = reminder_pending(entry);
+        const bool overdue = pending && entry.due_ts > 0 && entry.due_ts < now_s;
+        auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+        std::string meta;
+        if (overdue) {
+            meta = "MISSED · due " +
+                   format_wall_local(entry.due_ts * 1000LL, "%d %b %H:%M");
+        } else if (entry.due_ts > 0) {
+            meta = "due " + format_wall_local(entry.due_ts * 1000LL, "%d %b %H:%M");
+        } else {
+            meta = "no due time";
+        }
+        auto* meta_label = gtk_label_new(meta.c_str());
+        gtk_widget_add_css_class(meta_label, overdue
+                                                 ? "realmheart-companion-list-missed"
+                                                 : "realmheart-companion-list-time");
+        gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
+        auto* title = gtk_label_new(entry.title.c_str());
+        gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_widget_add_css_class(title, "realmheart-companion-list-title");
+        auto* state_label = gtk_label_new(
+            pending ? (overdue ? "missed" : "pending") : entry.completion.c_str());
+        gtk_widget_add_css_class(state_label, "realmheart-companion-list-detail");
+        gtk_label_set_xalign(GTK_LABEL(state_label), 0.0f);
+        gtk_box_append(GTK_BOX(row), meta_label);
+        gtk_box_append(GTK_BOX(row), title);
+        gtk_box_append(GTK_BOX(row), state_label);
+        gtk_box_append(GTK_BOX(reminders_list_box_), row);
+    }
+}
+
+void CompanionController::update_rail_badges() {
+    const long long now_s = g_get_real_time() / 1000000;
+    int recent = 0;
+    for (const auto& entry :
+         read_jsonl_tail(proactivity_root() + "/state/reports.jsonl", 200)) {
+        if (json_int_field(entry, "ts") >= now_s - 86400) {
+            ++recent;
+        }
+    }
+    if (cards_badge_ != nullptr) {
+        gtk_label_set_text(GTK_LABEL(cards_badge_),
+                           recent > 99 ? "99+" : std::to_string(recent).c_str());
+        gtk_widget_set_visible(cards_badge_, recent > 0);
+    }
+    int overdue = 0;
+    for (const ReminderRow& entry :
+         parse_reminders(proactivity_root() + "/state/reminders.json")) {
+        if (reminder_pending(entry) && entry.due_ts > 0 &&
+            entry.due_ts < now_s) {
+            ++overdue;
+        }
+    }
+    if (reminders_dot_ != nullptr) {
+        gtk_widget_set_visible(reminders_dot_, overdue > 0);
     }
 }
 
