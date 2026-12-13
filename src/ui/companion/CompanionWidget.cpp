@@ -28,7 +28,7 @@ namespace realmheart::ui::companion {
 namespace {
 
 constexpr double kQuarterEllipseKappa = 0.5522847498307936;
-constexpr double kFreeCornerRadius = 18.0;
+constexpr double kFreeCornerRadius = 26.0;
 constexpr double kDockedInset = 56.0;
 constexpr double kDockedDepth = 68.0;
 
@@ -57,15 +57,21 @@ void append_silhouette_path(cairo_t* cr, int width, int height, double docked) {
     const SilhouetteParams p = silhouette_params(docked);
     const double k = kQuarterEllipseKappa;
 
-    cairo_move_to(cr, p.inset, 0.0);
-    cairo_line_to(cr, w - p.inset, 0.0);
-    cairo_curve_to(cr, w - p.inset + k * p.inset, 0.0, w, p.depth - k * p.depth, w, p.depth);
-    cairo_line_to(cr, w, h - r);
-    cairo_arc(cr, w - r, h - r, r, 0.0, G_PI_2);
-    cairo_line_to(cr, r, h);
-    cairo_arc(cr, r, h - r, r, G_PI_2, G_PI);
-    cairo_line_to(cr, 0.0, p.depth);
-    cairo_curve_to(cr, 0.0, p.depth - k * p.depth, p.inset - k * p.inset, 0.0, p.inset, 0.0);
+    // Flipped 2026-12-13 (owner visual review): shoulders flare
+    // OUTWARD to the screen-edge corners (quarter ellipses bulging
+    // toward (0,0)/(w,0)), body sides inset below depth. At docked=0
+    // inset=depth=r so this degenerates to a plain border-radius rect.
+    cairo_move_to(cr, 0.0, 0.0);
+    cairo_line_to(cr, w, 0.0);
+    cairo_curve_to(cr, w, k * p.depth, w - p.inset + k * p.inset, p.depth,
+                   w - p.inset, p.depth);
+    cairo_line_to(cr, w - p.inset, h - r);
+    cairo_arc(cr, w - p.inset - r, h - r, r, 0.0, G_PI_2);
+    cairo_line_to(cr, p.inset + r, h);
+    cairo_arc(cr, p.inset + r, h - r, r, G_PI_2, G_PI);
+    cairo_line_to(cr, p.inset, p.depth);
+    cairo_curve_to(cr, p.inset - k * p.inset, p.depth, 0.0, k * p.depth,
+                   0.0, 0.0);
     cairo_close_path(cr);
 }
 
@@ -76,14 +82,16 @@ void append_contour_path(cairo_t* cr, int width, int height, double docked) {
     const SilhouetteParams p = silhouette_params(docked);
     const double k = kQuarterEllipseKappa;
 
-    cairo_move_to(cr, p.inset, 0.0);
-    cairo_curve_to(cr, p.inset - k * p.inset, 0.0, 0.0, p.depth - k * p.depth, 0.0, p.depth);
-    cairo_line_to(cr, 0.0, h - r);
-    cairo_arc_negative(cr, r, h - r, r, G_PI, G_PI_2);
-    cairo_line_to(cr, w - r, h);
-    cairo_arc_negative(cr, w - r, h - r, r, G_PI_2, 0.0);
-    cairo_line_to(cr, w, p.depth);
-    cairo_curve_to(cr, w, p.depth - k * p.depth, w - p.inset + k * p.inset, 0.0, w - p.inset, 0.0);
+    cairo_move_to(cr, 0.0, 0.0);
+    cairo_curve_to(cr, 0.0, k * p.depth, p.inset - k * p.inset, p.depth,
+                   p.inset, p.depth);
+    cairo_line_to(cr, p.inset, h - r);
+    cairo_arc_negative(cr, p.inset + r, h - r, r, G_PI, G_PI_2);
+    cairo_line_to(cr, w - p.inset - r, h);
+    cairo_arc_negative(cr, w - p.inset - r, h - r, r, G_PI_2, 0.0);
+    cairo_line_to(cr, w - p.inset, p.depth);
+    cairo_curve_to(cr, w - p.inset + k * p.inset, p.depth, w, k * p.depth,
+                   w, 0.0);
 }
 
 void draw_backdrop_fill(GtkDrawingArea* area, cairo_t* cr, int width, int height, gpointer data) {
@@ -577,12 +585,12 @@ void CompanionController::build_window() {
     spec.exclusive_zone = 0;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
-    gtk_window_set_default_size(GTK_WINDOW(window_), 560, 360);
+    gtk_window_set_default_size(GTK_WINDOW(window_), 640, 360);
     // Minimum size enforcement: content natural height dropped below
     // 360 once scrolled propagate-natural went off (hybrid stack);
     // without this the layer surface shrinks to content and the
     // chat chrome collapses out of the frame.
-    gtk_widget_set_size_request(window_, 560, 360);
+    gtk_widget_set_size_request(window_, 640, 360);
     // Centre the fixed-width surface: double-anchoring would stretch it, and
     // a size-requested window sits at the left margin — so compute the
     // margin from the resolved monitor once realized.
@@ -591,7 +599,7 @@ void CompanionController::build_window() {
                          if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
                              GdkRectangle geometry{};
                              gdk_monitor_get_geometry(monitor, &geometry);
-                             const int margin = std::max(0, (geometry.width - 560) / 2);
+                             const int margin = std::max(0, (geometry.width - 640) / 2);
                              gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
                                                   static_cast<guint>(margin));
                          }
@@ -600,7 +608,7 @@ void CompanionController::build_window() {
 
     auto* overlay = gtk_overlay_new();
     overlay_ = overlay;
-    gtk_widget_set_size_request(overlay, 560, 360);
+    gtk_widget_set_size_request(overlay, 640, 360);
     gtk_widget_set_halign(overlay, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(overlay, GTK_ALIGN_START);
 
@@ -621,8 +629,11 @@ void CompanionController::build_window() {
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), backdrop_contour_);
 
     auto* shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_margin_start(shell, 12);
-    gtk_widget_set_margin_end(shell, 24);
+    // Shell content sits inside the silhouette body: docked body
+    // sides are inset kDockedInset (56) from the window edges, so
+    // margins must clear that or the rail/entry overflow the fill.
+    gtk_widget_set_margin_start(shell, 64);
+    gtk_widget_set_margin_end(shell, 64);
     gtk_widget_set_margin_top(shell, 20);
     gtk_widget_set_margin_bottom(shell, 16);
 
@@ -896,7 +907,7 @@ void CompanionController::build_window() {
     reveal_ = realmheart_vertical_reveal_clip_new(overlay, 480, 340, 18);
     // The reveal clip allocates its child at full allocation, ignoring the
     // child's halign/size-request — centre the clip itself in a plain box so
-    // the widget gets its natural 560px width in the middle of the surface.
+    // the widget gets its natural 640px width in the middle of the surface.
     gtk_widget_set_halign(reveal_, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(reveal_, FALSE);
     auto* centering = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -2273,7 +2284,7 @@ void CompanionController::begin_manual_capture() {
     // CursorEvader. Tracking exists only while selecting.
     {
         const auto [mon_w, mon_h] = monitor_geometry_size();
-        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 560;
+        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 640;
         const int widget_h = gtk_widget_get_height(window_) > 0 ? gtk_widget_get_height(window_) : 360;
         evade_screen_width_ = mon_w;
         evade_screen_height_ = mon_h;
@@ -3377,11 +3388,11 @@ void CompanionController::set_voice_strip(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, 560, strip ? 96 : 360);
+        gtk_widget_set_size_request(overlay_, 640, strip ? 96 : 360);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), 560, strip ? 96 : 360);
-        gtk_widget_set_size_request(window_, 560, strip ? 96 : 360);
+        gtk_window_set_default_size(GTK_WINDOW(window_), 640, strip ? 96 : 360);
+        gtk_widget_set_size_request(window_, 640, strip ? 96 : 360);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
@@ -4441,7 +4452,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             const auto [mon_w, mon_h] = monitor_geometry_size();
             const int win_w = gtk_widget_get_width(window_) > 0
                                   ? gtk_widget_get_width(window_)
-                                  : 560;
+                                  : 640;
             const int win_h = gtk_widget_get_height(window_) > 0
                                   ? gtk_widget_get_height(window_)
                                   : 600;
