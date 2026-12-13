@@ -29,12 +29,12 @@ namespace {
 
 constexpr double kQuarterEllipseKappa = 0.5522847498307936;
 constexpr double kFreeCornerRadius = 26.0;
-constexpr double kDockedInset = 28.0;
-// BarBackdrop cap hooks, rotated (owner review 12-13b): tall narrow
-// sweep — drops 56px from the edge travelling only 28px along it,
-// like stat-pill caps hooking around the bar ends. (56x32 read as
-// bulging domes; do not invert back.)
-constexpr double kDockedDepth = 56.0;
+constexpr double kDockedInset = 44.0;
+// BarBackdrop cap hooks, rotated (owner review 12-13c): tall narrow
+// sweep, strengthened at owner request — drops 84px from the edge
+// travelling 44px along it (ratio ~1.9 kept; wider-than-tall domes
+// read as bulging, do not invert back).
+constexpr double kDockedDepth = 84.0;
 
 struct SilhouetteParams {
     double inset = kFreeCornerRadius; // horizontal inset of the flare at the top edge
@@ -591,12 +591,12 @@ void CompanionController::build_window() {
     spec.exclusive_zone = 0;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
-    gtk_window_set_default_size(GTK_WINDOW(window_), 700, 360);
+    gtk_window_set_default_size(GTK_WINDOW(window_), 875, 360);
     // Minimum size enforcement: content natural height dropped below
     // 360 once scrolled propagate-natural went off (hybrid stack);
     // without this the layer surface shrinks to content and the
     // chat chrome collapses out of the frame.
-    gtk_widget_set_size_request(window_, 700, 360);
+    gtk_widget_set_size_request(window_, 875, 360);
     // Centre the fixed-width surface: double-anchoring would stretch it, and
     // a size-requested window sits at the left margin — so compute the
     // margin from the resolved monitor once realized.
@@ -605,7 +605,7 @@ void CompanionController::build_window() {
                          if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
                              GdkRectangle geometry{};
                              gdk_monitor_get_geometry(monitor, &geometry);
-                             const int margin = std::max(0, (geometry.width - 700) / 2);
+                             const int margin = std::max(0, (geometry.width - 875) / 2);
                              gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
                                                   static_cast<guint>(margin));
                          }
@@ -614,7 +614,7 @@ void CompanionController::build_window() {
 
     auto* overlay = gtk_overlay_new();
     overlay_ = overlay;
-    gtk_widget_set_size_request(overlay, 700, 360);
+    gtk_widget_set_size_request(overlay, 875, 360);
     gtk_widget_set_halign(overlay, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(overlay, GTK_ALIGN_START);
 
@@ -636,12 +636,12 @@ void CompanionController::build_window() {
 
     auto* shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     // Shell content sits inside the silhouette body: docked body
-    // sides are inset kDockedInset (56) from the window edges, so
+    // sides are inset kDockedInset (44) from the window edges, so
     // margins must clear that or the rail/entry overflow the fill.
-    gtk_widget_set_margin_start(shell, 64);
-    gtk_widget_set_margin_end(shell, 64);
+    gtk_widget_set_margin_start(shell, 52);
+    gtk_widget_set_margin_end(shell, 52);
     gtk_widget_set_margin_top(shell, 20);
-    gtk_widget_set_margin_bottom(shell, 16);
+    gtk_widget_set_margin_bottom(shell, 10);
 
     // Hybrid rail: new-session on top (impossible to miss, rarely
     // clicked), views in the middle, settings anchored bottom.
@@ -913,7 +913,7 @@ void CompanionController::build_window() {
     reveal_ = realmheart_vertical_reveal_clip_new(overlay, 480, 340, 18);
     // The reveal clip allocates its child at full allocation, ignoring the
     // child's halign/size-request — centre the clip itself in a plain box so
-    // the widget gets its natural 700px width in the middle of the surface.
+    // the widget gets its natural 875px width in the middle of the surface.
     gtk_widget_set_halign(reveal_, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(reveal_, FALSE);
     auto* centering = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -2292,7 +2292,7 @@ void CompanionController::begin_manual_capture() {
     // CursorEvader. Tracking exists only while selecting.
     {
         const auto [mon_w, mon_h] = monitor_geometry_size();
-        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 700;
+        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 875;
         const int widget_h = gtk_widget_get_height(window_) > 0 ? gtk_widget_get_height(window_) : 360;
         evade_screen_width_ = mon_w;
         evade_screen_height_ = mon_h;
@@ -3396,11 +3396,11 @@ void CompanionController::set_voice_strip(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, 700, strip ? 96 : 360);
+        gtk_widget_set_size_request(overlay_, 875, strip ? 96 : 360);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), 700, strip ? 96 : 360);
-        gtk_widget_set_size_request(window_, 700, strip ? 96 : 360);
+        gtk_window_set_default_size(GTK_WINDOW(window_), 875, strip ? 96 : 360);
+        gtk_widget_set_size_request(window_, 875, strip ? 96 : 360);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
@@ -4460,7 +4460,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             const auto [mon_w, mon_h] = monitor_geometry_size();
             const int win_w = gtk_widget_get_width(window_) > 0
                                   ? gtk_widget_get_width(window_)
-                                  : 700;
+                                  : 875;
             const int win_h = gtk_widget_get_height(window_) > 0
                                   ? gtk_widget_get_height(window_)
                                   : 600;
