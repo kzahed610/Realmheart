@@ -376,7 +376,12 @@
   border-bottom: 2px solid alpha(@rh_taskbar_gold, 0.55);
   border-bottom-left-radius: 10px;
   padding-left: 10px;
-  padding-bottom: 6px;
+  padding-bottom: 8px;
+  /* Owner review 12-13i: text ends 12px from the chat edge
+     (8 margin + 4 padding) while the gold bottom line runs 4px
+     past the text end, stopping 8px from the edge. */
+  margin-right: 8px;
+  padding-right: 4px;
 }
 .realmheart-companion-row-user {
   color: @rh_text;
