@@ -578,6 +578,11 @@ void CompanionController::build_window() {
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
     gtk_window_set_default_size(GTK_WINDOW(window_), 560, 360);
+    // Minimum size enforcement: content natural height dropped below
+    // 360 once scrolled propagate-natural went off (hybrid stack);
+    // without this the layer surface shrinks to content and the
+    // chat chrome collapses out of the frame.
+    gtk_widget_set_size_request(window_, 560, 360);
     // Centre the fixed-width surface: double-anchoring would stretch it, and
     // a size-requested window sits at the left margin — so compute the
     // margin from the resolved monitor once realized.
@@ -716,6 +721,11 @@ void CompanionController::build_window() {
     const auto make_list_page = [&](const char* name, GtkWidget** box_out) {
         auto* scroll = gtk_scrolled_window_new();
         gtk_widget_set_vexpand(scroll, TRUE);
+        // Natural height stays at min-content: rows inside must not
+        // grow the window past its fixed shell height (chat page had
+        // the same latent issue once rows replaced the single label).
+        gtk_scrolled_window_set_propagate_natural_height(
+            GTK_SCROLLED_WINDOW(scroll), FALSE);
         auto* list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         gtk_widget_set_valign(list_box, GTK_ALIGN_START);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list_box);
@@ -726,7 +736,18 @@ void CompanionController::build_window() {
     make_list_page("reminders", &reminders_list_box_);
     auto* settings_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     settings_page_ = settings_page;
-    gtk_stack_add_named(GTK_STACK(view_stack_), settings_page, "settings");
+    // Settings page needs its own capped viewport: unwrapped, its
+    // minimum height (~450px of rows) becomes the STACK minimum and
+    // GtkBox overflow-clips the whole shell (entry pushed off-window).
+    auto* settings_scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(settings_scroll, TRUE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(settings_scroll), FALSE);
+    gtk_scrolled_window_set_min_content_height(
+        GTK_SCROLLED_WINDOW(settings_scroll), 120);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(settings_scroll),
+                                  settings_page);
+    gtk_stack_add_named(GTK_STACK(view_stack_), settings_scroll, "settings");
     build_settings_page();
 
     // Voice strip row (hybrid A×C): agent picture, pulsing diamond,
@@ -759,6 +780,8 @@ void CompanionController::build_window() {
     scrolled_ = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scrolled_, TRUE);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scrolled_), 190);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(scrolled_), FALSE);
     transcript_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_valign(transcript_box_, GTK_ALIGN_START);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_box_);
@@ -3358,6 +3381,7 @@ void CompanionController::set_voice_strip(bool strip) {
     }
     if (window_ != nullptr) {
         gtk_window_set_default_size(GTK_WINDOW(window_), 560, strip ? 96 : 360);
+        gtk_widget_set_size_request(window_, 560, strip ? 96 : 360);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
