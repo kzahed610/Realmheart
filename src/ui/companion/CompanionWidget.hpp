@@ -181,6 +181,7 @@ private:
                                      double /*x*/, double /*y*/, gpointer data);
     static void on_morph_hover_leave(GtkEventControllerMotion* /*motion*/,
                                      gpointer data);
+    void refresh_morph_icons();
     static void on_mark_right_clicked(GtkGestureClick* gesture, int n_press,
                                       double x, double y, gpointer data);
     void start_manual_voice();
@@ -236,6 +237,11 @@ private:
     GtkWidget* send_button_ = nullptr; // L-03: sensitivity follows gateway reachability
     GdkPixbuf* morph_speak_pixbuf_ = nullptr; // circular SVG mic (empty entry)
     GdkPixbuf* morph_speak_gold_pixbuf_ = nullptr; // gold hover variant
+    GtkWidget* morph_icon_muted_ = nullptr; // speak glyph, idle
+    GtkWidget* morph_icon_gold_ = nullptr; // speak glyph, hovered
+    GtkWidget* morph_icon_send_ = nullptr; // send glyph, has text
+    bool morph_send_state_ = false;
+    bool morph_hovered_ = false;
     GdkPixbuf* morph_send_pixbuf_ = nullptr; // circular SVG send plane (has text)
     GtkWidget* renewal_button_ = nullptr; // L-02: compaction-renewal affordance (hidden until recommended)
     GtkWidget* renewal_banner_ = nullptr; // hybrid: banner row wrapping renewal_button_

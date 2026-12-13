@@ -60,6 +60,8 @@ SilhouetteParams silhouette_params(double docked) {
     GError* error = nullptr;
     auto* loader = gdk_pixbuf_loader_new_with_type("svg", &error);
     if (loader == nullptr) {
+        g_warning("morph-icon: svg loader unavailable: %s",
+                  error != nullptr ? error->message : "unknown");
         if (error != nullptr) {
             g_error_free(error);
         }
@@ -79,6 +81,7 @@ SilhouetteParams silhouette_params(double docked) {
         }
     }
     if (error != nullptr) {
+        g_warning("morph-icon: svg load failed: %s", error->message);
         g_error_free(error);
     }
     g_object_unref(loader);
@@ -924,9 +927,28 @@ void CompanionController::build_window() {
     morph_send_pixbuf_ = make_svg_pixbuf(kMorphSendSvg, 22);
     auto* send_button = gtk_button_new();
     send_button_ = send_button;
-    if (morph_speak_pixbuf_ != nullptr) {
-        gtk_button_set_child(GTK_BUTTON(send_button),
-                             morph_image_from_pixbuf(morph_speak_pixbuf_));
+    {
+        // Three stacked glyphs, visibility-only swaps: replacing the
+        // button child inside motion-enter crashed the shell
+        // (2026-12-13) — never swap children mid-event.
+        auto* overlay = gtk_overlay_new();
+        const auto stack_image = [&](GdkPixbuf* pixbuf, bool primary) -> GtkWidget* {
+            if (pixbuf == nullptr) {
+                return nullptr;
+            }
+            auto* image = morph_image_from_pixbuf(pixbuf);
+            if (primary) {
+                gtk_overlay_set_child(GTK_OVERLAY(overlay), image);
+            } else {
+                gtk_overlay_add_overlay(GTK_OVERLAY(overlay), image);
+                gtk_widget_set_visible(image, FALSE);
+            }
+            return image;
+        };
+        morph_icon_muted_ = stack_image(morph_speak_pixbuf_, true);
+        morph_icon_gold_ = stack_image(morph_speak_gold_pixbuf_, false);
+        morph_icon_send_ = stack_image(morph_send_pixbuf_, false);
+        gtk_button_set_child(GTK_BUTTON(send_button), overlay);
     }
     gtk_widget_set_size_request(send_button, 36, 36);
     // Center-valign is what keeps it CIRCULAR: default fill stretches
@@ -4776,15 +4798,8 @@ void CompanionController::on_entry_changed(GtkEditable* editable, gpointer data)
     const char* raw = gtk_editable_get_text(editable);
     const std::string text = raw != nullptr ? raw : "";
     const bool has_text = text.find_first_not_of(" \t\r\n") != std::string::npos;
-    const bool was_send = gtk_widget_has_css_class(self->send_button_, "morph-send");
-    if (has_text != was_send) {
-        GdkPixbuf* pixbuf = has_text ? self->morph_send_pixbuf_
-                                     : self->morph_speak_pixbuf_;
-        if (pixbuf != nullptr) {
-            gtk_button_set_child(GTK_BUTTON(self->send_button_),
-                                 morph_image_from_pixbuf(pixbuf));
-        }
-    }
+    self->morph_send_state_ = has_text;
+    self->refresh_morph_icons();
     if (has_text) {
         gtk_widget_add_css_class(self->send_button_, "morph-send");
     } else {
@@ -4794,29 +4809,37 @@ void CompanionController::on_entry_changed(GtkEditable* editable, gpointer data)
                                 has_text ? "Send" : "Speak (manual voice)");
 }
 
+void CompanionController::refresh_morph_icons() {
+    if (morph_icon_muted_ == nullptr || morph_icon_gold_ == nullptr ||
+        morph_icon_send_ == nullptr) {
+        return;
+    }
+    gtk_widget_set_visible(morph_icon_send_, morph_send_state_);
+    gtk_widget_set_visible(morph_icon_gold_,
+                           !morph_send_state_ && morph_hovered_);
+    gtk_widget_set_visible(morph_icon_muted_,
+                           !morph_send_state_ && !morph_hovered_);
+}
+
 void CompanionController::on_morph_hover_enter(GtkEventControllerMotion* /*motion*/,
                                                  double /*x*/, double /*y*/,
                                                  gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
-    if (self == nullptr || self->send_button_ == nullptr ||
-        gtk_widget_has_css_class(self->send_button_, "morph-send") ||
-        self->morph_speak_gold_pixbuf_ == nullptr) {
-        return; // gold hover glyph is for the speak state only
+    if (self == nullptr) {
+        return;
     }
-    gtk_button_set_child(GTK_BUTTON(self->send_button_),
-                         morph_image_from_pixbuf(self->morph_speak_gold_pixbuf_));
+    self->morph_hovered_ = true;
+    self->refresh_morph_icons();
 }
 
 void CompanionController::on_morph_hover_leave(GtkEventControllerMotion* /*motion*/,
                                                gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
-    if (self == nullptr || self->send_button_ == nullptr ||
-        gtk_widget_has_css_class(self->send_button_, "morph-send") ||
-        self->morph_speak_pixbuf_ == nullptr) {
+    if (self == nullptr) {
         return;
     }
-    gtk_button_set_child(GTK_BUTTON(self->send_button_),
-                         morph_image_from_pixbuf(self->morph_speak_pixbuf_));
+    self->morph_hovered_ = false;
+    self->refresh_morph_icons();
 }
 
 void CompanionController::on_mark_right_clicked(GtkGestureClick* /*gesture*/,
