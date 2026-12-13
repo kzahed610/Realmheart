@@ -230,6 +230,8 @@ private:
     GtkWidget* status_label_ = nullptr;
     GtkWidget* entry_ = nullptr;
     GtkWidget* send_button_ = nullptr; // L-03: sensitivity follows gateway reachability
+    GdkPixbuf* morph_speak_pixbuf_ = nullptr; // circular SVG mic (empty entry)
+    GdkPixbuf* morph_send_pixbuf_ = nullptr; // circular SVG send plane (has text)
     GtkWidget* renewal_button_ = nullptr; // L-02: compaction-renewal affordance (hidden until recommended)
     GtkWidget* renewal_banner_ = nullptr; // hybrid: banner row wrapping renewal_button_
     GtkWidget* rail_chat_btn_ = nullptr;

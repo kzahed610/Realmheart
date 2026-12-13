@@ -54,6 +54,57 @@ SilhouetteParams silhouette_params(double docked) {
 // stat pill's edge caps, inverted). At docked fraction 0 the same path is a
 // plain border-radius rectangle, so one parametric outline morphs between
 // the two as the widget docks/undocks.
+// SVG string -> owned pixbuf scaled to `size` px (morph-button icons;
+// avoids glyph-font rectangles for the circular speak/send buttons).
+[[nodiscard]] GdkPixbuf* make_svg_pixbuf(const char* svg, int size) {
+    GError* error = nullptr;
+    auto* loader = gdk_pixbuf_loader_new_with_type("svg", &error);
+    if (loader == nullptr) {
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        return nullptr;
+    }
+    const std::size_t len = std::strlen(svg);
+    bool ok = gdk_pixbuf_loader_write(loader, reinterpret_cast<const guint8*>(svg),
+                                      len, &error) != FALSE;
+    if (ok) {
+        ok = gdk_pixbuf_loader_close(loader, &error) != FALSE;
+    }
+    GdkPixbuf* scaled = nullptr;
+    if (ok) {
+        if (GdkPixbuf* raw = gdk_pixbuf_loader_get_pixbuf(loader); raw != nullptr) {
+            scaled = gdk_pixbuf_scale_simple(raw, size, size,
+                                             GDK_INTERP_BILINEAR);
+        }
+    }
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    g_object_unref(loader);
+    return scaled;
+}
+
+// gtk_image_new_from_pixbuf is deprecated in favour of paintables,
+// but this GTK build ships no pixbuf->paintable constructor; the
+// morph icons are tiny/static, so keep the direct pixbuf path.
+[[nodiscard]] GtkWidget* morph_image_from_pixbuf(GdkPixbuf* pixbuf) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    return gtk_image_new_from_pixbuf(pixbuf);
+#pragma GCC diagnostic pop
+}
+
+const char* kMorphMicSvg =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
+    "<path fill='#a89f96' d='M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z'/>"
+    "<path fill='#a89f96' d='M17 11c0 3.04-2.46 5.5-5.5 5.5S6 14.04 6 11H4c0 3.53 2.61 6.43 6 6.92V21h4v-3.08c3.39-.49 6-3.39 6-6.92h-2z'/>"
+    "</svg>";
+const char* kMorphSendSvg =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
+    "<path fill='#20180a' d='M2 21l21-9L2 3v7l15 2-15 2z'/>"
+    "</svg>";
+
 void append_silhouette_path(cairo_t* cr, int width, int height, double docked) {
     const double w = width;
     const double h = height;
@@ -829,6 +880,8 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(mark_entry_button, "realmheart-companion-mark-entry");
     gtk_widget_set_tooltip_text(mark_entry_button,
                                 "Mark area (right-click: fullscreen capture)");
+    gtk_widget_set_cursor_from_name(mark_entry_button, "pointer");
+    gtk_widget_set_size_request(mark_entry_button, 36, 36);
     g_signal_connect(mark_entry_button, "clicked", G_CALLBACK(on_mark_clicked), this);
     {
         auto* right_gesture = gtk_gesture_click_new();
@@ -841,7 +894,7 @@ void CompanionController::build_window() {
     }
     gtk_box_append(GTK_BOX(input_row), mark_entry_button);
     entry_ = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message, or press ◎ and speak…");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message, or tap the mic and speak…");
     gtk_widget_add_css_class(entry_, "realmheart-companion-entry");
     gtk_widget_set_hexpand(entry_, TRUE);
     // L-03: starts insensitive — gateway reachability is unknown
@@ -849,9 +902,18 @@ void CompanionController::build_window() {
     gtk_widget_set_sensitive(entry_, FALSE);
     g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
     g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
-    // Morph button: ◎ manual voice while empty, gold ➤ send with text.
-    auto* send_button = gtk_button_new_with_label("◎");
+    // Morph button: circular SVG mic while empty, gold circular send
+    // plane with text (owner review 12-13f).
+    morph_speak_pixbuf_ = make_svg_pixbuf(kMorphMicSvg, 18);
+    morph_send_pixbuf_ = make_svg_pixbuf(kMorphSendSvg, 18);
+    auto* send_button = gtk_button_new();
     send_button_ = send_button;
+    if (morph_speak_pixbuf_ != nullptr) {
+        gtk_button_set_child(GTK_BUTTON(send_button),
+                             morph_image_from_pixbuf(morph_speak_pixbuf_));
+    }
+    gtk_widget_set_size_request(send_button, 36, 36);
+    gtk_widget_set_cursor_from_name(send_button, "pointer");
     gtk_widget_add_css_class(send_button, "realmheart-companion-send");
     gtk_widget_set_tooltip_text(send_button, "Speak (manual voice)");
     gtk_widget_set_sensitive(send_button, FALSE); // L-03 (see above)
@@ -4689,7 +4751,15 @@ void CompanionController::on_entry_changed(GtkEditable* editable, gpointer data)
     const char* raw = gtk_editable_get_text(editable);
     const std::string text = raw != nullptr ? raw : "";
     const bool has_text = text.find_first_not_of(" \t\r\n") != std::string::npos;
-    gtk_button_set_label(GTK_BUTTON(self->send_button_), has_text ? "➤" : "◎");
+    const bool was_send = gtk_widget_has_css_class(self->send_button_, "morph-send");
+    if (has_text != was_send) {
+        GdkPixbuf* pixbuf = has_text ? self->morph_send_pixbuf_
+                                     : self->morph_speak_pixbuf_;
+        if (pixbuf != nullptr) {
+            gtk_button_set_child(GTK_BUTTON(self->send_button_),
+                                 morph_image_from_pixbuf(pixbuf));
+        }
+    }
     if (has_text) {
         gtk_widget_add_css_class(self->send_button_, "morph-send");
     } else {

@@ -218,10 +218,11 @@
   color: @rh_text_muted;
   font-size: 22px;
   padding: 7px 0;
+  transition: color 150ms ease-in-out, background-color 150ms ease-in-out;
 }
 .realmheart-companion-rail-btn:hover {
   color: @rh_text;
-  background-color: transparent;
+  background-color: alpha(@rh_text, 0.05);
   cursor: pointer;
 }
 .realmheart-companion-rail-btn.rail-active {
@@ -236,9 +237,11 @@
   font-size: 22px;
   padding: 8px 0;
   margin-bottom: 8px;
+  transition: color 150ms ease-in-out, background-color 150ms ease-in-out;
 }
 .realmheart-companion-rail-new:hover {
   cursor: pointer;
+  background-color: alpha(@rh_text, 0.05);
 }
 .realmheart-companion-rail-sep {
   background-image: linear-gradient(180deg, transparent, @rh_taskbar_gold, transparent);
@@ -268,15 +271,24 @@
   border: none;
   padding: 4px 6px;
 }
+.realmheart-companion-entry:focus,
+.realmheart-companion-entry:focus-within {
+  outline: none;
+  box-shadow: none;
+}
 .realmheart-companion-send {
   border-radius: 999px;
-  min-width: 34px;
-  min-height: 34px;
+  min-width: 36px;
+  min-height: 36px;
   padding: 0;
   font-size: 15px;
   background-color: transparent;
   color: @rh_text_muted;
   border: 1px solid @rh_outline;
+  transition: color 150ms ease-in-out, background-color 150ms ease-in-out, border-color 150ms ease-in-out;
+}
+.realmheart-companion-send:hover {
+  color: @rh_text;
 }
 .realmheart-companion-send.morph-send {
   background-color: @rh_taskbar_gold;
@@ -286,17 +298,19 @@
 }
 .realmheart-companion-mark-entry {
   border-radius: 999px;
-  min-width: 32px;
-  min-height: 32px;
+  min-width: 36px;
+  min-height: 36px;
   padding: 0;
-  font-size: 14px;
+  font-size: 16px;
   background-color: transparent;
   color: @rh_text_muted;
   border: 1px solid transparent;
+  transition: color 150ms ease-in-out, background-color 150ms ease-in-out;
 }
 .realmheart-companion-mark-entry:hover {
   color: @rh_taskbar_gold;
-  border-color: @rh_outline;
+  background-color: transparent;
+  border-color: transparent;
 }
 .realmheart-companion-renewal-banner {
   background-color: alpha(@rh_taskbar_gold, 0.12);
