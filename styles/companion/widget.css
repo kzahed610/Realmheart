@@ -198,10 +198,10 @@
   font-size: 15px;
 }
 .realmheart-companion-title {
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: 17px;
+  font-family: "Cantarell", "Inter", "Noto Sans", sans-serif;
+  font-size: 16px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
 }
 .realmheart-companion-status {
   font-family: monospace;
@@ -214,29 +214,35 @@
 }
 .realmheart-companion-rail-btn {
   background-color: transparent;
-  border: 1px solid alpha(@rh_outline, 0.55);
-  border-radius: 11px;
+  border: none;
   color: @rh_text_muted;
-  font-size: 18px;
+  font-size: 19px;
   padding: 7px 0;
 }
 .realmheart-companion-rail-btn:hover {
   color: @rh_text;
-  background-color: alpha(@rh_text, 0.07);
+  background-color: transparent;
+  cursor: pointer;
 }
 .realmheart-companion-rail-btn.rail-active {
-  background-color: @rh_surface_variant;
+  background-color: transparent;
   color: @rh_taskbar_gold;
-  border-color: @rh_taskbar_gold;
+  border: none;
 }
 .realmheart-companion-rail-new {
-  background-color: @rh_surface_variant;
+  background-color: transparent;
   color: @rh_taskbar_gold;
-  border: 1.5px solid @rh_taskbar_gold;
-  border-radius: 12px;
-  font-size: 17px;
+  border: none;
+  font-size: 19px;
   padding: 8px 0;
   margin-bottom: 8px;
+}
+.realmheart-companion-rail-new:hover {
+  cursor: pointer;
+}
+.realmheart-companion-rail-sep {
+  background-color: alpha(@rh_taskbar_gold, 0.35);
+  min-width: 1px;
 }
 .realmheart-companion-rail-badge {
   background-color: #f38ba8;

@@ -31,10 +31,10 @@ constexpr double kQuarterEllipseKappa = 0.5522847498307936;
 constexpr double kFreeCornerRadius = 26.0;
 constexpr double kDockedInset = 44.0;
 // BarBackdrop cap hooks, rotated (owner review 12-13c): tall narrow
-// sweep, strengthened at owner request — drops 84px from the edge
-// travelling 44px along it (ratio ~1.9 kept; wider-than-tall domes
-// read as bulging, do not invert back).
-constexpr double kDockedDepth = 84.0;
+// sweep, strengthened at owner request — drops 52px from the edge
+// travelling 44px along it; lands higher per owner review 12-13d
+// (wider-than-tall domes read as bulging, do not invert back).
+constexpr double kDockedDepth = 52.0;
 
 struct SilhouetteParams {
     double inset = kFreeCornerRadius; // horizontal inset of the flare at the top edge
@@ -114,7 +114,7 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     GdkRGBA color{};
     gtk_widget_get_color(GTK_WIDGET(area), &color);
     cairo_set_source_rgba(cr, color.red, color.green, color.blue, color.alpha);
-    cairo_set_line_width(cr, 1.5);
+    cairo_set_line_width(cr, 3.5); // owner review 12-13d: +2px presence
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     append_contour_path(cr, width, height, self->docked_fraction_for_draw());
@@ -591,12 +591,12 @@ void CompanionController::build_window() {
     spec.exclusive_zone = 0;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
-    gtk_window_set_default_size(GTK_WINDOW(window_), 875, 360);
+    gtk_window_set_default_size(GTK_WINDOW(window_), 875, 504);
     // Minimum size enforcement: content natural height dropped below
     // 360 once scrolled propagate-natural went off (hybrid stack);
     // without this the layer surface shrinks to content and the
     // chat chrome collapses out of the frame.
-    gtk_widget_set_size_request(window_, 875, 360);
+    gtk_widget_set_size_request(window_, 875, 504);
     // Centre the fixed-width surface: double-anchoring would stretch it, and
     // a size-requested window sits at the left margin — so compute the
     // margin from the resolved monitor once realized.
@@ -614,7 +614,7 @@ void CompanionController::build_window() {
 
     auto* overlay = gtk_overlay_new();
     overlay_ = overlay;
-    gtk_widget_set_size_request(overlay, 875, 360);
+    gtk_widget_set_size_request(overlay, 875, 504);
     gtk_widget_set_halign(overlay, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(overlay, GTK_ALIGN_START);
 
@@ -638,9 +638,9 @@ void CompanionController::build_window() {
     // Shell content sits inside the silhouette body: docked body
     // sides are inset kDockedInset (44) from the window edges, so
     // margins must clear that or the rail/entry overflow the fill.
-    gtk_widget_set_margin_start(shell, 52);
+    gtk_widget_set_margin_start(shell, 44);
     gtk_widget_set_margin_end(shell, 52);
-    gtk_widget_set_margin_top(shell, 20);
+    gtk_widget_set_margin_top(shell, 10);
     gtk_widget_set_margin_bottom(shell, 10);
 
     // Hybrid rail: new-session on top (impossible to miss, rarely
@@ -682,6 +682,9 @@ void CompanionController::build_window() {
         gtk_box_append(GTK_BOX(rail), wrap);
         return btn;
     };
+    auto* rail_top_spacer = gtk_label_new("");
+    gtk_widget_set_vexpand(rail_top_spacer, TRUE);
+    gtk_box_append(GTK_BOX(rail), rail_top_spacer);
     rail_chat_btn_ = rail_button("⌂", "chat", "Chat", nullptr);
     gtk_widget_add_css_class(rail_chat_btn_, "rail-active");
     rail_cards_btn_ = rail_button("▤", "cards", "Cards — scheduled job output",
@@ -698,15 +701,15 @@ void CompanionController::build_window() {
     rail_settings_btn_ = rail_button("⚙", "settings", "Settings", nullptr);
     gtk_box_append(GTK_BOX(shell), rail);
 
+    auto* rail_sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    gtk_widget_add_css_class(rail_sep, "realmheart-companion-rail-sep");
+    gtk_box_append(GTK_BOX(shell), rail_sep);
+
     auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_hexpand(content, TRUE);
     gtk_box_append(GTK_BOX(shell), content);
 
     auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    auto* medallion = gtk_label_new("◆");
-    gtk_widget_add_css_class(medallion, "realmheart-companion-medallion");
-    gtk_widget_set_size_request(medallion, 36, 36);
-    gtk_widget_set_valign(medallion, GTK_ALIGN_CENTER);
     auto* title = gtk_label_new("Realmheart Companion");
     gtk_widget_add_css_class(title, "realmheart-companion-title");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
@@ -716,7 +719,7 @@ void CompanionController::build_window() {
     gtk_widget_set_hexpand(status_label_, TRUE);
     gtk_label_set_xalign(GTK_LABEL(status_label_), 1.0f);
     gtk_widget_set_valign(status_label_, GTK_ALIGN_CENTER);
-    gtk_box_append(GTK_BOX(header), medallion);
+    gtk_widget_set_margin_end(status_label_, 6); // owner review 12-13d
     gtk_box_append(GTK_BOX(header), title);
     gtk_box_append(GTK_BOX(header), status_label_);
     gtk_box_append(GTK_BOX(content), header);
@@ -3396,11 +3399,11 @@ void CompanionController::set_voice_strip(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, 875, strip ? 96 : 360);
+        gtk_widget_set_size_request(overlay_, 875, strip ? 96 : 504);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), 875, strip ? 96 : 360);
-        gtk_widget_set_size_request(window_, 875, strip ? 96 : 360);
+        gtk_window_set_default_size(GTK_WINDOW(window_), 875, strip ? 96 : 504);
+        gtk_widget_set_size_request(window_, 875, strip ? 96 : 504);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
