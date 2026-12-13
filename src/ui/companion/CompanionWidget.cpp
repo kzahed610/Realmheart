@@ -114,7 +114,7 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     GdkRGBA color{};
     gtk_widget_get_color(GTK_WIDGET(area), &color);
     cairo_set_source_rgba(cr, color.red, color.green, color.blue, color.alpha);
-    cairo_set_line_width(cr, 3.5); // owner review 12-13d: +2px presence
+    cairo_set_line_width(cr, 2.5); // owner review 12-13e: +1px over original 1.5
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     append_contour_path(cr, width, height, self->docked_fraction_for_draw());
@@ -638,7 +638,7 @@ void CompanionController::build_window() {
     // Shell content sits inside the silhouette body: docked body
     // sides are inset kDockedInset (44) from the window edges, so
     // margins must clear that or the rail/entry overflow the fill.
-    gtk_widget_set_margin_start(shell, 44);
+    gtk_widget_set_margin_start(shell, 52);
     gtk_widget_set_margin_end(shell, 52);
     gtk_widget_set_margin_top(shell, 10);
     gtk_widget_set_margin_bottom(shell, 10);
@@ -653,6 +653,7 @@ void CompanionController::build_window() {
     gtk_widget_set_halign(rail_new, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(rail_new, "realmheart-companion-rail-new");
     gtk_widget_set_tooltip_text(rail_new, "New session");
+    gtk_widget_set_cursor_from_name(rail_new, "pointer");
     g_signal_connect(rail_new, "clicked", G_CALLBACK(on_new_session_clicked), this);
     gtk_box_append(GTK_BOX(rail), rail_new);
     const auto rail_button = [&](const char* glyph, const char* view,
@@ -665,6 +666,7 @@ void CompanionController::build_window() {
         gtk_widget_set_size_request(btn, 38, 38);
         gtk_widget_add_css_class(btn, "realmheart-companion-rail-btn");
         gtk_widget_set_tooltip_text(btn, tip);
+        gtk_widget_set_cursor_from_name(btn, "pointer");
         g_object_set_data_full(G_OBJECT(btn), "rail-view", g_strdup(view), g_free);
         g_signal_connect(btn, "clicked", G_CALLBACK(on_rail_clicked), this);
         gtk_overlay_set_child(GTK_OVERLAY(wrap), btn);
