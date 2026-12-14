@@ -3817,6 +3817,19 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         gtk_layer_set_margin(
             GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
             static_cast<guint>(std::max(0, home.y)) + (strip ? 12u : 0u));
+        if (!strip) {
+            // Chat restore must also undo the width-animation's left
+            // margin (shrunk pill centre ≈885px otherwise strands
+            // the 875px chat window on the right edge — owner-hit
+            // bug 12-13n). Same formula as the realize handler.
+            const auto [mon_w, mon_h] = monitor_geometry_size();
+            (void)mon_h;
+            if (mon_w > 0) {
+                gtk_layer_set_margin(
+                    GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
+                    static_cast<guint>(std::max(0, (mon_w - 875) / 2)));
+            }
+        }
     }
     update_input_region(gtk_widget_get_width(reveal_),
                         gtk_widget_get_height(reveal_));
