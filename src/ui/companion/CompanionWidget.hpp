@@ -236,6 +236,7 @@ private:
     guint delta_flush_source_id_ = 0; // L-04: coalesced transcript-label flush (idle)
     GtkWidget* scrolled_ = nullptr;
     GtkWidget* subtitle_label_ = nullptr;
+    GtkWidget* strip_caption_label_ = nullptr; // in-pill live caption (strip mode)
     GtkWidget* status_label_ = nullptr;
     GtkWidget* entry_ = nullptr;
     GtkWidget* send_button_ = nullptr; // L-03: sensitivity follows gateway reachability

@@ -840,6 +840,7 @@ void CompanionController::build_window() {
     // live EQ bars, quiet mute chip. Visible only in strip mode
     // (set_voice_strip); captions stay in subtitle_label_ below.
     strip_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_halign(strip_box_, GTK_ALIGN_CENTER); // hugs content; subtitle growth widens it
     gtk_widget_add_css_class(strip_box_, "realmheart-companion-strip");
     {
         // Speaker-dependent picture (owner review 12-13l): user PFP
@@ -856,6 +857,14 @@ void CompanionController::build_window() {
     gtk_widget_add_css_class(strip_dia, "realmheart-companion-strip-dia");
     gtk_widget_set_valign(strip_dia, GTK_ALIGN_CENTER);
     gtk_box_append(GTK_BOX(strip_box_), strip_dia);
+    strip_caption_label_ = gtk_label_new("");
+    gtk_widget_add_css_class(strip_caption_label_,
+                             "realmheart-companion-strip-caption");
+    gtk_label_set_xalign(GTK_LABEL(strip_caption_label_), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(strip_caption_label_),
+                            PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(strip_caption_label_, TRUE);
+    gtk_box_append(GTK_BOX(strip_box_), strip_caption_label_);
     strip_bars_ = gtk_drawing_area_new();
     gtk_widget_set_size_request(strip_bars_, 64, 20);
     gtk_widget_set_valign(strip_bars_, GTK_ALIGN_CENTER);
@@ -1730,7 +1739,7 @@ void CompanionController::update_input_region(int width, int height) {
             }
         };
         add_bounds(strip_box_);
-        add_bounds(subtitle_label_);
+        add_bounds(strip_caption_label_);
         gdk_surface_set_input_region(surface, region);
         cairo_region_destroy(region);
         return;
@@ -1771,6 +1780,12 @@ void CompanionController::update_input_region(int width, int height) {
 }
 
 void CompanionController::set_subtitle(const std::string& text) {
+    // Strip mode captions live INSIDE the pill (width follows text);
+    // chat mode keeps the status line above the entry.
+    if (voice_strip_ && strip_caption_label_ != nullptr) {
+        gtk_label_set_text(GTK_LABEL(strip_caption_label_), text.c_str());
+        return;
+    }
     if (subtitle_label_ != nullptr) {
         gtk_label_set_text(GTK_LABEL(subtitle_label_), text.c_str());
     }
@@ -3632,7 +3647,12 @@ void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_s
     strip_anim_to_w_ = to_w;
     strip_anim_to_strip_ = to_strip;
     strip_anim_start_us_ = g_get_monotonic_time();
-    const int cur_w = gtk_widget_get_width(window_);
+    int cur_w = gtk_widget_get_width(window_);
+    if (cur_w <= 0) {
+        // Pre-allocation (ctor DEMO path): use the settled width for
+        // this mode so the centre stays screen-centre, not margin-left.
+        cur_w = to_strip ? 815 : 875;
+    }
     const int margin_left =
         gtk_layer_get_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT);
     strip_anim_center_x_ = margin_left + cur_w / 2;
@@ -3718,7 +3738,8 @@ void CompanionController::set_voice_strip(bool strip) {
         return;
     }
     const bool animate = reveal_ != nullptr && window_ != nullptr &&
-                         gtk_widget_get_mapped(window_);
+                         gtk_widget_get_mapped(window_) &&
+                         gtk_widget_get_width(window_) > 0;
     if (!animate) {
         apply_voice_strip_mode(strip);
         return;
@@ -3767,7 +3788,7 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         }
     }
     if (subtitle_label_ != nullptr) {
-        gtk_label_set_xalign(GTK_LABEL(subtitle_label_), strip ? 0.5f : 0.0f);
+        gtk_widget_set_visible(subtitle_label_, !strip);
     }
     if (scrolled_ != nullptr) {
         gtk_widget_set_visible(scrolled_, !strip);
@@ -5454,10 +5475,52 @@ void CompanionController::on_strip_mute_clicked(GtkButton* /*button*/,
     if (self == nullptr) {
         return;
     }
-    if (self->voice_phase_ == VoicePhase::Listening ||
-        self->voice_phase_ == VoicePhase::Speaking) {
-        self->fire_core(services::companion::CompanionEvent::speech_final("mute"));
+    // Panic-stop (owner review 12-13m): kill the whole exchange.
+    // STT in flight: discard everything, send the agent NOTHING.
+    // TTS playing: cut playback now and tell the agent (hidden
+    // turn) exactly what it never got to say.
+    const VoicePhase phase = self->voice_phase_;
+    if (phase == VoicePhase::Speaking) {
+        std::string remainder;
+        if (self->tts_session_ != nullptr) {
+            for (std::size_t i = self->tts_play_index_;
+                 i < self->tts_session_->chunks.size(); ++i) {
+                if (!remainder.empty()) {
+                    remainder += " ";
+                }
+                remainder += self->tts_session_->chunks[i];
+            }
+        }
+        if (remainder.size() > 600) {
+            remainder.resize(600);
+            remainder += "\u2026";
+        }
+        self->stop_tts_playback();
+        if (!remainder.empty() && self->pending_hidden_.size() < 16) {
+            self->pending_hidden_.emplace_back(
+                "System note: your previous spoken reply was cut off "
+                "by the user pressing mute, mid-playback. They never "
+                "heard this portion: \"" +
+                    remainder +
+                    "\" Do not assume they know it or repeat it "
+                    "verbatim; re-cover briefly only if it mattered.",
+                false);
+            self->pump_hidden_queue();
+        }
     }
+    self->stop_voice();
+    ++self->stt_generation_; // invalidate any in-flight STT result
+    if (phase == VoicePhase::Listening || phase == VoicePhase::Speaking ||
+        phase == VoicePhase::Thinking) {
+        // Core exit path (same as capture death): strip off, spotter
+        // re-arm per core policy.
+        self->fire_core(
+            services::companion::CompanionEvent::voice_capture_failed());
+    }
+    if (self->voice_strip_) {
+        self->set_voice_strip(false);
+    }
+    self->set_subtitle("");
 }
 
 void CompanionController::draw_strip_bars(GtkDrawingArea* /*area*/,
