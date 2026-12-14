@@ -840,9 +840,18 @@ void CompanionController::build_window() {
     // live EQ bars, quiet mute chip. Visible only in strip mode
     // (set_voice_strip); captions stay in subtitle_label_ below.
     strip_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    gtk_widget_set_halign(strip_box_, GTK_ALIGN_CENTER); // strip-only floating pill
     gtk_widget_add_css_class(strip_box_, "realmheart-companion-strip");
-    gtk_box_append(GTK_BOX(strip_box_), make_avatar_widget(true));
+    {
+        // Speaker-dependent picture (owner review 12-13l): user PFP
+        // while listening, agent PFP while speaking (EQ tick swaps).
+        auto* avatar_overlay = gtk_overlay_new();
+        strip_agent_avatar_ = make_avatar_widget(true);
+        strip_user_avatar_ = make_avatar_widget(false);
+        gtk_overlay_set_child(GTK_OVERLAY(avatar_overlay), strip_agent_avatar_);
+        gtk_overlay_add_overlay(GTK_OVERLAY(avatar_overlay), strip_user_avatar_);
+        gtk_widget_set_visible(strip_user_avatar_, FALSE);
+        gtk_box_append(GTK_BOX(strip_box_), avatar_overlay);
+    }
     auto* strip_dia = gtk_label_new("◆");
     gtk_widget_add_css_class(strip_dia, "realmheart-companion-strip-dia");
     gtk_widget_set_valign(strip_dia, GTK_ALIGN_CENTER);
@@ -3608,7 +3617,127 @@ void CompanionController::on_wake_spotted() {
     fire_core(services::companion::CompanionEvent::wake_word_detected());
 }
 
+void CompanionController::refresh_strip_speaker() {
+    if (strip_agent_avatar_ == nullptr || strip_user_avatar_ == nullptr) {
+        return;
+    }
+    const bool user = voice_phase_ == VoicePhase::Listening ||
+                      voice_phase_ == VoicePhase::Spotting;
+    gtk_widget_set_visible(strip_agent_avatar_, !user);
+    gtk_widget_set_visible(strip_user_avatar_, user);
+}
+
+void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_strip) {
+    strip_anim_from_w_ = from_w;
+    strip_anim_to_w_ = to_w;
+    strip_anim_to_strip_ = to_strip;
+    strip_anim_start_us_ = g_get_monotonic_time();
+    const int cur_w = gtk_widget_get_width(window_);
+    const int margin_left =
+        gtk_layer_get_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT);
+    strip_anim_center_x_ = margin_left + cur_w / 2;
+    gtk_widget_set_size_request(window_, from_w, gtk_widget_get_height(window_));
+    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
+                         static_cast<guint>(std::max(0, strip_anim_center_x_ - from_w / 2)));
+    if (strip_anim_source_ != 0) {
+        g_source_remove(strip_anim_source_);
+    }
+    strip_anim_source_ = g_timeout_add(16, on_strip_width_tick, this);
+}
+
+gboolean CompanionController::on_strip_width_tick(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    if (!self->revealed_) {
+        // Hidden mid-animation: settle instantly into the target mode.
+        self->strip_anim_source_ = 0;
+        self->strip_animating_ = false;
+        self->apply_voice_strip_mode(self->strip_anim_to_strip_);
+        return G_SOURCE_REMOVE;
+    }
+    constexpr gint64 kDurUs = 300000;
+    const double frac = std::clamp(
+        static_cast<double>(g_get_monotonic_time() - self->strip_anim_start_us_) /
+            static_cast<double>(kDurUs),
+        0.0, 1.0);
+    const double ease = 1.0 - std::pow(1.0 - frac, 3.0);
+    const int w = self->strip_anim_from_w_ +
+                  static_cast<int>((self->strip_anim_to_w_ - self->strip_anim_from_w_) * ease);
+    gtk_widget_set_size_request(self->window_, w, gtk_widget_get_height(self->window_));
+    gtk_layer_set_margin(GTK_WINDOW(self->window_), GTK_LAYER_SHELL_EDGE_LEFT,
+                         static_cast<guint>(std::max(0, self->strip_anim_center_x_ - w / 2)));
+    if (frac < 1.0) {
+        return G_SOURCE_CONTINUE;
+    }
+    self->strip_anim_source_ = 0;
+    self->strip_animating_ = false;
+    if (!self->strip_anim_to_strip_) {
+        // Exit complete: restore chat chrome, vertical open.
+        self->apply_voice_strip_mode(false);
+        realmheart_vertical_reveal_clip_set_revealed(
+            REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    self->strip_phase_source_ = 0;
+    if (!self->revealed_) {
+        self->strip_animating_ = false;
+        self->apply_voice_strip_mode(true);
+        return G_SOURCE_REMOVE;
+    }
+    self->apply_voice_strip_mode(true);
+    realmheart_vertical_reveal_clip_set_revealed_immediately(
+        REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
+    self->begin_strip_width_anim(150, 815, true);
+    return G_SOURCE_REMOVE;
+}
+
 void CompanionController::set_voice_strip(bool strip) {
+    if (voice_strip_ == strip || strip_animating_) {
+        if (strip_animating_ && voice_strip_ != strip) {
+            // Mid-animation reversal: cancel and settle instantly.
+            if (strip_anim_source_ != 0) {
+                g_source_remove(strip_anim_source_);
+                strip_anim_source_ = 0;
+            }
+            if (strip_phase_source_ != 0) {
+                g_source_remove(strip_phase_source_);
+                strip_phase_source_ = 0;
+            }
+            strip_animating_ = false;
+            apply_voice_strip_mode(strip);
+        }
+        return;
+    }
+    const bool animate = reveal_ != nullptr && window_ != nullptr &&
+                         gtk_widget_get_mapped(window_);
+    if (!animate) {
+        apply_voice_strip_mode(strip);
+        return;
+    }
+    // Animated transition (owner review 12-13l): chat slides away,
+    // then the pill appears from the centre expanding sideways;
+    // reverse shrinks to centre, then chat slides back open.
+    strip_animating_ = true;
+    if (strip) {
+        realmheart_vertical_reveal_clip_set_revealed(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), FALSE);
+        strip_phase_source_ = g_timeout_add(340, on_strip_enter_phase2, this);
+    } else {
+        strip_anim_to_strip_ = false;
+        begin_strip_width_anim(gtk_widget_get_width(window_), 150, false);
+    }
+}
+
+void CompanionController::apply_voice_strip_mode(bool strip) {
     if (voice_strip_ == strip) {
         return;
     }
@@ -3650,11 +3779,11 @@ void CompanionController::set_voice_strip(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, 875, strip ? 96 : 504);
+        gtk_widget_set_size_request(overlay_, strip ? 815 : 875, strip ? 96 : 504);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), 875, strip ? 96 : 504);
-        gtk_widget_set_size_request(window_, 875, strip ? 96 : 504);
+        gtk_window_set_default_size(GTK_WINDOW(window_), strip ? 815 : 875, strip ? 96 : 504);
+        gtk_widget_set_size_request(window_, strip ? 815 : 875, strip ? 96 : 504);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
@@ -5359,6 +5488,7 @@ gboolean CompanionController::on_strip_eq_tick(gpointer data) {
     if (self == nullptr) {
         return G_SOURCE_REMOVE;
     }
+    self->refresh_strip_speaker();
     self->voice_level_.store(self->voice_level_.load() * 0.82);
     if (self->strip_bars_ != nullptr) {
         gtk_widget_queue_draw(self->strip_bars_);

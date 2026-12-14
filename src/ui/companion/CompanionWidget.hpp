@@ -274,6 +274,17 @@ private:
     GtkWidget* strip_box_ = nullptr;
     GtkWidget* strip_bars_ = nullptr;
     guint strip_eq_source_ = 0;
+    GtkWidget* strip_agent_avatar_ = nullptr; // speaker-dependent PFP swap
+    GtkWidget* strip_user_avatar_ = nullptr;
+    // Strip enter/exit animation state (owner review 12-13l).
+    guint strip_anim_source_ = 0;
+    guint strip_phase_source_ = 0;
+    bool strip_animating_ = false;
+    bool strip_anim_to_strip_ = false;
+    gint64 strip_anim_start_us_ = 0;
+    int strip_anim_from_w_ = 0;
+    int strip_anim_to_w_ = 0;
+    int strip_anim_center_x_ = 0;
     std::atomic<double> voice_level_{0.0};
     static void on_strip_mute_clicked(GtkButton* /*button*/, gpointer data);
     static void draw_strip_bars(GtkDrawingArea* area, cairo_t* cr, int width,
@@ -298,6 +309,11 @@ private:
     bool voice_strip_ = false;
     bool voice_expanded_ = false;
     void set_voice_strip(bool strip);
+    void apply_voice_strip_mode(bool strip);
+    void refresh_strip_speaker();
+    void begin_strip_width_anim(int from_w, int to_w, bool to_strip);
+    static gboolean on_strip_width_tick(gpointer data);
+    static gboolean on_strip_enter_phase2(gpointer data);
     void expand_voice_strip();
     static void on_strip_button_pressed(GtkGestureClick* gesture, int n_press, double x,
                                         double y, gpointer data);
