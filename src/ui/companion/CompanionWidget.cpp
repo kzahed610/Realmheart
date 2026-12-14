@@ -3655,8 +3655,22 @@ void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_s
     }
     const int margin_left =
         gtk_layer_get_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT);
+    // Centre anchor: at home the strip must stay at true screen
+    // centre — deriving it from margin+width reads stale allocations
+    // mid-resize and the pill visibly drifts left/right (owner-hit
+    // bug 12-13o). Evaded placement keeps its own centre.
     strip_anim_center_x_ = margin_left + cur_w / 2;
-    gtk_widget_set_size_request(window_, from_w, gtk_widget_get_height(window_));
+    if (docked_fraction_ >= 1.0) {
+        const auto [mon_w, mon_h] = monitor_geometry_size();
+        (void)mon_h;
+        if (mon_w > 0) {
+            strip_anim_center_x_ = mon_w / 2;
+        }
+    }
+    // Height is 96 for the whole strip animation (chat height is
+    // restored by apply_voice_strip_mode(false) at exit end);
+    // reading gtk_widget_get_height here chases stale allocations.
+    gtk_widget_set_size_request(window_, from_w, 96);
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
                          static_cast<guint>(std::max(0, strip_anim_center_x_ - from_w / 2)));
     if (strip_anim_source_ != 0) {
@@ -3685,7 +3699,7 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
     const double ease = 1.0 - std::pow(1.0 - frac, 3.0);
     const int w = self->strip_anim_from_w_ +
                   static_cast<int>((self->strip_anim_to_w_ - self->strip_anim_from_w_) * ease);
-    gtk_widget_set_size_request(self->window_, w, gtk_widget_get_height(self->window_));
+    gtk_widget_set_size_request(self->window_, w, 96);
     gtk_layer_set_margin(GTK_WINDOW(self->window_), GTK_LAYER_SHELL_EDGE_LEFT,
                          static_cast<guint>(std::max(0, self->strip_anim_center_x_ - w / 2)));
     if (frac < 1.0) {
