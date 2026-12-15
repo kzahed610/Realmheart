@@ -3671,6 +3671,12 @@ void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_s
     // restored by apply_voice_strip_mode(false) at exit end);
     // reading gtk_widget_get_height here chases stale allocations.
     gtk_widget_set_size_request(window_, from_w, 96);
+    // Overlay request must follow too: its fixed 815px minimum would
+    // override the window animation and turn it into a pure
+    // margin slide (whole strip translating left/right — bug 12-13p).
+    if (overlay_ != nullptr) {
+        gtk_widget_set_size_request(overlay_, from_w, 96);
+    }
     gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
                          static_cast<guint>(std::max(0, strip_anim_center_x_ - from_w / 2)));
     if (strip_anim_source_ != 0) {
@@ -3700,6 +3706,9 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
     const int w = self->strip_anim_from_w_ +
                   static_cast<int>((self->strip_anim_to_w_ - self->strip_anim_from_w_) * ease);
     gtk_widget_set_size_request(self->window_, w, 96);
+    if (self->overlay_ != nullptr) {
+        gtk_widget_set_size_request(self->overlay_, w, 96);
+    }
     gtk_layer_set_margin(GTK_WINDOW(self->window_), GTK_LAYER_SHELL_EDGE_LEFT,
                          static_cast<guint>(std::max(0, self->strip_anim_center_x_ - w / 2)));
     if (frac < 1.0) {
