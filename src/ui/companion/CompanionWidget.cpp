@@ -631,13 +631,18 @@ void CompanionController::toggle() {
     if (revealed_) {
         fire_core(services::companion::CompanionEvent::user_closed_widget());
     } else if (proactivity_paused()) {
-        // Paused recovery (owner review 12-13v): reveal stranded
-        // into Settings so Resume stays reachable in-widget
-        // (previously the refusal note was invisible concealed).
+        // Paused recovery (owner review 12-13v, revised): reveal
+        // into CHAT (main interface first, always) with the pause
+        // notice pointing at Settings for Resume — landing in
+        // Settings read as "widget opens the wrong page".
         set_revealed(true);
-        select_rail_view("settings");
+        select_rail_view("chat");
         note_proactivity_paused();
+        set_subtitle("Paused by proactivity \u2014 resume in Settings (\u2699)");
     } else {
+        // Every manual open lands on the main chat interface,
+        // never wherever the rail was left (owner review 12-13w).
+        select_rail_view("chat");
         fire_core(services::companion::CompanionEvent::user_opened_widget());
         flush_paused_cards(); // M-06: opening after unpause shows queued cards
         evader_.go_home();
