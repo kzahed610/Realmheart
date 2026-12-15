@@ -178,9 +178,6 @@ private:
     static void on_send_clicked(GtkButton* /*button*/, gpointer data);
     static void on_rail_clicked(GtkButton* button, gpointer data);
     static void on_entry_changed(GtkEditable* /*editable*/, gpointer data);
-    static gboolean on_entry_key_pressed(GtkEventControllerKey* /*controller*/,
-                                         guint keyval, guint /*keycode*/,
-                                         GdkModifierType state, gpointer data);
     static void on_surface_mode_toggled(GtkCheckButton* /*button*/, gpointer data);
     void refresh_transient_status();
     static void on_morph_hover_enter(GtkEventControllerMotion* /*motion*/,
@@ -244,7 +241,7 @@ private:
     GtkWidget* subtitle_label_ = nullptr;
     GtkWidget* strip_caption_label_ = nullptr; // in-pill live caption (strip mode)
     GtkWidget* status_label_ = nullptr;
-    GtkWidget* entry_ = nullptr; // GtkTextView (Shift+Enter newline)
+    GtkWidget* entry_ = nullptr;
     GtkWidget* transient_status_label_ = nullptr; // Thinking…/tool line (chat only)
     GtkWidget* surface_text_btn_ = nullptr;
     GtkWidget* surface_voice_btn_ = nullptr;

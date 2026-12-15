@@ -991,54 +991,14 @@ void CompanionController::build_window() {
                                   GTK_EVENT_CONTROLLER(right_gesture));
     }
     gtk_box_append(GTK_BOX(input_row), mark_entry_button);
-    // Multi-line entry (owner review 12-13u): GtkTextView — Enter
-    // sends, Shift/Ctrl+Enter inserts a newline (key controller
-    // below); grows to 5 lines inside a capped scrolled viewport.
-    entry_ = gtk_text_view_new();
-    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(entry_), GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(entry_), FALSE);
+    entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message, or tap the mic and speak…");
     gtk_widget_add_css_class(entry_, "realmheart-companion-entry");
     gtk_widget_set_hexpand(entry_, TRUE);
-    auto* entry_scroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(entry_scroll),
-                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_propagate_natural_height(
-        GTK_SCROLLED_WINDOW(entry_scroll), TRUE);
-    gtk_scrolled_window_set_min_content_height(
-        GTK_SCROLLED_WINDOW(entry_scroll), 36);
-    gtk_scrolled_window_set_max_content_height(
-        GTK_SCROLLED_WINDOW(entry_scroll), 108);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(entry_scroll), entry_);
-    gtk_widget_set_hexpand(entry_scroll, TRUE);
-    auto* entry_overlay = gtk_overlay_new();
-    gtk_overlay_set_child(GTK_OVERLAY(entry_overlay), entry_scroll);
-    {
-        auto* placeholder = gtk_label_new("Message, or tap the mic and speak…");
-        gtk_widget_add_css_class(placeholder,
-                                 "realmheart-companion-entry-ph");
-        gtk_label_set_xalign(GTK_LABEL(placeholder), 0.0f);
-        gtk_widget_set_valign(placeholder, GTK_ALIGN_START);
-        gtk_widget_set_margin_start(placeholder, 10);
-        gtk_widget_set_margin_top(placeholder, 7);
-        gtk_overlay_add_overlay(GTK_OVERLAY(entry_overlay), placeholder);
-        g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(entry_)),
-                         "changed",
-                         G_CALLBACK(+[](GtkTextBuffer* buffer, gpointer data) {
-                             gtk_widget_set_visible(
-                                 GTK_WIDGET(data),
-                                 gtk_text_buffer_get_char_count(buffer) == 0);
-                         }),
-                         placeholder);
-    }
     // L-03: starts insensitive — gateway reachability is unknown
     // until the first bind; SetGatewayStatus enables on connect.
     gtk_widget_set_sensitive(entry_, FALSE);
-    {
-        auto* keys = gtk_event_controller_key_new();
-        g_signal_connect(keys, "key-pressed",
-                         G_CALLBACK(on_entry_key_pressed), this);
-        gtk_widget_add_controller(entry_, GTK_EVENT_CONTROLLER(keys));
-    }
+    g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
     g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
     // Morph button: circular SVG mic while empty, gold circular send
     // plane with text (owner review 12-13f).
@@ -1093,7 +1053,7 @@ void CompanionController::build_window() {
         gtk_widget_add_controller(send_button, hover);
     }
     g_signal_connect(send_button, "clicked", G_CALLBACK(on_send_clicked), this);
-    gtk_box_append(GTK_BOX(input_row), entry_overlay);
+    gtk_box_append(GTK_BOX(input_row), entry_);
     gtk_box_append(GTK_BOX(input_row), send_button);
     attachment_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_visible(attachment_box_, FALSE);
@@ -5338,23 +5298,6 @@ gboolean CompanionController::on_core_timeout(gpointer data) {
     delete payload;
     self->fire_core(services::companion::CompanionEvent::timeout_fired(kind, generation));
     return G_SOURCE_REMOVE;
-}
-
-gboolean CompanionController::on_entry_key_pressed(GtkEventControllerKey* /*controller*/,
-                                                     guint keyval, guint /*keycode*/,
-                                                     GdkModifierType state,
-                                                     gpointer data) {
-    if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter) {
-        return FALSE;
-    }
-    if ((state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK)) != 0) {
-        return FALSE; // Shift/Ctrl+Enter: default newline insertion
-    }
-    auto* self = static_cast<CompanionController*>(data);
-    if (self != nullptr) {
-        self->submit_entry_text();
-    }
-    return TRUE; // plain Enter consumed → send
 }
 
 void CompanionController::refresh_transient_status() {

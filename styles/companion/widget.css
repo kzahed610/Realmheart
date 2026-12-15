@@ -41,12 +41,6 @@
   font-size: 12px;
 }
 
-.realmheart-companion-entry text {
-  background-color: transparent;
-}
-.realmheart-companion-entry-ph {
-  color: @rh_text_muted;
-}
 .realmheart-companion-thinking {
   color: @rh_text_muted;
   font-style: italic;
