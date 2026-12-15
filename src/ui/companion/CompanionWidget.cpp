@@ -6496,6 +6496,11 @@ void CompanionController::bridge_worker_loop() {
                                 : "image/png";
                         attachment_pairs.emplace_back(path, mime);
                     }
+                    if (voice_debug_enabled()) {
+                        g_message("voice-debug: submit first=%d api_len=%zu text_len=%zu hidden=%d",
+                                  first_submit ? 1 : 0, api_text.size(),
+                                  command.text.size(), command.hidden ? 1 : 0);
+                    }
                     const auto outcome = bridge.submit_prompt(
                         command.core_token, command.text, api_text, command.hidden, attachment_pairs);
                     if (voice_debug_enabled()) {
