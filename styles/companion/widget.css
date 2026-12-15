@@ -141,6 +141,7 @@
   background-color: alpha(@rh_background, 0.97);
   border: 2px solid @rh_taskbar_gold;
   border-radius: 14px;
+  padding: 8px;
 }
 
 .realmheart-companion-panel-title {

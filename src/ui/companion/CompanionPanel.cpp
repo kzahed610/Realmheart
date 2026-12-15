@@ -767,9 +767,9 @@ void CompanionPanel::build_window() {
     spec.layer = LayerSurfaceLevel::Overlay;
     spec.keyboard_mode = LayerKeyboardMode::OnDemand;
     spec.anchor_left = true;
-    spec.anchor_right = true;
+    spec.anchor_right = false;
     spec.anchor_top = true;
-    spec.anchor_bottom = true;
+    spec.anchor_bottom = false;
     spec.margin_left = 180;
     spec.margin_right = 180;
     spec.margin_top = 140;
@@ -794,11 +794,16 @@ void CompanionPanel::build_window() {
             }
         }
     }
-    panel_w_ = std::clamp(monitor_w_ - 360, 480, monitor_w_);
-    panel_h_ = std::clamp(monitor_h_ - 280, 320, monitor_h_);
-    panel_x_ = std::clamp(180, 0, std::max(0, monitor_w_ - panel_w_));
+    panel_w_ = 760;
+    panel_h_ = 560;
+    panel_x_ = std::clamp((monitor_w_ - panel_w_) / 2, 0,
+                          std::max(0, monitor_w_ - panel_w_));
     panel_y_ = std::clamp(140, 0, std::max(0, monitor_h_ - panel_h_));
     apply_panel_geometry();
+    std::fprintf(stderr,
+                 "[panel-geo] init monitor=%dx%d panel=(%d,%d %dx%d)\n",
+                 monitor_w_, monitor_h_, panel_x_, panel_y_, panel_w_,
+                 panel_h_);
 
     auto* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(outer, "realmheart-companion-panel-frame");
@@ -826,6 +831,7 @@ void CompanionPanel::build_window() {
     g_signal_connect(header_drag, "drag-update",
                      G_CALLBACK(on_header_drag_update), this);
     gtk_widget_add_controller(header, GTK_EVENT_CONTROLLER(header_drag));
+    gtk_widget_set_cursor_from_name(header, "grab");
     gtk_box_append(GTK_BOX(outer), header);
 
     auto* scrolled = gtk_scrolled_window_new();
@@ -924,7 +930,7 @@ void CompanionPanel::insert_runs(GtkTextBuffer* buffer, GtkTextIter* iter,
 GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_hexpand(box, TRUE);
-    gtk_widget_set_size_request(box, 480, -1);
+    gtk_widget_set_size_request(box, 320, -1);
     GtkPicture* picture = GTK_PICTURE(gtk_picture_new());
     gtk_picture_set_can_shrink(picture, TRUE);
     gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
@@ -1053,7 +1059,7 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
         gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
         loaded = true;
     }
-    gtk_widget_set_size_request(GTK_WIDGET(picture), 480, 320);
+    gtk_widget_set_size_request(GTK_WIDGET(picture), 320, 240);
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(picture));
     if (!image.alt.empty()) {
         auto* caption = gtk_label_new(image.alt.c_str());
@@ -1148,7 +1154,7 @@ GtkWidget* CompanionPanel::make_chart_widget(const PanelBlock& block) {
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
     const int height = block.chart.chart_type == "pie" ? 300 : 260;
-    gtk_widget_set_size_request(area, 640, height);
+    gtk_widget_set_size_request(area, 320, height);
     auto* owned = new PanelBlock(block);
     g_object_set_data_full(G_OBJECT(area), "realmheart-panel-block", owned,
                            +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
@@ -1178,7 +1184,7 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
     const int height_req = horizontal ? std::clamp(layout.max_layer_size * 92 + 48, 180, 1200)
                                       : std::clamp(layout.layer_count * 92 + 48, 180, 2400);
     const int width_req =
-        horizontal ? std::clamp(layout.layer_count * 190 + 48, 640, 2400) : 640;
+        horizontal ? std::clamp(layout.layer_count * 190 + 48, 320, 2400) : 320;
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
     gtk_widget_set_size_request(area, width_req, height_req);
@@ -1324,6 +1330,22 @@ void CompanionPanel::on_destroy(GtkWidget* /*window*/, gpointer data) {
 }
 
 void CompanionPanel::apply_panel_geometry() {
+    if (window_ == nullptr || geometry_tick_queued_) {
+        return;
+    }
+    geometry_tick_queued_ = true;
+    gtk_widget_add_tick_callback(
+        window_,
+        +[](GtkWidget* /*widget*/, GdkFrameClock* /*clock*/, gpointer data) {
+            auto* panel = static_cast<CompanionPanel*>(data);
+            panel->geometry_tick_queued_ = false;
+            panel->apply_panel_geometry_now();
+            return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+}
+
+void CompanionPanel::apply_panel_geometry_now() {
     if (window_ == nullptr) {
         return;
     }
@@ -1332,36 +1354,12 @@ void CompanionPanel::apply_panel_geometry() {
                          std::max(0, panel_x_));
     gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP,
                          std::max(0, panel_y_));
-    gtk_layer_set_margin(
-        window, GTK_LAYER_SHELL_EDGE_RIGHT,
-        std::max(0, monitor_w_ - panel_x_ - panel_w_));
-    gtk_layer_set_margin(
-        window, GTK_LAYER_SHELL_EDGE_BOTTOM,
-        std::max(0, monitor_h_ - panel_y_ - panel_h_));
-}
-
-// First-drag geometry sync: gdk monitor geometry and layer-shell
-// margin units can disagree under output scaling (the invisible
-// wall bug). The surface's own allocation + the margins we applied
-// at init are ground truth in margin units.
-void CompanionPanel::sync_geometry_from_surface() {
-    if (geometry_synced_ || window_ == nullptr) {
-        return;
+    if (panel_w_ != applied_w_ || panel_h_ != applied_h_) {
+        applied_w_ = panel_w_;
+        applied_h_ = panel_h_;
+        gtk_widget_set_size_request(window_, panel_w_, panel_h_);
+        gtk_widget_queue_resize(window_);
     }
-    const int alloc_w = gtk_widget_get_width(window_);
-    const int alloc_h = gtk_widget_get_height(window_);
-    if (alloc_w <= 0 || alloc_h <= 0) {
-        return;
-    }
-    const int applied_right =
-        std::max(0, monitor_w_ - panel_x_ - panel_w_);
-    const int applied_bottom =
-        std::max(0, monitor_h_ - panel_y_ - panel_h_);
-    monitor_w_ = alloc_w + panel_x_ + applied_right;
-    monitor_h_ = alloc_h + panel_y_ + applied_bottom;
-    panel_w_ = alloc_w;
-    panel_h_ = alloc_h;
-    geometry_synced_ = true;
 }
 
 // Header drag moves the panel (owner 12-13w). Offset-based: begin
@@ -1370,7 +1368,6 @@ void CompanionPanel::on_header_drag_begin(GtkGestureDrag* /*gesture*/,
                                           double /*start_x*/,
                                           double /*start_y*/, gpointer data) {
     auto* panel = static_cast<CompanionPanel*>(data);
-    panel->sync_geometry_from_surface();
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;
 }
@@ -1393,7 +1390,6 @@ void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* gesture,
                                           double /*start_y*/, gpointer data) {
     (void)gesture;
     auto* panel = static_cast<CompanionPanel*>(data);
-    panel->sync_geometry_from_surface();
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;
     panel->drag_panel_w_ = panel->panel_w_;
