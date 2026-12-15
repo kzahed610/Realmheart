@@ -3088,7 +3088,15 @@ void CompanionController::start_panel_listener() {
     // listener lifetime; a successor fails closed instead of racing the
     // probe/unlink/bind sequence.
     const std::string lock_path = path + ".lock";
-    const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    // O_CLOEXEC is load-bearing: voice subprocesses must not inherit
+    // the lock fd, or the flock outlives the shell and every restart
+    // refuses to bind ("lock unavailable; not binding").
+    int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    for (int attempt = 0; lock_fd >= 0 && ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0 &&
+                          attempt < 10;
+         ++attempt) {
+        ::usleep(200 * 1000); // predecessor still shutting down; brief retry
+    }
     if (lock_fd < 0 || ::fchmod(lock_fd, 0600) != 0 || ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         g_warning("companion-panel: socket %s lock unavailable; not binding", path.c_str());
         if (lock_fd >= 0) {

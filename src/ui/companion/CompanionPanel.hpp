@@ -53,6 +53,7 @@ private:
     GtkWidget* window_ = nullptr;
     GtkWidget* title_label_ = nullptr;
     GtkWidget* scrolled_ = nullptr; // long documents/diagrams scroll here
+    GtkWidget* panel_root_ = nullptr; // overlay; size-requested for resize
     // Movable/resizable geometry (owner 12-13w): the surface stays
     // anchored on all edges; position+size map to layer margins.
     int monitor_w_ = 1920;

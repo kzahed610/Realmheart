@@ -800,10 +800,6 @@ void CompanionPanel::build_window() {
                           std::max(0, monitor_w_ - panel_w_));
     panel_y_ = std::clamp(140, 0, std::max(0, monitor_h_ - panel_h_));
     apply_panel_geometry();
-    std::fprintf(stderr,
-                 "[panel-geo] init monitor=%dx%d panel=(%d,%d %dx%d)\n",
-                 monitor_w_, monitor_h_, panel_x_, panel_y_, panel_w_,
-                 panel_h_);
 
     auto* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(outer, "realmheart-companion-panel-frame");
@@ -855,6 +851,7 @@ void CompanionPanel::build_window() {
     gtk_widget_set_vexpand(column, TRUE);
     gtk_box_append(GTK_BOX(column), outer);
     auto* overlay = GTK_OVERLAY(gtk_overlay_new());
+    panel_root_ = GTK_WIDGET(overlay);
     gtk_overlay_set_child(overlay, column);
     struct CornerSpec {
         int corner;
@@ -1357,7 +1354,13 @@ void CompanionPanel::apply_panel_geometry_now() {
     if (panel_w_ != applied_w_ || panel_h_ != applied_h_) {
         applied_w_ = panel_w_;
         applied_h_ = panel_h_;
-        gtk_widget_set_size_request(window_, panel_w_, panel_h_);
+        // GTK4 windows ignore post-map size requests; the window's
+        // default-size natural floor wins every allocation. Driving
+        // size through gtk_window_set_default_size moves that floor.
+        gtk_window_set_default_size(GTK_WINDOW(window_), panel_w_, panel_h_);
+        if (panel_root_ != nullptr) {
+            gtk_widget_set_size_request(panel_root_, panel_w_, panel_h_);
+        }
         gtk_widget_queue_resize(window_);
     }
 }
