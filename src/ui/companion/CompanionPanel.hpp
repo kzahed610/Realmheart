@@ -45,6 +45,13 @@ private:
                              std::size_t begin, std::size_t end);
     [[nodiscard]] int cards_per_row() const;
     services::companion::PanelDocument last_document_;
+    // Full-width rows (card rows + hairlines) whose size-request tracks
+    // panel width; text-view anchors allocate natural width otherwise.
+    struct TrackedRow {
+        GtkWidget* row = nullptr;
+        std::vector<GtkWidget*> cards;
+    };
+    std::vector<TrackedRow> width_rows_;
     int rendered_per_row_ = -1;
 
     static void on_close_clicked(GtkButton* /*button*/, gpointer data);

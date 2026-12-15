@@ -1080,9 +1080,14 @@ GtkWidget* CompanionPanel::make_card_row(
     const std::vector<PanelBlock>& blocks, std::size_t begin, std::size_t end) {
     auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_add_css_class(row, "realmheart-companion-panel-card-row");
+    // The row must claim the full text-view width; otherwise it
+    // shrink-wraps to natural card widths and never stretches.
+    gtk_widget_set_hexpand(row, TRUE);
     const bool single = end - begin == 1;
+    std::vector<GtkWidget*> cards;
     for (std::size_t i = begin; i < end; ++i) {
         GtkWidget* card = make_card_widget(blocks[i]);
+        cards.push_back(card);
         if (single) {
             // Lone card: centred, capped width (owner 12-13x).
             gtk_widget_set_halign(card, GTK_ALIGN_CENTER);
@@ -1093,6 +1098,9 @@ GtkWidget* CompanionPanel::make_card_row(
         }
         gtk_box_append(GTK_BOX(row), card);
     }
+    gtk_widget_set_size_request(
+        row, std::max(280, panel_w_ - 76), -1);
+    width_rows_.push_back(TrackedRow{row, cards});
     return row;
 }
 
@@ -1274,8 +1282,8 @@ void CompanionPanel::render(const PanelDocument& document) {
     GtkTextTag* gold_tag = ensure_tag(tag_table_, "panel-gold");
     tag_string(gold_tag, "foreground", "#ffd66b");
     GtkTextTag* body_tag = ensure_tag(tag_table_, "panel-body");
-    tag_int(body_tag, "line-spacing", 9);
-    tag_int(body_tag, "left-indent", 14);
+    tag_double(body_tag, "line-height", 1.3);
+    tag_int(body_tag, "indent", 14);
     tag_int(h1, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h2 = ensure_tag(tag_table_, "panel-h2");
     tag_double(h2, "scale", 1.35);
@@ -1299,6 +1307,7 @@ void CompanionPanel::render(const PanelDocument& document) {
         gtk_text_view_add_child_at_anchor(text_view_, child, anchor);
     };
 
+    width_rows_.clear();
     rendered_per_row_ = cards_per_row();
     for (std::size_t block_index = 0; block_index < document.blocks.size();) {
         const PanelBlock& block = document.blocks[block_index];
@@ -1335,7 +1344,9 @@ void CompanionPanel::render(const PanelDocument& document) {
             GtkTextTag* tag = block.level <= 1 ? h1 : (block.level == 2 ? h2 : (block.level == 3 ? h3 : heading_tag));
             gtk_text_buffer_apply_tag(buffer, tag, &start, &iter);
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
-            insert_child(make_hairline_widget(false));
+            GtkWidget* hairline = make_hairline_widget(false);
+            insert_child(hairline);
+            width_rows_.push_back(TrackedRow{hairline, {}});
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
@@ -1407,12 +1418,16 @@ void CompanionPanel::render(const PanelDocument& document) {
             break;
         case PanelBlockKind::HorizontalRule:
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
-            insert_child(make_hairline_widget(true));
+            GtkWidget* hairline = make_hairline_widget(true);
+            insert_child(hairline);
+            width_rows_.push_back(TrackedRow{hairline, {}});
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
         ++block_index;
     }
+    // Equalize card slots / row widths for the current panel width.
+    apply_panel_geometry();
 }
 
 // (Link activation lives in panel_text_clicked gestures — see anon helpers.)
@@ -1481,6 +1496,30 @@ void CompanionPanel::apply_panel_geometry_now() {
             gtk_widget_set_size_request(panel_root_, panel_w_, panel_h_);
         }
         gtk_widget_queue_resize(window_);
+        const int row_width = std::max(280, panel_w_ - 76);
+        for (const TrackedRow& tracked : width_rows_) {
+            if (tracked.row == nullptr) {
+                continue;
+            }
+            gtk_widget_set_size_request(tracked.row, row_width, -1);
+            const auto& cards = tracked.cards;
+            if (cards.size() > 1) {
+                // Equal slots: box surplus-sharing on differing
+                // naturals would drift uneven (measured 255/222/169).
+                const int slot = (row_width - 12 * static_cast<int>(cards.size() - 1)) /
+                                 static_cast<int>(cards.size());
+                for (GtkWidget* card : cards) {
+                    gtk_widget_set_size_request(card, std::max(160, slot), -1);
+                }
+            } else if (cards.size() == 1) {
+                gtk_widget_set_size_request(
+                    cards[0],
+                    std::min(640, std::max(280, panel_w_ - 48)), -1);
+            }
+        }
+        if (text_view_ != nullptr) {
+            gtk_widget_queue_resize(GTK_WIDGET(text_view_));
+        }
     }
 }
 
