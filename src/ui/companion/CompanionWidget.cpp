@@ -866,6 +866,10 @@ void CompanionController::build_window() {
         auto* avatar_overlay = gtk_overlay_new();
         strip_agent_avatar_ = make_avatar_widget(true);
         strip_user_avatar_ = make_avatar_widget(false);
+        // Centre vertically in the pill (make_avatar_widget defaults
+        // to START for transcript rows; strip pill reads off-centre).
+        gtk_widget_set_valign(strip_agent_avatar_, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(strip_user_avatar_, GTK_ALIGN_CENTER);
         gtk_overlay_set_child(GTK_OVERLAY(avatar_overlay), strip_agent_avatar_);
         gtk_overlay_add_overlay(GTK_OVERLAY(avatar_overlay), strip_user_avatar_);
         gtk_widget_set_visible(strip_user_avatar_, FALSE);
