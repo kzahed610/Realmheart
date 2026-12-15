@@ -1162,7 +1162,7 @@ path = "$XDG_CONFIG_HOME/systemd/user/realmheart-doctor-boot.service"
 [[artifacts]]
 id = "companion.plugin.init"
 component_id = "hermes-companion"
-path = "$HOME/.hermes/plugins/realmheart-companion/__init__.py"
+path = "$HERMES_HOME/plugins/realmheart-companion/__init__.py"
 type = "file"
 required = true
 ownership = "user"
@@ -1172,7 +1172,7 @@ source = "plugins/realmheart-companion/__init__.py"
 [[artifacts]]
 id = "companion.plugin.manifest"
 component_id = "hermes-companion"
-path = "$HOME/.hermes/plugins/realmheart-companion/plugin.yaml"
+path = "$HERMES_HOME/plugins/realmheart-companion/plugin.yaml"
 type = "file"
 required = true
 ownership = "user"

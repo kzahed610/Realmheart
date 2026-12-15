@@ -50,7 +50,11 @@ def default_templates_dir() -> Path:
     return candidates[0]
 
 
-def init_proactivity_tree(config_home: Path, templates_dir: Path | None = None) -> dict:
+def init_proactivity_tree(
+    config_home: Path,
+    templates_dir: Path | None = None,
+    profile: str | None = None,
+) -> dict:
     """Create the runtime tree, copying templates copy-if-absent.
 
     Returns a report dict: root, created_dirs, copied,
@@ -99,6 +103,12 @@ def init_proactivity_tree(config_home: Path, templates_dir: Path | None = None) 
             f"{tdir}); runtime tree left empty except dirs/logs"
         )
 
+    if profile is not None:
+        from .hermes_profiles import write_recorded_profile
+
+        profile_path = write_recorded_profile(Path(config_home), profile)
+        report["profile"] = profile
+        report["profile_path"] = str(profile_path)
     audit = root / "logs" / "audit.jsonl"
     if not audit.exists():
         audit.touch()

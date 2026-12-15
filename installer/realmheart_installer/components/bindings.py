@@ -126,9 +126,24 @@ def _run_hermes_plugin_command(hermes: str, verb: str) -> tuple[bool, str]:
     already installed by the generic engine at this point, so an enable
     failure degrades to a recorded warning, not an install failure.
     """
+    # Target the profile recorded at install time (default = no
+    # flag; --profile default would fall through to the sticky
+    # active_profile in Hermes' own pre-parse).
+    from ..hermes_profiles import (
+        DEFAULT_PROFILE,
+        recorded_profile_name,
+    )
+
+    profile_args: list[str] = []
+    try:
+        recorded = recorded_profile_name(_proactivity_config_home())
+    except Exception:  # best-effort: bindings never fail the install
+        recorded = DEFAULT_PROFILE
+    if recorded != DEFAULT_PROFILE:
+        profile_args = ["--profile", recorded]
     try:
         completed = subprocess.run(
-            [hermes, "plugins", verb, "realmheart-companion"],
+            [hermes, *profile_args, "plugins", verb, "realmheart-companion"],
             capture_output=True, text=True, timeout=30, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -412,6 +412,18 @@ class UninstallPlanner:
             ))
         return tuple(sorted(comparisons, key=lambda item: item.target))
 
+    def _hermes_home(self) -> Path:
+        from ..hermes_profiles import (
+            hermes_home_for_name,
+            hermes_root,
+            recorded_profile_name,
+        )
+
+        return hermes_home_for_name(
+            hermes_root(self.paths.home),
+            recorded_profile_name(self.paths.config_home),
+        )
+
     def _expand_path(self, value: str) -> str:
         replacements = {
             "$PREFIX": str(self.prefix),
@@ -420,6 +432,7 @@ class UninstallPlanner:
             "$HOME": str(self.paths.home),
             "$XDG_CONFIG_HOME": str(self.paths.config_home),
             "$XDG_STATE_HOME": str(self.paths.state_home),
+            "$HERMES_HOME": str(self._hermes_home()),
         }
         rendered = value
         for token in sorted(replacements, key=len, reverse=True):

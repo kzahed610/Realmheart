@@ -94,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report-id", help="diagnostic incident id for report-inspect/report-remove")
     parser.add_argument("--transaction-id", help="transaction id for recovery-inspect/recovery-rollback/recovery-acknowledge")
     parser.add_argument("--install-dependencies", action="store_true", help="with dependencies: allow pacman to install the proposed missing packages")
+    parser.add_argument("--proactivity-profile", help="Hermes profile for proactivity (cron jobs + companion plugin); default: detected default profile")
     parser.add_argument("--yes", action="store_true", help="confirm proposed package/live installation without the initial confirmation prompt")
     parser.add_argument("--decision", choices=[item.value for item in FinalAction], help="explicit final action for degraded/failed installs")
     parser.add_argument("--uninstall-config", choices=[item.value for item in UninstallConfigAction], help="uninstall config policy: keep current config or restore the permanent pre-Realmheart baseline")
@@ -467,6 +468,39 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "dependencies":
                 return _run_dependencies(args, paths, context, snapshot, runner, transaction_id)
 
+            # Proactivity profile: detect Hermes profiles, default to
+            # the default profile unless --proactivity-profile or an
+            # interactive choice says otherwise. Recorded early (for
+            # install) so plugin binding reads the same choice.
+            from .hermes_profiles import choose_profile, detect_profiles
+
+            try:
+                detected_profiles = detect_profiles(paths.home)
+                interactive = (
+                    sys.stdin.isatty()
+                    and not args.yes
+                    and not args.json
+                    and args.command == "install"
+                )
+                chosen_profile = choose_profile(
+                    detected_profiles,
+                    args.proactivity_profile,
+                    interactive=interactive,
+                    input_fn=input if interactive else None,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+            if args.command == "install":
+                try:
+                    from .proactivity_init import init_proactivity_tree
+
+                    init_proactivity_tree(
+                        paths.config_home, profile=chosen_profile.name
+                    )
+                except Exception as exc:  # best-effort; bindings retry later
+                    print(f"warning: proactivity tree init: {exc}", file=sys.stderr)
+                if not args.json:
+                    print(f"Hermes profile for proactivity: {chosen_profile.name}")
             registry = load_manifest(_SOURCE_ROOT / "components")
             plan = InstallationPlanner(
                 paths=paths,
@@ -475,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
                 registry=registry,
                 runner=runner,
                 transaction_id=transaction_id,
+                hermes_profile=chosen_profile.name,
             ).build()
 
             if context is not None:
@@ -620,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
                     plan = InstallationPlanner(
                         paths=paths, source_root=_SOURCE_ROOT, snapshot=snapshot, registry=registry,
                         runner=runner, transaction_id=transaction_id,
+                        hermes_profile=chosen_profile.name,
                     ).build()
                     context.transaction.metadata["post_package_preflight"] = to_jsonable(snapshot)
                     context.transaction.metadata["plan_digest"] = plan.plan_digest

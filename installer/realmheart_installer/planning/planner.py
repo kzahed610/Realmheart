@@ -18,6 +18,7 @@ from realmheart_maintenance.manifest import ManifestError, ManifestRegistry
 
 from ..components.bindings import InstallerBindingRegistry, default_installer_bindings
 from ..context import XdgPaths
+from ..hermes_profiles import hermes_home_for_name, hermes_root
 from ..environment.capabilities import RequirementLevel
 from ..environment.installation import InstallOrigin
 from ..environment.preflight import EnvironmentSnapshot, PreflightState
@@ -77,6 +78,7 @@ class InstallationPlanner:
         prefix: Path = DEFAULT_PREFIX,
         sysconf: Path = DEFAULT_SYSCONF,
         pacman_adapter: PacmanAdapter | None = None,
+        hermes_profile: str = "default",
     ) -> None:
         self.paths = paths
         self.source_root = Path(source_root)
@@ -89,6 +91,7 @@ class InstallationPlanner:
         self.sysconf = Path(sysconf)
         self.libexec = self.prefix / "libexec"
         self.pacman_adapter = pacman_adapter
+        self.hermes_profile = hermes_profile
 
     def build(self) -> InstallationPlan:
         blockers: list[str] = []
@@ -902,6 +905,11 @@ class InstallationPlanner:
             "$PREFIX": str(self.prefix),
             "$LIBEXEC": str(self.libexec),
             "$SYSCONF": str(self.sysconf),
+            "$HERMES_HOME": str(
+                hermes_home_for_name(
+                    hermes_root(self.paths.home), self.hermes_profile
+                )
+            ),
         }
         result = template
         for token in sorted(replacements, key=len, reverse=True):
