@@ -908,6 +908,7 @@ void CompanionPanel::show_document(const PanelDocument& document, const std::str
     if (window_ == nullptr) {
         build_window();
     }
+    last_document_ = document;
     const std::string effective_title = !title.empty() ? title : document.title;
     gtk_label_set_markup(
         GTK_LABEL(title_label_),
@@ -1068,6 +1069,31 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
         gtk_widget_set_visible(GTK_WIDGET(picture), FALSE);
     }
     return box;
+}
+
+int CompanionPanel::cards_per_row() const {
+    // 190px per card slot: 760px default panel -> 4 across (owner cap).
+    return std::clamp(panel_w_ / 190, 1, 12);
+}
+
+GtkWidget* CompanionPanel::make_card_row(
+    const std::vector<PanelBlock>& blocks, std::size_t begin, std::size_t end) {
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_add_css_class(row, "realmheart-companion-panel-card-row");
+    const bool single = end - begin == 1;
+    for (std::size_t i = begin; i < end; ++i) {
+        GtkWidget* card = make_card_widget(blocks[i]);
+        if (single) {
+            // Lone card: centred, capped width (owner 12-13x).
+            gtk_widget_set_halign(card, GTK_ALIGN_CENTER);
+            gtk_widget_set_size_request(
+                card, std::min(520, std::max(280, panel_w_ - 48)), -1);
+        } else {
+            gtk_widget_set_hexpand(card, TRUE);
+        }
+        gtk_box_append(GTK_BOX(row), card);
+    }
+    return row;
 }
 
 GtkWidget* CompanionPanel::make_card_widget(
@@ -1244,14 +1270,17 @@ void CompanionPanel::render(const PanelDocument& document) {
     GtkTextTag* h1 = ensure_tag(tag_table_, "panel-h1");
     tag_double(h1, "scale", 1.5);
     tag_string(h1, "foreground", "#ffd66b");
+    tag_string(h1, "family", "Google Sans Flex");
     GtkTextTag* gold_tag = ensure_tag(tag_table_, "panel-gold");
     tag_string(gold_tag, "foreground", "#ffd66b");
     GtkTextTag* body_tag = ensure_tag(tag_table_, "panel-body");
-    tag_int(body_tag, "line-spacing", 5);
+    tag_int(body_tag, "line-spacing", 9);
+    tag_int(body_tag, "left-indent", 14);
     tag_int(h1, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h2 = ensure_tag(tag_table_, "panel-h2");
     tag_double(h2, "scale", 1.35);
     tag_string(h2, "foreground", "#e3bc5e");
+    tag_string(h2, "family", "Google Sans Flex");
     tag_int(h2, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h3 = ensure_tag(tag_table_, "panel-h3");
     tag_double(h3, "scale", 1.18);
@@ -1270,8 +1299,34 @@ void CompanionPanel::render(const PanelDocument& document) {
         gtk_text_view_add_child_at_anchor(text_view_, child, anchor);
     };
 
-    for (const PanelBlock& block : document.blocks) {
+    rendered_per_row_ = cards_per_row();
+    for (std::size_t block_index = 0; block_index < document.blocks.size();) {
+        const PanelBlock& block = document.blocks[block_index];
+        if (block.kind == PanelBlockKind::Card) {
+            // Consecutive cards flow into horizontal rows (owner
+            // 12-13x): per-row count derives from panel width, so
+            // resizing reflows them (see apply_panel_geometry_now).
+            std::size_t run_end = block_index + 1;
+            while (run_end < document.blocks.size() &&
+                   document.blocks[run_end].kind == PanelBlockKind::Card) {
+                ++run_end;
+            }
+            const std::size_t per_row =
+                static_cast<std::size_t>(std::max(1, rendered_per_row_));
+            for (std::size_t row_begin = block_index; row_begin < run_end;
+                 row_begin += per_row) {
+                const std::size_t row_end =
+                    std::min(run_end, row_begin + per_row);
+                gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+                insert_child(make_card_row(document.blocks, row_begin, row_end));
+                gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            }
+            block_index = run_end;
+            continue;
+        }
         switch (block.kind) {
+        case PanelBlockKind::Card:
+            break; // handled above the switch (flow rows)
         case PanelBlockKind::Heading: {
             const int start_offset = gtk_text_iter_get_offset(&iter);
             insert_runs(buffer, &iter, block.runs);
@@ -1345,11 +1400,6 @@ void CompanionPanel::render(const PanelDocument& document) {
             insert_child(make_chart_widget(block));
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
-        case PanelBlockKind::Card:
-            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
-            insert_child(make_card_widget(block));
-            gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
-            break;
         case PanelBlockKind::Diagram:
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             insert_child(make_diagram_widget(block));
@@ -1361,6 +1411,7 @@ void CompanionPanel::render(const PanelDocument& document) {
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
+        ++block_index;
     }
 }
 
@@ -1409,6 +1460,16 @@ void CompanionPanel::apply_panel_geometry_now() {
                          std::max(0, panel_x_));
     gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP,
                          std::max(0, panel_y_));
+    if (!last_document_.empty() && cards_per_row() != rendered_per_row_ &&
+        scrolled_ != nullptr) {
+        // Card flow count changed with width: re-render in place,
+        // preserving scroll position.
+        GtkAdjustment* vadjustment =
+            gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled_));
+        const double saved = gtk_adjustment_get_value(vadjustment);
+        render(last_document_);
+        gtk_adjustment_set_value(vadjustment, saved);
+    }
     if (panel_w_ != applied_w_ || panel_h_ != applied_h_) {
         applied_w_ = panel_w_;
         applied_h_ = panel_h_;

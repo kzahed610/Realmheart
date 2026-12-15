@@ -41,6 +41,11 @@ private:
     GtkWidget* make_chart_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_diagram_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_card_widget(const services::companion::PanelBlock& block);
+    GtkWidget* make_card_row(const std::vector<services::companion::PanelBlock>& blocks,
+                             std::size_t begin, std::size_t end);
+    [[nodiscard]] int cards_per_row() const;
+    services::companion::PanelDocument last_document_;
+    int rendered_per_row_ = -1;
 
     static void on_close_clicked(GtkButton* /*button*/, gpointer data);
     static gboolean on_close_request(GtkWidget* /*window*/, gpointer data);
