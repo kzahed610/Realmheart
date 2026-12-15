@@ -5695,9 +5695,6 @@ void CompanionController::build_settings_page() {
                                  "realmheart-companion-list-detail");
         gtk_widget_add_css_class(surface_voice_btn_,
                                  "realmheart-companion-list-detail");
-        gtk_label_set_xalign(GTK_LABEL(gtk_check_button_get_label(
-                                 GTK_CHECK_BUTTON(surface_text_btn_))),
-                             0.0f);
         g_signal_connect(surface_voice_btn_, "toggled",
                          G_CALLBACK(on_surface_mode_toggled), this);
         g_signal_connect(surface_text_btn_, "toggled",
