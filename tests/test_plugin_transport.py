@@ -286,3 +286,20 @@ class ElementsTranslationTests(unittest.TestCase):
         })
         self.assertEqual(out, "panel shown")
         self.assertEqual(seen["document"]["blocks"][0]["text"], "doc")
+
+
+    def test_diagram_and_mermaid_elements(self) -> None:
+        out, seen = self._capture({
+            "elements": [
+                {"type": "diagram", "title": "Flow", "direction": "LR",
+                 "nodes": [{"id": "a", "label": "Alpha"}, {"id": "b"}],
+                 "edges": [{"from": "a", "to": "b", "label": "go"}, {"from": "x"}]},
+                {"type": "mermaid", "source": "graph TD\nX --> Y"},
+                {"type": "image", "url": "https://img.test/x.png", "alt": "pic"},
+            ],
+        })
+        self.assertEqual(out, "panel shown")
+        blocks = seen["document"]["blocks"]
+        self.assertEqual([b["kind"] for b in blocks], ["diagram", "mermaid", "image"])
+        self.assertEqual(len(blocks[0]["edges"]), 1)
+        self.assertEqual(blocks[2]["src"], "https://img.test/x.png")

@@ -162,7 +162,7 @@ def _elements_to_blocks(elements) -> list:
         elif kind == "divider":
             blocks.append({"kind": "hr"})
         elif kind == "image":
-            src = str(element.get("path") or element.get("src") or "")
+            src = str(element.get("path") or element.get("url") or element.get("src") or "")
             if src:
                 blocks.append({"kind": "image", "src": src, "alt": str(element.get("alt", ""))})
         elif kind == "chart":
@@ -186,6 +186,38 @@ def _elements_to_blocks(elements) -> list:
                         rows.append([str(c) if not isinstance(c, (int, float)) else c for c in row])
             if rows:
                 blocks.append({"kind": "table", "rows": rows})
+        elif kind == "diagram":
+            nodes = element.get("nodes")
+            edges = element.get("edges")
+            node_list = []
+            if isinstance(nodes, list):
+                for node in nodes:
+                    if isinstance(node, dict) and node.get("id"):
+                        node_list.append({
+                            "id": str(node["id"]),
+                            "label": str(node.get("label", node["id"])),
+                        })
+            edge_list = []
+            if isinstance(edges, list):
+                for edge in edges:
+                    if isinstance(edge, dict) and edge.get("from") and edge.get("to"):
+                        edge_list.append({
+                            "from": str(edge["from"]),
+                            "to": str(edge["to"]),
+                            "label": str(edge.get("label", "")),
+                        })
+            if node_list:
+                blocks.append({
+                    "kind": "diagram",
+                    "title": str(element.get("title", "")),
+                    "direction": str(element.get("direction", "TD")),
+                    "nodes": node_list,
+                    "edges": edge_list,
+                })
+        elif kind == "mermaid":
+            source = str(element.get("source", ""))
+            if source:
+                blocks.append({"kind": "mermaid", "source": source})
         elif kind == "markdown":
             text = str(element.get("text", ""))
             if text:
@@ -630,9 +662,12 @@ def register(ctx) -> None:
                             "Pre-styled elements (PREFERRED): data only, aesthetics are baked in. "
                             "Types: heading {text, level 1-3}, text {text} (markdown-lite inline ok), "
                             "card {title, text}, kv {items: [{k, v}]}, list {items: [strings], ordered?}, "
-                            "code {text}, divider {}, image {path, alt?}, "
+                            "code {text}, divider {}, image {path (disk) or url (http/s, fetched bounded), alt?}, "
+                            "diagram {title?, direction?, nodes: [{id, label}], edges: [{from, to, label?}]}, "
+                            "mermaid {source}, "
                             "chart {chart_type: bar|line|pie, title?, categories[], series: [{label, values[]}]}, "
-                            "table {headers?, rows[][]}, markdown {text}."
+                            "table {headers?, rows[][]}, markdown {text}. "
+                            "Inline **bold**, *italic*, `code` emphasis works in every text field, titles included."
                         ),
                         "items": {"type": "object"},
                     },

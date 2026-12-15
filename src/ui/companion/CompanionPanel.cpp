@@ -2,6 +2,8 @@
 
 #include "ui/LayerSurface.hpp"
 
+#include "services/companion/VoiceSetup.hpp"
+
 #include <gdk/gdk.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
@@ -13,6 +15,9 @@
 #include <optional>
 #include <utility>
 #include <vector>
+
+#include <filesystem>
+#include <thread>
 
 #include <poll.h>
 #include <fcntl.h>
@@ -805,7 +810,9 @@ void CompanionPanel::show_document(const PanelDocument& document, const std::str
         build_window();
     }
     const std::string effective_title = !title.empty() ? title : document.title;
-    gtk_label_set_text(GTK_LABEL(title_label_), effective_title.c_str());
+    gtk_label_set_markup(
+        GTK_LABEL(title_label_),
+        services::companion::panel_md_to_pango_markup(effective_title).c_str());
     render(document);
     gtk_window_present(GTK_WINDOW(window_));
 }
@@ -827,7 +834,9 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
     gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
     bool loaded = false;
     std::string cache_key;
-    if (!image.bytes.empty()) {
+    if (!image.remote_url.empty()) {
+        cache_key = "url:" + image.remote_url;
+    } else if (!image.bytes.empty()) {
         std::uint64_t hash = 1469598103934665603ULL;
         for (const std::uint8_t byte : image.bytes) {
             hash ^= byte;
@@ -864,6 +873,86 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
             }
         }
     }
+    if (texture == nullptr && !image.remote_url.empty()) {
+        // Bounded async remote fetch (owner 12-13w): disk cache keyed
+        // by URL hash; arrival is re-gated by the dimension probe, so
+        // a bad payload degrades to the alt caption. The generation
+        // guard drops arrivals from superseded renders.
+        const char* state_dir = g_get_user_state_dir();
+        std::string dest;
+        if (state_dir != nullptr) {
+            GChecksum* sum = g_checksum_new(G_CHECKSUM_SHA256);
+            g_checksum_update(
+                sum, reinterpret_cast<const guchar*>(image.remote_url.data()),
+                static_cast<gssize>(image.remote_url.size()));
+            const char* hex = g_checksum_get_string(sum);
+            dest = std::string(state_dir) +
+                   "/realmheart/companion/panel-images/" +
+                   (hex != nullptr ? hex : "") + ".img";
+            g_checksum_free(sum);
+        }
+        if (!dest.empty() && std::filesystem::is_regular_file(dest)) {
+            if (auto file_bytes = read_capped_file(dest)) {
+                texture = load_gated_texture(*file_bytes);
+            }
+            if (texture != nullptr && !cache_key.empty()) {
+                if (texture_cache_.size() >= 8) {
+                    for (auto& [key, owned] : texture_cache_) {
+                        (void)key;
+                        g_object_unref(owned);
+                    }
+                    texture_cache_.clear();
+                }
+                texture_cache_.emplace(cache_key, texture);
+            }
+        }
+        if (texture == nullptr && !dest.empty()) {
+            struct RemoteImageRequest {
+                std::string dest;
+                GtkPicture* picture = nullptr;
+                CompanionPanel* panel = nullptr;
+                std::uint64_t generation = 0;
+                std::vector<std::uint8_t> bytes;
+            };
+            auto* request = new RemoteImageRequest{
+                dest, picture, this, render_generation_, {}};
+            g_object_ref(picture);
+            const std::string url = image.remote_url;
+            std::thread([request, url]() {
+                std::error_code ec;
+                std::filesystem::create_directories(
+                    std::filesystem::path(request->dest).parent_path(), ec);
+                auto fetcher =
+                    services::companion::default_voice_fetcher(nullptr);
+                std::string error;
+                if (fetcher(url, request->dest, 10, 8ull * 1024 * 1024, error)) {
+                    if (auto file_bytes = read_capped_file(request->dest)) {
+                        request->bytes = std::move(*file_bytes);
+                    }
+                }
+                g_idle_add(
+                    +[](gpointer data) -> gboolean {
+                        auto* req = static_cast<RemoteImageRequest*>(data);
+                        if (req->panel != nullptr &&
+                            req->panel->render_generation_ == req->generation &&
+                            !req->bytes.empty()) {
+                            if (GdkTexture* tex =
+                                    load_gated_texture(req->bytes)) {
+                                gtk_picture_set_paintable(
+                                    req->picture, GDK_PAINTABLE(tex));
+                                gtk_widget_set_visible(
+                                    GTK_WIDGET(req->picture), TRUE);
+                                g_object_unref(tex);
+                            }
+                        }
+                        g_object_unref(req->picture);
+                        delete req;
+                        return G_SOURCE_REMOVE;
+                    },
+                    request);
+            }).detach();
+        }
+    }
     if (texture != nullptr) {
         gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
         loaded = true;
@@ -887,7 +976,11 @@ GtkWidget* CompanionPanel::make_card_widget(
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
     gtk_widget_add_css_class(box, "realmheart-companion-panel-card");
     if (!block.card_title.empty()) {
-        auto* title = gtk_label_new(block.card_title.c_str());
+        auto* title = gtk_label_new(nullptr);
+        gtk_label_set_markup(
+            GTK_LABEL(title),
+            services::companion::panel_md_to_pango_markup(block.card_title)
+                .c_str());
         gtk_widget_add_css_class(title, "realmheart-companion-panel-card-title");
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
         gtk_box_append(GTK_BOX(box), title);
@@ -947,7 +1040,11 @@ GtkWidget* CompanionPanel::make_chart_widget(const PanelBlock& block) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_hexpand(box, TRUE);
     if (!block.chart.title.empty()) {
-        auto* title = gtk_label_new(block.chart.title.c_str());
+        auto* title = gtk_label_new(nullptr);
+        gtk_label_set_markup(
+            GTK_LABEL(title),
+            services::companion::panel_md_to_pango_markup(block.chart.title)
+                .c_str());
         gtk_widget_add_css_class(title, "realmheart-companion-panel-title");
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
         gtk_box_append(GTK_BOX(box), title);
@@ -968,7 +1065,11 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_hexpand(box, TRUE);
     if (!block.diagram.title.empty()) {
-        auto* title = gtk_label_new(block.diagram.title.c_str());
+        auto* title = gtk_label_new(nullptr);
+        gtk_label_set_markup(
+            GTK_LABEL(title),
+            services::companion::panel_md_to_pango_markup(block.diagram.title)
+                .c_str());
         gtk_widget_add_css_class(title, "realmheart-companion-panel-title");
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
         gtk_box_append(GTK_BOX(box), title);
@@ -994,6 +1095,7 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
 }
 
 void CompanionPanel::render(const PanelDocument& document) {
+    ++render_generation_;
     GtkTextBuffer* buffer = gtk_text_view_get_buffer(text_view_);
     tag_table_ = gtk_text_buffer_get_tag_table(buffer);
     gtk_text_buffer_set_text(buffer, "", 0);

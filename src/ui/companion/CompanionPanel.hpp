@@ -4,6 +4,7 @@
 
 #include <gtk/gtk.h>
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -55,6 +56,7 @@ private:
     GtkTextTagTable* tag_table_ = nullptr;
     std::vector<GtkTextTag*> link_tags_; // tracked for removal on re-render
     std::map<std::string, GdkTexture*> texture_cache_; // dedupe decodes; owns refs
+    std::uint64_t render_generation_ = 0; // guards async remote-image swaps
 };
 
 } // namespace realmheart::ui::companion

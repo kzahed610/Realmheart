@@ -515,7 +515,7 @@ void test_json_document_builder() {
     require(parsed.has_value(), "json: parses");
     const auto doc = panel_document_from_json(*parsed);
     require(doc.has_value() && doc->title == "Dash", "json: root shape + title");
-    require(doc->blocks.size() == 6, "json: unknown/bad blocks skipped (heading,para,chart,diagram,mermaid,image-alt)");
+    require(doc->blocks.size() == 6, "json: unknown/bad blocks skipped (heading,para,chart,diagram,mermaid,image)");
     require(doc->blocks[0].kind == PanelBlockKind::Heading && doc->blocks[0].level == 6,
             "json: heading level clamped");
     require(doc->blocks[2].kind == PanelBlockKind::Chart && doc->blocks[2].chart.series.size() == 1 &&
@@ -526,13 +526,22 @@ void test_json_document_builder() {
             "json: diagram implicit endpoint node");
     require(doc->blocks[4].kind == PanelBlockKind::Diagram && doc->blocks[4].diagram.nodes.size() == 2,
             "json: mermaid block");
-    require(doc->blocks[5].kind == PanelBlockKind::Paragraph &&
-                runs_text(doc->blocks[5].runs) == "remote",
-            "json: remote image degraded to alt");
+    require(doc->blocks[5].kind == PanelBlockKind::Image &&
+                doc->blocks[5].image.remote_url == "https://evil.test/x.png" &&
+                doc->blocks[5].image.alt == "remote",
+            "json: remote image kept as fetched-url image (owner 12-13w)");
     require(!panel_document_from_json(JsonValue::parse("[1,2]").value()).has_value(),
             "json: non-object root rejected");
     require(!panel_document_from_json(JsonValue::parse(R"({"title":"x"})").value()).has_value(),
             "json: missing blocks rejected");
+    {
+        const std::string markup =
+            panel_md_to_pango_markup("x <b>inj</b> **yes** `tc`");
+        require(markup.find("&lt;b&gt;") != std::string::npos &&
+                    markup.find("<b>yes</b>") != std::string::npos &&
+                    markup.find("<tt>tc</tt>") != std::string::npos,
+                "markup: escapes literals, wraps emphasis");
+    }
     {
         const auto card_parsed = JsonValue::parse(
             R"({"blocks":[{"kind":"card","title":"Heads up","text":"Body **b** text"}]})");

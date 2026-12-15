@@ -29,6 +29,7 @@ struct PanelRun {
 };
 
 struct PanelImage {
+    std::string remote_url;          // http(s) URL (structured builder only); empty otherwise
     std::string path;                // local filesystem path (file:// stripped), or empty
     std::vector<std::uint8_t> bytes; // decoded data-URI payload, or empty
     std::string mime;                // data-URI mime type (image/...), or empty
@@ -125,6 +126,11 @@ PanelDocument parse_panel_html(const std::string& html);
 // pipe tables, **bold**, *italic*, `code`, [links](https/mailto only),
 // ![images](local or data-URI only). Anything else is plain text.
 PanelDocument parse_panel_markdown(const std::string& markdown);
+
+// Markdown-lite -> escaped Pango markup for GtkLabel titles (emphasis
+// works in panel/card/chart/diagram titles; literal text is escaped so
+// agent-supplied markup can never inject tags).
+std::string panel_md_to_pango_markup(const std::string& text);
 
 // Link policy sink check (http/https/mailto only), shared with the panel
 // surface so hand-built runs are re-validated before any launch.

@@ -2301,6 +2301,45 @@ PanelDiagram parse_mermaid_diagram(const std::string& source) {
     return diagram;
 }
 
+std::string panel_md_to_pango_markup(const std::string& text) {
+    const auto escape = [](const std::string& raw) {
+        std::string out;
+        out.reserve(raw.size());
+        for (const char c : raw) {
+            switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out += c; break;
+            }
+        }
+        return out;
+    };
+    std::string out;
+    for (const PanelRun& run : md_runs(text)) {
+        std::string piece = escape(run.text);
+        if (run.code) {
+            piece = "<tt>" + piece + "</tt>";
+        }
+        if (run.italic) {
+            piece = "<i>" + piece + "</i>";
+        }
+        if (run.bold) {
+            piece = "<b>" + piece + "</b>";
+        }
+        if (run.underline) {
+            piece = "<u>" + piece + "</u>";
+        }
+        if (!run.link_url.empty() && panel_link_url_allowed(run.link_url)) {
+            piece = "<a href=\"" + escape(run.link_url) + "\">" + piece + "</a>";
+        }
+        out += piece;
+    }
+    return out;
+}
+
 std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
     if (!root.is_object()) {
         return std::nullopt;
@@ -2407,7 +2446,16 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
         } else if (kind == "image") {
             const std::string src = field_str(item, "src");
             const std::string alt = field_str(item, "alt");
-            if (auto image = classify_image_src(src, alt)) {
+            if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+                // Structured-builder remote image (owner 12-13w): the
+                // panel fetches bounded/async and gates on the image
+                // probe. HTML/markdown parsers keep alt-degradation.
+                PanelBlock block;
+                block.kind = PanelBlockKind::Image;
+                block.image.remote_url = src;
+                block.image.alt = alt;
+                document.blocks.push_back(std::move(block));
+            } else if (auto image = classify_image_src(src, alt)) {
                 PanelBlock block;
                 block.kind = PanelBlockKind::Image;
                 block.image = std::move(*image);
