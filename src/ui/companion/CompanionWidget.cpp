@@ -513,6 +513,23 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     start_panel_listener();
     start_voice_spotting();
     start_quiet_producer(); // H-01: §6.3 emitters (fullscreen/game/lock/apps)
+    if (std::getenv("REALMHEART_COMPANION_DEMO_STRIP_ANIM") != nullptr) {
+        // Screenshot hook: animated strip entrance on the mapped widget.
+        g_timeout_add(1500,
+                      +[](gpointer data) -> gboolean {
+                          auto* self = static_cast<CompanionController*>(data);
+                          self->set_revealed(true);
+                          g_timeout_add(800,
+                                        +[](gpointer data2) -> gboolean {
+                                            static_cast<CompanionController*>(data2)
+                                                ->set_voice_strip(true);
+                                            return G_SOURCE_REMOVE;
+                                        },
+                                        self);
+                          return G_SOURCE_REMOVE;
+                      },
+                      this);
+    }
     if (std::getenv("REALMHEART_COMPANION_DEMO_STRIP") != nullptr) {
         voice_phase_ = VoicePhase::Listening;
         set_voice_strip(true);
@@ -3728,8 +3745,10 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
         realmheart_vertical_reveal_clip_set_revealed(
             REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), FALSE);
         // Same formation-zone avoidance as enter (see phase2 note).
+        self->strip_settle_applied_ = false;
+        self->strip_settle_start_us_ = g_get_monotonic_time();
         self->strip_phase_source_ =
-            g_timeout_add(235, on_strip_exit_phase2, self);
+            g_timeout_add(16, on_strip_exit_phase2, self);
         return G_SOURCE_REMOVE; // strip_animating_ clears in phase2
     }
     return G_SOURCE_REMOVE;
@@ -3740,16 +3759,32 @@ gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
     if (self == nullptr) {
         return G_SOURCE_REMOVE;
     }
-    self->strip_phase_source_ = 0;
     if (!self->revealed_) {
+        self->strip_phase_source_ = 0;
         self->strip_animating_ = false;
         self->apply_voice_strip_mode(true);
         return G_SOURCE_REMOVE;
     }
-    self->apply_voice_strip_mode(true);
-    // Settle the surface resize (875x504 -> 815x96 + margins) behind
-    // the still-closed clip, then phase3 slides the pill DOWN in.
-    self->strip_phase_source_ = g_timeout_add(48, on_strip_enter_phase3, self);
+    if (!self->strip_settle_applied_) {
+        if (g_get_monotonic_time() - self->strip_anim_start_us_ < 235000) {
+            return G_SOURCE_CONTINUE; // clip still closing (phase1)
+        }
+        self->strip_settle_applied_ = true;
+        self->strip_settle_start_us_ = g_get_monotonic_time();
+        self->apply_voice_strip_mode(true);
+    }
+    // Deterministic settle: reveal only once the surface allocation
+    // actually reached the strip width. A fixed delay raced the
+    // compositor ack and the old 875-wide surface leaked into the
+    // first slide-down frames as a brief artefact (owner-hit).
+    const bool settled = gtk_widget_get_width(self->window_) == 815 ||
+                         g_get_monotonic_time() - self->strip_settle_start_us_ > 320000;
+    if (!settled) {
+        return G_SOURCE_CONTINUE;
+    }
+    self->strip_phase_source_ = 0;
+    self->strip_settle_applied_ = false;
+    self->on_strip_enter_phase3(self);
     return G_SOURCE_REMOVE;
 }
 
@@ -3783,9 +3818,22 @@ gboolean CompanionController::on_strip_exit_phase2(gpointer data) {
     if (self == nullptr) {
         return G_SOURCE_REMOVE;
     }
+    if (!self->strip_settle_applied_) {
+        if (g_get_monotonic_time() - self->strip_settle_start_us_ < 235000) {
+            return G_SOURCE_CONTINUE; // clip still closing (exit phase1)
+        }
+        self->strip_settle_applied_ = true;
+        self->strip_settle_start_us_ = g_get_monotonic_time();
+        self->apply_voice_strip_mode(false);
+    }
+    const bool settled = gtk_widget_get_width(self->window_) == 875 ||
+                         g_get_monotonic_time() - self->strip_settle_start_us_ > 320000;
+    if (!settled) {
+        return G_SOURCE_CONTINUE;
+    }
     self->strip_phase_source_ = 0;
+    self->strip_settle_applied_ = false;
     self->strip_animating_ = false;
-    self->apply_voice_strip_mode(false);
     if (self->revealed_) {
         // Chat slides DOWN from the top (clip open), same vertical
         // language as the enter path — no horizontal drift.
@@ -3823,6 +3871,7 @@ void CompanionController::set_voice_strip(bool strip) {
     // then the pill appears from the centre expanding sideways;
     // reverse shrinks to centre, then chat slides back open.
     strip_animating_ = true;
+    strip_anim_start_us_ = g_get_monotonic_time();
     if (strip) {
         realmheart_vertical_reveal_clip_set_revealed(
             REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), FALSE);
@@ -3830,7 +3879,7 @@ void CompanionController::set_voice_strip(bool strip) {
         // clip's pill-formation zone (<0.282), whose centred pill
         // slice clipping through the top shoulders read as a
         // weird top artefact (owner-hit bug 12-13s).
-        strip_phase_source_ = g_timeout_add(235, on_strip_enter_phase2, this);
+        strip_phase_source_ = g_timeout_add(16, on_strip_enter_phase2, this);
     } else {
         strip_anim_to_strip_ = false;
         const int cur_pill_w = strip_clip_overlay_ != nullptr

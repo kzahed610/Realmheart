@@ -286,6 +286,8 @@ private:
     bool strip_anim_to_strip_ = false;
     gint64 strip_anim_start_us_ = 0;
     gint64 strip_anim_dur_us_ = 300000;
+    bool strip_settle_applied_ = false; // phase2 apply() done, polling allocation
+    gint64 strip_settle_start_us_ = 0;
     int strip_anim_from_w_ = 0;
     int strip_anim_to_w_ = 0;
     int strip_anim_center_x_ = 0;
