@@ -151,8 +151,39 @@
 
 .realmheart-companion-panel-text {
   color: @rh_text;
-  font-size: 14px;
+  font-family: Roboto, "Noto Sans", sans-serif;
+  font-size: 15px;
   background-color: transparent;
+}
+
+.realmheart-companion-panel-card {
+  background-color: @rh_surface_variant;
+  border-left: 3px solid @rh_primary;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin: 2px 0;
+}
+
+.realmheart-companion-panel-card-title {
+  color: @rh_primary;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.realmheart-companion-panel-card-body {
+  color: @rh_text;
+  font-size: 14px;
+}
+
+.realmheart-companion-panel-table {
+  background-color: alpha(@rh_surface_variant, 0.5);
+  border-radius: 8px;
+  padding: 6px;
+}
+
+.realmheart-companion-panel-close:hover {
+  border-color: @rh_primary;
+  color: @rh_primary;
 }
 
 .realmheart-companion-panel-caption {

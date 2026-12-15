@@ -533,6 +533,17 @@ void test_json_document_builder() {
             "json: non-object root rejected");
     require(!panel_document_from_json(JsonValue::parse(R"({"title":"x"})").value()).has_value(),
             "json: missing blocks rejected");
+    {
+        const auto card_parsed = JsonValue::parse(
+            R"({"blocks":[{"kind":"card","title":"Heads up","text":"Body **b** text"}]})");
+        require(card_parsed.has_value(), "json card: parses");
+        const auto card_doc = panel_document_from_json(*card_parsed);
+        require(card_doc.has_value() && card_doc->blocks.size() == 1 &&
+                    card_doc->blocks[0].kind == PanelBlockKind::Card &&
+                    card_doc->blocks[0].card_title == "Heads up" &&
+                    runs_text(card_doc->blocks[0].runs) == "Body b text",
+                "json card: title + runs");
+    }
 }
 
 void test_builder_caps_and_quotes() {

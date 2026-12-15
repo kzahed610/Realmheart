@@ -110,6 +110,89 @@ def _send(payload: dict) -> dict:
     return reply
 
 
+def _elements_to_blocks(elements) -> list:
+    """Translate data-only panel elements to PanelDocument blocks.
+
+    Pre-baked element types (owner direction 12-13w): the agent
+    supplies data only; heading/card/kv styling is owned by the
+    panel renderer. Unknown/malformed elements are skipped.
+    """
+    blocks: list = []
+    if not isinstance(elements, list):
+        return blocks
+    for element in elements[:512]:
+        if not isinstance(element, dict):
+            continue
+        kind = str(element.get("type") or element.get("kind") or "").lower()
+        if kind == "heading":
+            text = str(element.get("text", ""))
+            if text:
+                level = element.get("level", 2)
+                level = level if isinstance(level, int) and 1 <= level <= 6 else 2
+                blocks.append({"kind": "heading", "level": level, "text": text})
+        elif kind in ("text", "paragraph"):
+            text = str(element.get("text", ""))
+            if text:
+                blocks.append({"kind": "paragraph", "text": text})
+        elif kind == "card":
+            title = str(element.get("title", ""))
+            text = str(element.get("text", ""))
+            if title or text:
+                blocks.append({"kind": "card", "title": title, "text": text})
+        elif kind == "kv":
+            rows = []
+            items = element.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        rows.append([str(item.get("k", "")), str(item.get("v", ""))])
+                    elif isinstance(item, (list, tuple)) and len(item) == 2:
+                        rows.append([str(item[0]), str(item[1])])
+            if rows:
+                blocks.append({"kind": "table", "rows": rows})
+        elif kind == "list":
+            items = element.get("items")
+            texts = [str(i) for i in items if isinstance(i, str)][:256] if isinstance(items, list) else []
+            if texts:
+                blocks.append({"kind": "list", "ordered": bool(element.get("ordered")), "items": texts})
+        elif kind == "code":
+            text = str(element.get("text", ""))
+            if text:
+                blocks.append({"kind": "code", "text": text})
+        elif kind == "divider":
+            blocks.append({"kind": "hr"})
+        elif kind == "image":
+            src = str(element.get("path") or element.get("src") or "")
+            if src:
+                blocks.append({"kind": "image", "src": src, "alt": str(element.get("alt", ""))})
+        elif kind == "chart":
+            chart = {
+                "kind": "chart",
+                "chart_type": str(element.get("chart_type") or element.get("chart_kind") or "bar"),
+                "title": str(element.get("title", "")),
+                "categories": element.get("categories") if isinstance(element.get("categories"), list) else [],
+                "series": element.get("series") if isinstance(element.get("series"), list) else [],
+            }
+            blocks.append(chart)
+        elif kind == "table":
+            rows = []
+            headers = element.get("headers")
+            if isinstance(headers, list) and headers:
+                rows.append([str(h) for h in headers])
+            raw_rows = element.get("rows")
+            if isinstance(raw_rows, list):
+                for row in raw_rows:
+                    if isinstance(row, list):
+                        rows.append([str(c) if not isinstance(c, (int, float)) else c for c in row])
+            if rows:
+                blocks.append({"kind": "table", "rows": rows})
+        elif kind == "markdown":
+            text = str(element.get("text", ""))
+            if text:
+                blocks.append({"kind": "markdown", "text": text})
+    return blocks
+
+
 def _companion_show_panel(args: dict, **_) -> str:
     if not isinstance(args, dict):
         args = {}
@@ -118,12 +201,17 @@ def _companion_show_panel(args: dict, **_) -> str:
         payload["title"] = str(args["title"])
     if isinstance(args.get("document"), dict):
         payload["document"] = args["document"]
+    elif isinstance(args.get("elements"), list) and args["elements"]:
+        blocks = _elements_to_blocks(args["elements"])
+        if not blocks:
+            return "Error: companion_show_panel elements produced no renderable blocks"
+        payload["document"] = {"title": str(args.get("title", "")), "blocks": blocks}
     elif isinstance(args.get("markdown"), str) and args["markdown"]:
         payload["markdown"] = args["markdown"]
     elif isinstance(args.get("html"), str) and args["html"]:
         payload["html"] = args["html"]
     else:
-        return "Error: companion_show_panel needs one of document, markdown, or html"
+        return "Error: companion_show_panel needs elements, document, markdown, or html"
     try:
         reply = _send(payload)
     except UnicodeDecodeError as exc:
@@ -522,8 +610,10 @@ def register(ctx) -> None:
         toolset="realmheart_companion",
         handler=_companion_show_panel,
         description=(
-            "Show a rich panel on the user's Realmheart companion surface: markdown, sanitised "
-            "HTML subset, charts, node diagrams, mermaid diagrams, tables, or images. Use for "
+            "Show a rich panel on the user's Realmheart companion surface. PREFERRED: pass "
+            "`elements` — pre-styled building blocks (heading, text, card, kv, list, code, divider, "
+            "image, chart, table) where you supply DATA ONLY and the panel owns the aesthetics. "
+            "Structured `document`, markdown, and sanitised HTML shortcuts also work. Use for "
             "thorough visual explanations outside the chat transcript. Never modifies the user's "
             "current app or document."
         ),
@@ -534,6 +624,18 @@ def register(ctx) -> None:
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Optional panel title."},
+                    "elements": {
+                        "type": "array",
+                        "description": (
+                            "Pre-styled elements (PREFERRED): data only, aesthetics are baked in. "
+                            "Types: heading {text, level 1-3}, text {text} (markdown-lite inline ok), "
+                            "card {title, text}, kv {items: [{k, v}]}, list {items: [strings], ordered?}, "
+                            "code {text}, divider {}, image {path, alt?}, "
+                            "chart {chart_type: bar|line|pie, title?, categories[], series: [{label, values[]}]}, "
+                            "table {headers?, rows[][]}, markdown {text}."
+                        ),
+                        "items": {"type": "object"},
+                    },
                     "document": _DOCUMENT_SCHEMA,
                     "markdown": {"type": "string", "description": "Markdown content (shortcut)."},
                     "html": {"type": "string", "description": "Sanitised-subset HTML (shortcut)."},

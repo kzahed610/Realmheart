@@ -47,6 +47,7 @@ enum class PanelBlockKind {
     HorizontalRule,
     Chart,
     Diagram,
+    Card,
 };
 
 struct PanelChartSeries {
@@ -98,6 +99,7 @@ struct PanelBlock {
     std::string code;                         // CodeBlock (verbatim)
     std::vector<std::vector<std::vector<PanelRun>>> rows; // rows -> cells -> runs
     PanelImage image;                                     // Image
+    std::string card_title;                             // Card
     PanelChart chart;                                     // Chart
     PanelDiagram diagram;                                 // Diagram
 

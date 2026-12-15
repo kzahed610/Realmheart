@@ -882,6 +882,30 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
     return box;
 }
 
+GtkWidget* CompanionPanel::make_card_widget(
+    const services::companion::PanelBlock& block) {
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_widget_add_css_class(box, "realmheart-companion-panel-card");
+    if (!block.card_title.empty()) {
+        auto* title = gtk_label_new(block.card_title.c_str());
+        gtk_widget_add_css_class(title, "realmheart-companion-panel-card-title");
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_box_append(GTK_BOX(box), title);
+    }
+    if (!block.runs.empty()) {
+        std::string body;
+        for (const auto& run : block.runs) {
+            body += run.text;
+        }
+        auto* label = gtk_label_new(body.c_str());
+        gtk_widget_add_css_class(label, "realmheart-companion-panel-card-body");
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+        gtk_box_append(GTK_BOX(box), label);
+    }
+    return box;
+}
+
 GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
     auto* grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
@@ -998,6 +1022,7 @@ void CompanionPanel::render(const PanelDocument& document) {
     tag_int(h3, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* code_tag = ensure_tag(tag_table_, "panel-code");
     tag_string(code_tag, "font", "monospace");
+    tag_string(code_tag, "background", "#171310");
     GtkTextTag* heading_tag = ensure_tag(tag_table_, "panel-heading");
     tag_int(heading_tag, "weight", PANGO_WEIGHT_BOLD);
 
@@ -1061,6 +1086,11 @@ void CompanionPanel::render(const PanelDocument& document) {
         case PanelBlockKind::Chart:
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             insert_child(make_chart_widget(block));
+            gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
+            break;
+        case PanelBlockKind::Card:
+            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            insert_child(make_card_widget(block));
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         case PanelBlockKind::Diagram:

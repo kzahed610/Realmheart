@@ -233,3 +233,56 @@ class VoiceConfigureConfirmTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ElementsTranslationTests(unittest.TestCase):
+    """Data-only elements -> PanelDocument blocks (owner 12-13w)."""
+
+    def _capture(self, args):
+        seen = {}
+        original = plugin._send
+
+        def fake_send(payload):
+            seen.update(payload)
+            return {"result": "panel shown"}
+
+        plugin._send = fake_send
+        try:
+            out = plugin._companion_show_panel(args)
+        finally:
+            plugin._send = original
+        return out, seen
+
+    def test_elements_translate_to_blocks(self) -> None:
+        out, seen = self._capture({
+            "title": "Demo",
+            "elements": [
+                {"type": "heading", "level": 2, "text": "Status"},
+                {"type": "card", "title": "CPU", "text": "at **42%**"},
+                {"type": "kv", "items": [{"k": "RAM", "v": "3.1G"}, ["Disk", "41G"]]},
+                {"type": "list", "items": ["one", "two"]},
+                {"type": "divider"},
+                {"type": "bogus", "text": "skip"},
+                {"type": "text", "text": ""},
+            ],
+        })
+        self.assertEqual(out, "panel shown")
+        blocks = seen["document"]["blocks"]
+        kinds = [b["kind"] for b in blocks]
+        self.assertEqual(kinds, ["heading", "paragraph"][:0] + ["heading", "card", "table", "list", "hr"])
+        self.assertEqual(blocks[1]["title"], "CPU")
+        self.assertEqual(blocks[2]["rows"], [["RAM", "3.1G"], ["Disk", "41G"]])
+        self.assertEqual(blocks[0]["level"], 2)
+
+    def test_elements_no_valid_blocks_errors(self) -> None:
+        out, seen = self._capture({"elements": [{"type": "bogus"}]})
+        self.assertTrue(out.startswith("Error:"))
+        self.assertNotIn("document", seen)
+
+    def test_document_still_wins_over_elements(self) -> None:
+        out, seen = self._capture({
+            "document": {"blocks": [{"kind": "paragraph", "text": "doc"}]},
+            "elements": [{"type": "text", "text": "elements"}],
+        })
+        self.assertEqual(out, "panel shown")
+        self.assertEqual(seen["document"]["blocks"][0]["text"], "doc")

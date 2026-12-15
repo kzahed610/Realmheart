@@ -39,6 +39,7 @@ private:
     GtkWidget* make_table_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_chart_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_diagram_widget(const services::companion::PanelBlock& block);
+    GtkWidget* make_card_widget(const services::companion::PanelBlock& block);
 
     static void on_close_clicked(GtkButton* /*button*/, gpointer data);
     static gboolean on_close_request(GtkWidget* /*window*/, gpointer data);

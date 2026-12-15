@@ -2420,6 +2420,14 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
                 block.runs.push_back(std::move(run));
                 document.blocks.push_back(std::move(block));
             }
+        } else if (kind == "card") {
+            PanelBlock block;
+            block.kind = PanelBlockKind::Card;
+            block.card_title = field_str(item, "title");
+            block.runs = field_runs(item, "text");
+            if (!block.card_title.empty() || !block.runs.empty()) {
+                document.blocks.push_back(std::move(block));
+            }
         } else if (kind == "chart") {
             PanelChart chart;
             chart.chart_type = lower_ascii(field_str(item, "chart_type"));
