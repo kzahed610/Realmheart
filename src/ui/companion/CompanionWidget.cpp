@@ -631,6 +631,11 @@ void CompanionController::toggle() {
     if (revealed_) {
         fire_core(services::companion::CompanionEvent::user_closed_widget());
     } else if (proactivity_paused()) {
+        // Paused recovery (owner review 12-13v): reveal stranded
+        // into Settings so Resume stays reachable in-widget
+        // (previously the refusal note was invisible concealed).
+        set_revealed(true);
+        select_rail_view("settings");
         note_proactivity_paused();
     } else {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
@@ -948,6 +953,7 @@ void CompanionController::build_window() {
         GTK_SCROLLED_WINDOW(scrolled_), FALSE);
     transcript_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     transient_status_label_ = gtk_label_new("");
+    g_object_ref(transient_status_label_); // survives row clears
     gtk_widget_add_css_class(transient_status_label_,
                              "realmheart-companion-thinking");
     gtk_label_set_xalign(GTK_LABEL(transient_status_label_), 0.0f);
@@ -2109,7 +2115,9 @@ void CompanionController::clear_transcript_rows() {
     GtkWidget* child = gtk_widget_get_first_child(transcript_box_);
     while (child != nullptr) {
         GtkWidget* next = gtk_widget_get_next_sibling(child);
-        gtk_box_remove(GTK_BOX(transcript_box_), child);
+        if (child != transient_status_label_) {
+            gtk_box_remove(GTK_BOX(transcript_box_), child);
+        }
         child = next;
     }
 }
@@ -5315,6 +5323,15 @@ void CompanionController::refresh_transient_status() {
         return;
     }
     gtk_label_set_text(GTK_LABEL(transient_status_label_), text.c_str());
+    // Keep the status line at the transcript END (rows append after
+    // it on later turns; clears may have unparented it).
+    if (gtk_widget_get_parent(transient_status_label_) != transcript_box_) {
+        gtk_box_append(GTK_BOX(transcript_box_), transient_status_label_);
+    } else if (gtk_widget_get_last_child(transcript_box_) !=
+               transient_status_label_) {
+        gtk_box_remove(GTK_BOX(transcript_box_), transient_status_label_);
+        gtk_box_append(GTK_BOX(transcript_box_), transient_status_label_);
+    }
     gtk_widget_set_visible(transient_status_label_, TRUE);
     if (!voice_strip_) {
         scroll_transcript_bottom();
