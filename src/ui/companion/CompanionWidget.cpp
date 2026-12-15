@@ -3727,8 +3727,9 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
         // (on_strip_exit_phase2) — purely vertical motion.
         realmheart_vertical_reveal_clip_set_revealed(
             REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), FALSE);
+        // Same formation-zone avoidance as enter (see phase2 note).
         self->strip_phase_source_ =
-            g_timeout_add(340, on_strip_exit_phase2, self);
+            g_timeout_add(235, on_strip_exit_phase2, self);
         return G_SOURCE_REMOVE; // strip_animating_ clears in phase2
     }
     return G_SOURCE_REMOVE;
@@ -3825,7 +3826,11 @@ void CompanionController::set_voice_strip(bool strip) {
     if (strip) {
         realmheart_vertical_reveal_clip_set_revealed(
             REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), FALSE);
-        strip_phase_source_ = g_timeout_add(340, on_strip_enter_phase2, this);
+        // Swap at ~235ms (progress ~0.30): deliberately BEFORE the
+        // clip's pill-formation zone (<0.282), whose centred pill
+        // slice clipping through the top shoulders read as a
+        // weird top artefact (owner-hit bug 12-13s).
+        strip_phase_source_ = g_timeout_add(235, on_strip_enter_phase2, this);
     } else {
         strip_anim_to_strip_ = false;
         const int cur_pill_w = strip_clip_overlay_ != nullptr
