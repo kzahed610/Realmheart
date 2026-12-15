@@ -319,6 +319,8 @@ private:
                             gint64 dur_us = 300000);
     static gboolean on_strip_width_tick(gpointer data);
     static gboolean on_strip_enter_phase2(gpointer data);
+    static gboolean on_strip_enter_phase3(gpointer data);
+    static gboolean on_strip_exit_phase2(gpointer data);
     void expand_voice_strip();
     static void on_strip_button_pressed(GtkGestureClick* gesture, int n_press, double x,
                                         double y, gpointer data);

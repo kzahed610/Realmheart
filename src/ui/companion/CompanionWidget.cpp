@@ -3685,7 +3685,7 @@ void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_s
     strip_anim_start_us_ = g_get_monotonic_time();
     strip_anim_dur_us_ = dur_us;
     if (strip_clip_spacer_ != nullptr) {
-        gtk_widget_set_size_request(strip_clip_spacer_, from_w, 46);
+        gtk_widget_set_size_request(strip_clip_spacer_, from_w, 54);
     }
     if (strip_anim_source_ != 0) {
         g_source_remove(strip_anim_source_);
@@ -3713,7 +3713,7 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
     const int w = self->strip_anim_from_w_ +
                   static_cast<int>((self->strip_anim_to_w_ - self->strip_anim_from_w_) * ease);
     if (self->strip_clip_spacer_ != nullptr) {
-        gtk_widget_set_size_request(self->strip_clip_spacer_, w, 46);
+        gtk_widget_set_size_request(self->strip_clip_spacer_, w, 54);
     }
     if (frac < 1.0) {
         return G_SOURCE_CONTINUE;
@@ -3721,12 +3721,15 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
     self->strip_anim_source_ = 0;
     self->strip_animating_ = false;
     if (!self->strip_anim_to_strip_) {
-        // Exit complete: restore chat chrome, vertical open. The
-        // pill has already shrunk to centre-narrow invisibly inside
-        // the fixed strip surface, so the swap never pops over it.
-        self->apply_voice_strip_mode(false);
+        // Exit: pill already shrunk to centre-narrow inside the
+        // fixed surface. Slide it UP away (clip close), swap modes
+        // behind the closed clip, then chat slides down in
+        // (on_strip_exit_phase2) — purely vertical motion.
         realmheart_vertical_reveal_clip_set_revealed(
-            REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
+            REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), FALSE);
+        self->strip_phase_source_ =
+            g_timeout_add(340, on_strip_exit_phase2, self);
+        return G_SOURCE_REMOVE; // strip_animating_ clears in phase2
     }
     return G_SOURCE_REMOVE;
 }
@@ -3743,7 +3746,25 @@ gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     self->apply_voice_strip_mode(true);
-    realmheart_vertical_reveal_clip_set_revealed_immediately(
+    // Settle the surface resize (875x504 -> 815x96 + margins) behind
+    // the still-closed clip, then phase3 slides the pill DOWN in.
+    self->strip_phase_source_ = g_timeout_add(48, on_strip_enter_phase3, self);
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_strip_enter_phase3(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    self->strip_phase_source_ = 0;
+    if (!self->revealed_) {
+        self->strip_animating_ = false;
+        return G_SOURCE_REMOVE; // mode already applied in phase2
+    }
+    // Vertical entrance: pill slides down from the top edge while
+    // its internal width expands from centre (no horizontal drift).
+    realmheart_vertical_reveal_clip_set_revealed(
         REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
     int nat_min = 0;
     int nat_nat = 0;
@@ -3753,6 +3774,23 @@ gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
     }
     const int to_w = std::clamp(nat_nat, 150, 710);
     self->begin_strip_width_anim(150, to_w, true);
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_strip_exit_phase2(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    self->strip_phase_source_ = 0;
+    self->strip_animating_ = false;
+    self->apply_voice_strip_mode(false);
+    if (self->revealed_) {
+        // Chat slides DOWN from the top (clip open), same vertical
+        // language as the enter path — no horizontal drift.
+        realmheart_vertical_reveal_clip_set_revealed(
+            REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -3813,7 +3851,7 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
             gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
                                &nat_min, &nat_nat, nullptr, nullptr);
             gtk_widget_set_size_request(
-                strip_clip_spacer_, std::clamp(nat_nat, 150, 710), 46);
+                strip_clip_spacer_, std::clamp(nat_nat, 150, 710), 54);
         }
     }
     if (strip) {
