@@ -835,7 +835,25 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         queue_event(std::move(event));
         return;
     }
-    // message.interim / reasoning.* / tool.* etc.: surface concern (Phase 3), dropped here.
+    if (type.rfind("tool.", 0) == 0) {
+        // Tool lifecycle for the widget's transient status line
+        // (owner review 12-13u). Payload name field varies by
+        // producer (tool_name / name / tool) — accept any.
+        BridgeEvent event;
+        event.kind = type == "tool.started" ? BridgeEvent::Kind::ToolStarted
+                                            : BridgeEvent::Kind::ToolCompleted;
+        event.core_token = outstanding_token_;
+        event.tool_name = json_string_field(body, "tool_name");
+        if (event.tool_name.empty()) {
+            event.tool_name = json_string_field(body, "name");
+        }
+        if (event.tool_name.empty()) {
+            event.tool_name = json_string_field(body, "tool");
+        }
+        queue_event(std::move(event));
+        return;
+    }
+    // message.interim / reasoning.* etc.: dropped here.
 }
 
 bool SessionBridge::pump(int timeout_ms) {

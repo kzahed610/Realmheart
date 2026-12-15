@@ -491,6 +491,31 @@ void load_companion_env() {
 // ($XDG_CONFIG_HOME|~/.config)/realmheart/proactivity/pause means
 // the proactive layer is paused; the widget refuses to open and
 // says so. Absence (the default) = not paused.
+// Proactive surfacing preference: "voice" = strip + spoken reply,
+// anything else (incl. missing file) = text pull-down. Stored at
+// ($XDG_CONFIG_HOME|~/.config)/realmheart/proactivity/surface-mode.
+bool proactive_surface_voice_pref() {
+    const char* cfg = g_get_user_config_dir();
+    if (cfg == nullptr) {
+        return false;
+    }
+    const std::string path =
+        std::string(cfg) + "/realmheart/proactivity/surface-mode";
+    gchar* contents = nullptr;
+    gsize length = 0;
+    if (!g_file_get_contents(path.c_str(), &contents, &length, nullptr)) {
+        return false;
+    }
+    const std::string text(contents, length);
+    g_free(contents);
+    const std::size_t begin = text.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) {
+        return false;
+    }
+    const std::size_t end = text.find_last_not_of(" \t\r\n");
+    return text.substr(begin, end - begin + 1) == "voice";
+}
+
 bool proactivity_paused() {
     const char* cfg = g_get_user_config_dir();
     if (cfg == nullptr) {
@@ -504,6 +529,7 @@ bool proactivity_paused() {
 
 CompanionController::CompanionController(GtkApplication* application, int monitor_index)
     : application_(application), monitor_index_(monitor_index) {
+    proactive_surface_voice_ = proactive_surface_voice_pref();
     load_companion_env();
     build_window();
     build_hotspot();
@@ -921,6 +947,12 @@ void CompanionController::build_window() {
     gtk_scrolled_window_set_propagate_natural_height(
         GTK_SCROLLED_WINDOW(scrolled_), FALSE);
     transcript_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    transient_status_label_ = gtk_label_new("");
+    gtk_widget_add_css_class(transient_status_label_,
+                             "realmheart-companion-thinking");
+    gtk_label_set_xalign(GTK_LABEL(transient_status_label_), 0.0f);
+    gtk_widget_set_visible(transient_status_label_, FALSE);
+    gtk_box_append(GTK_BOX(transcript_box_), transient_status_label_);
     gtk_widget_set_valign(transcript_box_, GTK_ALIGN_START);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_), transcript_box_);
     gtk_box_append(GTK_BOX(chat_page), scrolled_);
@@ -959,14 +991,54 @@ void CompanionController::build_window() {
                                   GTK_EVENT_CONTROLLER(right_gesture));
     }
     gtk_box_append(GTK_BOX(input_row), mark_entry_button);
-    entry_ = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message, or tap the mic and speak…");
+    // Multi-line entry (owner review 12-13u): GtkTextView — Enter
+    // sends, Shift/Ctrl+Enter inserts a newline (key controller
+    // below); grows to 5 lines inside a capped scrolled viewport.
+    entry_ = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(entry_), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(entry_), FALSE);
     gtk_widget_add_css_class(entry_, "realmheart-companion-entry");
     gtk_widget_set_hexpand(entry_, TRUE);
+    auto* entry_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(entry_scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(entry_scroll), TRUE);
+    gtk_scrolled_window_set_min_content_height(
+        GTK_SCROLLED_WINDOW(entry_scroll), 36);
+    gtk_scrolled_window_set_max_content_height(
+        GTK_SCROLLED_WINDOW(entry_scroll), 108);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(entry_scroll), entry_);
+    gtk_widget_set_hexpand(entry_scroll, TRUE);
+    auto* entry_overlay = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(entry_overlay), entry_scroll);
+    {
+        auto* placeholder = gtk_label_new("Message, or tap the mic and speak…");
+        gtk_widget_add_css_class(placeholder,
+                                 "realmheart-companion-entry-ph");
+        gtk_label_set_xalign(GTK_LABEL(placeholder), 0.0f);
+        gtk_widget_set_valign(placeholder, GTK_ALIGN_START);
+        gtk_widget_set_margin_start(placeholder, 10);
+        gtk_widget_set_margin_top(placeholder, 7);
+        gtk_overlay_add_overlay(GTK_OVERLAY(entry_overlay), placeholder);
+        g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(entry_)),
+                         "changed",
+                         G_CALLBACK(+[](GtkTextBuffer* buffer, gpointer data) {
+                             gtk_widget_set_visible(
+                                 GTK_WIDGET(data),
+                                 gtk_text_buffer_get_char_count(buffer) == 0);
+                         }),
+                         placeholder);
+    }
     // L-03: starts insensitive — gateway reachability is unknown
     // until the first bind; SetGatewayStatus enables on connect.
     gtk_widget_set_sensitive(entry_, FALSE);
-    g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
+    {
+        auto* keys = gtk_event_controller_key_new();
+        g_signal_connect(keys, "key-pressed",
+                         G_CALLBACK(on_entry_key_pressed), this);
+        gtk_widget_add_controller(entry_, GTK_EVENT_CONTROLLER(keys));
+    }
     g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
     // Morph button: circular SVG mic while empty, gold circular send
     // plane with text (owner review 12-13f).
@@ -1021,7 +1093,7 @@ void CompanionController::build_window() {
         gtk_widget_add_controller(send_button, hover);
     }
     g_signal_connect(send_button, "clicked", G_CALLBACK(on_send_clicked), this);
-    gtk_box_append(GTK_BOX(input_row), entry_);
+    gtk_box_append(GTK_BOX(input_row), entry_overlay);
     gtk_box_append(GTK_BOX(input_row), send_button);
     attachment_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_visible(attachment_box_, FALSE);
@@ -1368,6 +1440,29 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     note_proactivity_paused();
                     break;
                 }
+                if (!pending_proactive_reply_.empty()) {
+                    std::string proactive_text =
+                        std::move(pending_proactive_reply_);
+                    pending_proactive_reply_.clear();
+                    const services::companion::CompanionState core_state = core_.state();
+                    if (proactive_surface_voice_ &&
+                        voice_phase_ == VoicePhase::Idle &&
+                        (core_state == services::companion::CompanionState::IdleHidden ||
+                         core_state == services::companion::CompanionState::IdleVisible) &&
+                        !proactivity_paused()) {
+                        // Voice surfacing (owner review 12-13u): ride
+                        // the normal wake flow so the core owns
+                        // phases/timeouts, then speak the reply.
+                        fire_core(services::companion::CompanionEvent::
+                                      wake_word_detected());
+                        voice_phase_ = VoicePhase::Speaking;
+                        start_tts_playback(proactive_text);
+                        if (effect_hook_) {
+                            effect_hook_(effect);
+                        }
+                        break;
+                    }
+                }
                 if ((voice_phase_ == VoicePhase::Listening ||
                      voice_phase_ == VoicePhase::Thinking ||
                      voice_phase_ == VoicePhase::Speaking) &&
@@ -1454,6 +1549,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 if (!effect.text.empty()) {
                     ++transcript_generation_;
                 }
+                awaiting_reply_ = false;
+                active_tool_.clear();
+                refresh_transient_status();
                 ensure_stream_row();
                 transcript_text_ += effect.text;
                 // L-04: coalesce label updates — every delta used to
@@ -1575,6 +1673,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 submit_command.attachments = effect.attachments;
                 outstanding_tokens_[effect.token] =
                     OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
+                awaiting_reply_ = true;
+                active_tool_.clear();
+                refresh_transient_status();
                 enqueue_bridge_command(std::move(submit_command));
                 if (!effect.attachments.empty()) {
                     // M-10: unlink strip paths the core did not take into
@@ -5239,6 +5340,73 @@ gboolean CompanionController::on_core_timeout(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+gboolean CompanionController::on_entry_key_pressed(GtkEventControllerKey* /*controller*/,
+                                                     guint keyval, guint /*keycode*/,
+                                                     GdkModifierType state,
+                                                     gpointer data) {
+    if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter) {
+        return FALSE;
+    }
+    if ((state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK)) != 0) {
+        return FALSE; // Shift/Ctrl+Enter: default newline insertion
+    }
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->submit_entry_text();
+    }
+    return TRUE; // plain Enter consumed → send
+}
+
+void CompanionController::refresh_transient_status() {
+    if (transient_status_label_ == nullptr) {
+        return;
+    }
+    std::string text;
+    if (!active_tool_.empty()) {
+        text = "Running " + active_tool_ + "\u2026";
+    } else if (awaiting_reply_) {
+        text = "Thinking\u2026";
+    }
+    if (text.empty() || voice_strip_) {
+        gtk_widget_set_visible(transient_status_label_, FALSE);
+        return;
+    }
+    gtk_label_set_text(GTK_LABEL(transient_status_label_), text.c_str());
+    gtk_widget_set_visible(transient_status_label_, TRUE);
+    if (!voice_strip_) {
+        scroll_transcript_bottom();
+    }
+}
+
+void CompanionController::on_surface_mode_toggled(GtkCheckButton* /*button*/,
+                                                  gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->surface_voice_btn_ == nullptr) {
+        return;
+    }
+    const bool voice =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(self->surface_voice_btn_));
+    if (voice == self->proactive_surface_voice_) {
+        return;
+    }
+    self->proactive_surface_voice_ = voice;
+    const std::string root = self->proactivity_root();
+    const std::string path = root + "/surface-mode";
+    if (voice) {
+        g_mkdir_with_parents(root.c_str(), 0755);
+        GError* error = nullptr;
+        if (!g_file_set_contents(path.c_str(), "voice\n", -1, &error)) {
+            g_warning("surface-mode write failed: %s",
+                      error != nullptr ? error->message : "unknown");
+            if (error != nullptr) {
+                g_error_free(error);
+            }
+        }
+    } else {
+        ::unlink(path.c_str());
+    }
+}
+
 void CompanionController::on_entry_activate(GtkEntry* /*entry*/, gpointer data) {
     static_cast<CompanionController*>(data)->submit_entry_text();
 }
@@ -5514,6 +5682,31 @@ void CompanionController::build_settings_page() {
         gtk_box_append(GTK_BOX(inner), pause_btn_);
         gtk_box_append(GTK_BOX(row), inner);
     }
+    // Proactive surfacing mode (sentinel file is the mechanism).
+    {
+        auto* row = make_row("Proactive surfacing");
+        surface_text_btn_ =
+            gtk_check_button_new_with_label("Text \u2014 widget pulls down");
+        surface_voice_btn_ =
+            gtk_check_button_new_with_label("Voice \u2014 strip + spoken reply");
+        gtk_check_button_set_group(GTK_CHECK_BUTTON(surface_voice_btn_),
+                                   GTK_CHECK_BUTTON(surface_text_btn_));
+        gtk_widget_add_css_class(surface_text_btn_,
+                                 "realmheart-companion-list-detail");
+        gtk_widget_add_css_class(surface_voice_btn_,
+                                 "realmheart-companion-list-detail");
+        gtk_label_set_xalign(GTK_LABEL(gtk_check_button_get_label(
+                                 GTK_CHECK_BUTTON(surface_text_btn_))),
+                             0.0f);
+        g_signal_connect(surface_voice_btn_, "toggled",
+                         G_CALLBACK(on_surface_mode_toggled), this);
+        g_signal_connect(surface_text_btn_, "toggled",
+                         G_CALLBACK(on_surface_mode_toggled), this);
+        auto* mode_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_box_append(GTK_BOX(mode_box), surface_text_btn_);
+        gtk_box_append(GTK_BOX(mode_box), surface_voice_btn_);
+        gtk_box_append(GTK_BOX(row), mode_box);
+    }
     // Voice summary (read-only; editing stays with voice_configure).
     {
         auto* row = make_row("Voice");
@@ -5552,6 +5745,12 @@ void CompanionController::refresh_settings_view() {
     }
     if (pause_btn_ != nullptr) {
         gtk_button_set_label(GTK_BUTTON(pause_btn_), paused ? "Resume" : "Pause");
+    }
+    if (surface_voice_btn_ != nullptr && surface_text_btn_ != nullptr) {
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(surface_voice_btn_),
+                                    proactive_surface_voice_);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(surface_text_btn_),
+                                    !proactive_surface_voice_);
     }
     if (voice_summary_label_ != nullptr) {
         const services::companion::VoiceConfig& config = voice_config();
@@ -6259,6 +6458,15 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
         case BridgeEvent::Kind::ReplyCompleted:
             last_reply_wall_ms_ = g_get_real_time() / 1000; // H11 anchor
             current_turn_hidden_ = event.hidden;
+            awaiting_reply_ = false;
+            active_tool_.clear();
+            refresh_transient_status();
+            if (event.core_token.empty() && !event.hidden &&
+                !event.text.empty()) {
+                // Gateway-injected (proactive) turn reply: stash for
+                // the surfacing decision in ShowWidget handling.
+                pending_proactive_reply_ = event.text;
+            }
             flush_inflight_reply();
             close_stream_row();
             inflight_token_.clear();
@@ -6273,6 +6481,14 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status != "complete"));
             settle_outstanding_token(event.core_token, event.status != "complete");
+            break;
+        case BridgeEvent::Kind::ToolStarted:
+            active_tool_ = event.tool_name.empty() ? "a tool" : event.tool_name;
+            refresh_transient_status();
+            break;
+        case BridgeEvent::Kind::ToolCompleted:
+            active_tool_.clear();
+            refresh_transient_status();
             break;
         case BridgeEvent::Kind::UsageTick:
             if (event.compressions >= 0) {

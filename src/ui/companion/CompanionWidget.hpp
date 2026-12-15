@@ -178,6 +178,11 @@ private:
     static void on_send_clicked(GtkButton* /*button*/, gpointer data);
     static void on_rail_clicked(GtkButton* button, gpointer data);
     static void on_entry_changed(GtkEditable* /*editable*/, gpointer data);
+    static gboolean on_entry_key_pressed(GtkEventControllerKey* /*controller*/,
+                                         guint keyval, guint /*keycode*/,
+                                         GdkModifierType state, gpointer data);
+    static void on_surface_mode_toggled(GtkCheckButton* /*button*/, gpointer data);
+    void refresh_transient_status();
     static void on_morph_hover_enter(GtkEventControllerMotion* /*motion*/,
                                      double /*x*/, double /*y*/, gpointer data);
     static void on_morph_hover_leave(GtkEventControllerMotion* /*motion*/,
@@ -239,7 +244,14 @@ private:
     GtkWidget* subtitle_label_ = nullptr;
     GtkWidget* strip_caption_label_ = nullptr; // in-pill live caption (strip mode)
     GtkWidget* status_label_ = nullptr;
-    GtkWidget* entry_ = nullptr;
+    GtkWidget* entry_ = nullptr; // GtkTextView (Shift+Enter newline)
+    GtkWidget* transient_status_label_ = nullptr; // Thinking…/tool line (chat only)
+    GtkWidget* surface_text_btn_ = nullptr;
+    GtkWidget* surface_voice_btn_ = nullptr;
+    bool proactive_surface_voice_ = false;
+    bool awaiting_reply_ = false;
+    std::string active_tool_;
+    std::string pending_proactive_reply_;
     GtkWidget* send_button_ = nullptr; // L-03: sensitivity follows gateway reachability
     GdkPixbuf* morph_speak_pixbuf_ = nullptr; // circular SVG mic (empty entry)
     GdkPixbuf* morph_speak_gold_pixbuf_ = nullptr; // gold hover variant

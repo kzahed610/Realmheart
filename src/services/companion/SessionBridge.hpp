@@ -52,6 +52,8 @@ struct BridgeEvent {
         ReplyDelta,
         ReplyCompleted,
         UsageTick,
+        ToolStarted,
+        ToolCompleted,
     };
 
     Kind kind = Kind::ReplyDelta;
@@ -60,6 +62,7 @@ struct BridgeEvent {
     bool hidden = false;    // HCW-028: turn was submitted hidden-display
     std::string status;     // completed: turn status (complete/error/interrupted)
     long long compressions = -1; // usage tick / completed usage when present
+    std::string tool_name;      // tool.started/completed
 };
 
 // SessionBridge: persistent canonical-gateway WS client for the one pinned
