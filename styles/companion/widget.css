@@ -145,7 +145,7 @@
 }
 
 .realmheart-companion-panel-title {
-  color: @rh_text;
+  color: @rh_taskbar_gold;
   font-weight: 700;
   font-size: 15px;
 }
@@ -161,11 +161,20 @@
   -gtk-overlay-scrolling: false;
 }
 
+.realmheart-companion-panel-hairline {
+  background: linear-gradient(to right, transparent, @rh_taskbar_gold, transparent);
+}
+
+.realmheart-companion-panel-ornament {
+  color: @rh_taskbar_gold;
+  font-size: 9px;
+}
+
 .realmheart-companion-panel-card {
   background-color: @rh_surface_variant;
   border-left: 3px solid @rh_taskbar_gold;
-  border-radius: 8px;
-  padding: 10px 14px;
+  border-radius: 10px;
+  padding: 12px 16px;
   margin: 2px 0;
 }
 
@@ -197,8 +206,13 @@
 }
 
 .realmheart-companion-panel-table-head {
-  color: @rh_text;
+  color: @rh_taskbar_gold;
   font-weight: 700;
+}
+
+.realmheart-companion-panel-table textview {
+  border-bottom: 1px solid alpha(@rh_outline, 0.4);
+  padding: 3px 6px;
 }
 
 .realmheart-companion-panel-close {

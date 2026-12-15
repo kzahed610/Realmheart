@@ -1193,6 +1193,35 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
     return box;
 }
 
+namespace {
+
+// Gradient hairline used as heading underline / ornamented divider:
+// transparent -> gold -> transparent, the home-widget separator idiom.
+GtkWidget* make_hairline_widget(bool ornament) {
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    const auto make_line = []() {
+        auto* line = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_add_css_class(
+            line, "realmheart-companion-panel-hairline");
+        gtk_widget_set_size_request(line, -1, 1);
+        gtk_widget_set_halign(line, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(line, GTK_ALIGN_CENTER);
+        gtk_widget_set_hexpand(line, TRUE);
+        return line;
+    };
+    gtk_box_append(GTK_BOX(row), make_line());
+    if (ornament) {
+        auto* diamond = gtk_label_new("\u25c6");
+        gtk_widget_add_css_class(
+            diamond, "realmheart-companion-panel-ornament");
+        gtk_box_append(GTK_BOX(row), diamond);
+    }
+    gtk_box_append(GTK_BOX(row), make_line());
+    return row;
+}
+
+} // namespace
+
 void CompanionPanel::render(const PanelDocument& document) {
     ++render_generation_;
     GtkTextBuffer* buffer = gtk_text_view_get_buffer(text_view_);
@@ -1213,10 +1242,16 @@ void CompanionPanel::render(const PanelDocument& document) {
     texture_cache_.clear();
 
     GtkTextTag* h1 = ensure_tag(tag_table_, "panel-h1");
-    tag_double(h1, "scale", 1.6);
+    tag_double(h1, "scale", 1.5);
+    tag_string(h1, "foreground", "#ffd66b");
+    GtkTextTag* gold_tag = ensure_tag(tag_table_, "panel-gold");
+    tag_string(gold_tag, "foreground", "#ffd66b");
+    GtkTextTag* body_tag = ensure_tag(tag_table_, "panel-body");
+    tag_int(body_tag, "line-spacing", 5);
     tag_int(h1, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h2 = ensure_tag(tag_table_, "panel-h2");
     tag_double(h2, "scale", 1.35);
+    tag_string(h2, "foreground", "#e3bc5e");
     tag_int(h2, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h3 = ensure_tag(tag_table_, "panel-h3");
     tag_double(h3, "scale", 1.18);
@@ -1224,6 +1259,7 @@ void CompanionPanel::render(const PanelDocument& document) {
     GtkTextTag* code_tag = ensure_tag(tag_table_, "panel-code");
     tag_string(code_tag, "font", "monospace");
     tag_string(code_tag, "background", "#171310");
+    tag_string(code_tag, "foreground", "#e8cf9f");
     GtkTextTag* heading_tag = ensure_tag(tag_table_, "panel-heading");
     tag_int(heading_tag, "weight", PANGO_WEIGHT_BOLD);
 
@@ -1243,19 +1279,39 @@ void CompanionPanel::render(const PanelDocument& document) {
             gtk_text_buffer_get_iter_at_offset(buffer, &start, start_offset);
             GtkTextTag* tag = block.level <= 1 ? h1 : (block.level == 2 ? h2 : (block.level == 3 ? h3 : heading_tag));
             gtk_text_buffer_apply_tag(buffer, tag, &start, &iter);
+            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            insert_child(make_hairline_widget(false));
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
-        case PanelBlockKind::Paragraph:
+        case PanelBlockKind::Paragraph: {
+            const int start_offset = gtk_text_iter_get_offset(&iter);
             insert_runs(buffer, &iter, block.runs);
+            GtkTextIter start;
+            gtk_text_buffer_get_iter_at_offset(buffer, &start, start_offset);
+            gtk_text_buffer_apply_tag(buffer, body_tag, &start, &iter);
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
+        }
         case PanelBlockKind::List: {
             int number = 1;
             for (const auto& item : block.items) {
                 const std::string prefix = block.ordered ? std::to_string(number++) + ". " : "• ";
+                const int prefix_start = gtk_text_iter_get_offset(&iter);
                 gtk_text_buffer_insert(buffer, &iter, prefix.c_str(), -1);
+                GtkTextIter prefix_end = iter;
+                GtkTextIter prefix_begin;
+                gtk_text_buffer_get_iter_at_offset(buffer, &prefix_begin,
+                                                   prefix_start);
+                gtk_text_buffer_apply_tag(buffer, gold_tag, &prefix_begin,
+                                          &prefix_end);
+                const int item_start = gtk_text_iter_get_offset(&iter);
                 insert_runs(buffer, &iter, item);
+                GtkTextIter item_begin;
+                gtk_text_buffer_get_iter_at_offset(buffer, &item_begin,
+                                                   item_start);
+                gtk_text_buffer_apply_tag(buffer, body_tag, &item_begin,
+                                          &iter);
                 gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             }
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
@@ -1300,7 +1356,9 @@ void CompanionPanel::render(const PanelDocument& document) {
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         case PanelBlockKind::HorizontalRule:
-            gtk_text_buffer_insert(buffer, &iter, "────────────────\n\n", -1);
+            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            insert_child(make_hairline_widget(true));
+            gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
     }
