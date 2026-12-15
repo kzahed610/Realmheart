@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <vector>
 
@@ -475,6 +476,144 @@ VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
                        "switch the TTS engine to a cloud endpoint");
 }
 
+// Auto-install the Linnet stack when the probe finds it missing
+// (owner review 12-13v): pinned weights-v1 files verified against
+// the upstream SHA256SUMS, plus a venv with the linnet-tts wheel.
+// The adapter script itself is placed by the installer (repo
+// asset); without it the re-probe fails with a precise message.
+[[nodiscard]] VoiceSetupResult install_linnet_tts(
+    const VoiceEngineConfig& config, VoiceFetcher fetcher,
+    const std::atomic<bool>* cancelled) {
+    VoiceSetupResult probed = probe_linnet_tts(config);
+    if (probed.ok) {
+        return probed;
+    }
+    if (!fetcher) {
+        fetcher = default_voice_fetcher(cancelled);
+    }
+    std::filesystem::path base;
+    if (!config.local_model_path.empty()) {
+        base = std::filesystem::path(
+                   expand_home_path(config.local_model_path))
+                   .parent_path();
+    } else if (const char* home = std::getenv("HOME");
+               home != nullptr && home[0] != '\0') {
+        base = std::filesystem::path(home) / ".local/share/linnet-tts";
+    } else {
+        return setup_error("tts", "linnet install: no home directory");
+    }
+    const std::filesystem::path models = base / "models";
+    const std::filesystem::path voices = models / "voices";
+    std::error_code ec;
+    std::filesystem::create_directories(voices, ec);
+    if (ec) {
+        return setup_error("tts", "linnet install: cannot create " +
+                                      voices.string());
+    }
+    constexpr const char* kBase =
+        "https://github.com/VoxRT/LinnetTTS/releases/download/weights-v1";
+    // 1) SHA256SUMS (upstream pin source; cap 64KiB).
+    const std::filesystem::path sums_path = models / ".SHA256SUMS.incoming";
+    {
+        std::string error;
+        if (!fetcher(std::string(kBase) + "/SHA256SUMS", sums_path.string(),
+                     60, 64 * 1024, error)) {
+            return setup_error("tts", "linnet install: " + error);
+        }
+    }
+    std::map<std::string, std::string> pins;
+    {
+        std::ifstream in(sums_path);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream tokens(line);
+            std::string digest;
+            std::string name;
+            if (!(tokens >> digest >> name)) {
+                continue;
+            }
+            if (!name.empty() && name.front() == '*') {
+                name.erase(name.begin());
+            }
+            const std::size_t slash = name.find_last_of('/');
+            pins[slash == std::string::npos ? name : name.substr(slash + 1)] =
+                digest;
+        }
+    }
+    std::filesystem::remove(sums_path, ec);
+    struct LinnetFile {
+        const char* name;
+        std::filesystem::path dest;
+        std::uintmax_t cap;
+    };
+    const LinnetFile files[] = {
+        {"linnet-en-35m.fp16.safetensors",
+         models / "linnet-en-35m.fp16.safetensors", 128ull * 1024 * 1024},
+        {"tokenizer.model", models / "tokenizer.model", 4ull * 1024 * 1024},
+        {"linnet-en-f1.npy", voices / "linnet-en-f1.npy", 4ull * 1024 * 1024},
+        {"linnet-en-m1.npy", voices / "linnet-en-m1.npy", 4ull * 1024 * 1024},
+    };
+    for (const LinnetFile& file : files) {
+        const auto pin = pins.find(file.name);
+        if (pin == pins.end() || pin->second.empty()) {
+            return setup_error(
+                "tts", std::string("linnet install: upstream SHA256SUMS "
+                                   "has no pin for ") +
+                           file.name);
+        }
+        if (std::filesystem::is_regular_file(file.dest) &&
+            sha256_file(file.dest) == pin->second) {
+            continue;
+        }
+        std::string error;
+        if (!fetch_verified(std::string(kBase) + "/" + file.name, file.dest,
+                            pin->second, file.cap, 600, fetcher, cancelled,
+                            error)) {
+            return setup_error("tts", "linnet install: " + error);
+        }
+    }
+    // 2) venv + wheel (only when freshly created; a pre-existing
+    // venv is assumed provisioned — re-probe below judges).
+    const std::filesystem::path venv_dir = base / "venv";
+    const std::filesystem::path venv_py = venv_dir / "bin" / "python";
+    const auto run_bounded = [&](const std::vector<std::string>& argv,
+                                 int deadline_s, const char* what) {
+        core::CommandOptions options;
+        options.deadline = std::chrono::seconds(deadline_s);
+        options.terminate_grace = std::chrono::milliseconds(500);
+        options.max_output_bytes = 64 * 1024;
+        if (cancelled != nullptr) {
+            options.cancelled = [cancelled]() { return cancelled->load(); };
+        }
+        const core::CommandResult result = core::run_capture(argv, options);
+        if (!result.succeeded()) {
+            return std::string(what) + " failed: " +
+                   core::command_failure_detail(result, what);
+        }
+        return std::string{};
+    };
+    if (!std::filesystem::is_regular_file(venv_py)) {
+        std::string error = run_bounded(
+            {"python3", "-m", "venv", venv_dir.string()}, 300,
+            "linnet venv creation");
+        if (!error.empty()) {
+            return setup_error("tts", "linnet install: " + error);
+        }
+        error = run_bounded({venv_py.string(), "-m", "pip", "install",
+                             "--quiet", "linnet-tts==0.2.0", "numpy",
+                             "soundfile"},
+                            900, "linnet pip install");
+        if (!error.empty()) {
+            return setup_error("tts", "linnet install: " + error);
+        }
+    }
+    VoiceSetupResult reprobed = probe_linnet_tts(config);
+    if (!reprobed.ok) {
+        reprobed.error = "linnet install incomplete: " + reprobed.error;
+    }
+    return reprobed;
+}
+
 VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
                               VoiceFetcher fetcher, VoiceExtractor extractor,
                               const std::atomic<bool>* cancelled) {
@@ -501,7 +640,8 @@ VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
                                   stt.local_model_path);
         }
         case VoiceEngineKind::Tts:
-            return probe_linnet_tts(config.for_kind(VoiceEngineKind::Tts));
+            return install_linnet_tts(config.for_kind(VoiceEngineKind::Tts),
+                                      std::move(fetcher), cancelled);
     }
     return setup_error("tts", "unknown voice engine");
 }

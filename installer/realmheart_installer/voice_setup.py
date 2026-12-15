@@ -188,6 +188,41 @@ def _prompt_choice(
     return "local"
 
 
+def _place_linnet_adapter(state_home: Path) -> bool:
+    """Copy the shipped Linnet adapter next to the models if absent.
+
+    Destination mirrors the probe's candidates: the parent of a
+    configured tts.local_model_path, else ~/.local/share/linnet-tts.
+    Never overwrites an existing adapter (user-edited state).
+    """
+    dest_base = Path.home() / ".local/share/linnet-tts"
+    cfg_path = voice_json_path(state_home)
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        configured = data.get("tts", {}).get("local_model_path", "")
+        if configured:
+            expanded = Path(configured).expanduser()
+            dest_base = expanded.parent
+    except (OSError, ValueError, AttributeError):
+        pass
+    dest = dest_base / "hermes_adapter.py"
+    if dest.is_file():
+        return True
+    here = Path(__file__).resolve()
+    candidates = [here.parents[2] / "assets" / "companion" / "linnet"]
+    for ancestor in here.parents:
+        candidates.append(
+            ancestor / "share" / "realmheart" / "assets" / "companion" / "linnet"
+        )
+    for candidate in candidates:
+        source = candidate / "hermes_adapter.py"
+        if source.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(source.read_bytes())
+            return True
+    return False
+
+
 def run_install_voice_setup(
     binary: Path | None,
     config_home: Path,
@@ -219,6 +254,8 @@ def run_install_voice_setup(
 
     for engine in ENGINES:
         backend = _prompt_choice(engine, interactive, input_fn)
+        if backend == "local" and engine == "tts":
+            _place_linnet_adapter(state_home)
         if backend == "local":
             ok, detail, error = run_local_setup(binary, engine)
             if ok:
