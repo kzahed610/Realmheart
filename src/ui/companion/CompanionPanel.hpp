@@ -52,6 +52,7 @@ private:
     int monitor_index_ = -1;
     GtkWidget* window_ = nullptr;
     GtkWidget* title_label_ = nullptr;
+    GtkWidget* scrolled_ = nullptr; // long documents/diagrams scroll here
     GtkTextView* text_view_ = nullptr;
     GtkTextTagTable* tag_table_ = nullptr;
     std::vector<GtkTextTag*> link_tags_; // tracked for removal on re-render

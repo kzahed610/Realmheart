@@ -765,6 +765,8 @@ void CompanionPanel::build_window() {
     gtk_box_append(GTK_BOX(outer), header);
 
     auto* scrolled = gtk_scrolled_window_new();
+    scrolled_ = scrolled;
+    gtk_widget_add_css_class(scrolled, "realmheart-companion-panel-scroll");
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_AUTOMATIC,
                                    GTK_POLICY_AUTOMATIC);
     gtk_widget_set_vexpand(scrolled, TRUE);
@@ -1229,8 +1231,33 @@ void CompanionPanel::on_destroy(GtkWidget* /*window*/, gpointer data) {
 
 gboolean CompanionPanel::on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,
                                         guint /*keycode*/, GdkModifierType /*state*/, gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
     if (keyval == GDK_KEY_Escape) {
-        static_cast<CompanionPanel*>(data)->hide();
+        panel->hide();
+        return TRUE;
+    }
+    // Long documents/diagrams: keyboard scrolling (owner 12-13w).
+    if (panel->scrolled_ != nullptr &&
+        (keyval == GDK_KEY_Page_Down || keyval == GDK_KEY_Page_Up ||
+         keyval == GDK_KEY_space)) {
+        GtkAdjustment* vadjustment =
+            gtk_scrolled_window_get_vadjustment(
+                GTK_SCROLLED_WINDOW(panel->scrolled_));
+        const double page = gtk_adjustment_get_page_size(vadjustment);
+        const double step = gtk_adjustment_get_step_increment(vadjustment);
+        double value = gtk_adjustment_get_value(vadjustment);
+        if (keyval == GDK_KEY_Page_Down) {
+            value += page * 0.9;
+        } else if (keyval == GDK_KEY_Page_Up) {
+            value -= page * 0.9;
+        } else {
+            value += (page > 0 ? page : step * 10) * 0.9;
+        }
+        gtk_adjustment_set_value(vadjustment,
+                                 std::clamp(value,
+                                            gtk_adjustment_get_lower(vadjustment),
+                                            gtk_adjustment_get_upper(vadjustment) -
+                                                page));
         return TRUE;
     }
     return FALSE;

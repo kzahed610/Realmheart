@@ -156,6 +156,10 @@
   background-color: transparent;
 }
 
+.realmheart-companion-panel-scroll scrollbar {
+  -gtk-overlay-scrolling: false;
+}
+
 .realmheart-companion-panel-card {
   background-color: @rh_surface_variant;
   border-left: 3px solid @rh_primary;
