@@ -794,7 +794,7 @@ void CompanionPanel::build_window() {
             }
         }
     }
-    panel_w_ = 760;
+    panel_w_ = 960;
     panel_h_ = 560;
     panel_x_ = std::clamp((monitor_w_ - panel_w_) / 2, 0,
                           std::max(0, monitor_w_ - panel_w_));
@@ -1072,8 +1072,8 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
 }
 
 int CompanionPanel::cards_per_row() const {
-    // 190px per card slot: 760px default panel -> 4 across (owner cap).
-    return std::clamp(panel_w_ / 190, 1, 12);
+    // 240px per card slot: 960px default panel -> 4 across (owner cap).
+    return std::clamp(panel_w_ / 240, 1, 12);
 }
 
 GtkWidget* CompanionPanel::make_card_row(
@@ -1087,7 +1087,7 @@ GtkWidget* CompanionPanel::make_card_row(
             // Lone card: centred, capped width (owner 12-13x).
             gtk_widget_set_halign(card, GTK_ALIGN_CENTER);
             gtk_widget_set_size_request(
-                card, std::min(520, std::max(280, panel_w_ - 48)), -1);
+                card, std::min(640, std::max(280, panel_w_ - 48)), -1);
         } else {
             gtk_widget_set_hexpand(card, TRUE);
         }
