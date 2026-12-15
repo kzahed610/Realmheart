@@ -744,6 +744,38 @@ def main(argv: list[str] | None = None) -> int:
                     print(render_finalization_result(result.finalization))
                     if result.diagnostic_incident_id:
                         print(f"Diagnostic incident: {result.diagnostic_incident_id}")
+                if result.finalization.exit_code == 0:
+                    # Post-install voice setup (best-effort): local
+                    # engines auto-install via the realmheart binary;
+                    # failures are recorded for Hermes to fix, never
+                    # fail the install.
+                    try:
+                        from .voice_setup import (
+                            resolve_realmheart_binary,
+                            run_install_voice_setup,
+                        )
+
+                        voice_binary = resolve_realmheart_binary(_SOURCE_ROOT)
+                        run_install_voice_setup(
+                            voice_binary,
+                            paths.config_home,
+                            paths.state_home,
+                            interactive=(
+                                sys.stdin.isatty()
+                                and not args.yes
+                                and not args.json
+                            ),
+                            emit=(
+                                (lambda m: print(m, file=sys.stderr))
+                                if args.json
+                                else print
+                            ),
+                        )
+                    except Exception as exc:  # never fail install on voice
+                        print(
+                            f"warning: voice setup step failed: {exc}",
+                            file=sys.stderr,
+                        )
                 return result.finalization.exit_code
 
             if args.command == "build-stage":

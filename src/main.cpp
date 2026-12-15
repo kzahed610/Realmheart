@@ -4,6 +4,8 @@
 #include "services/HyprlandWorkspaces.hpp"
 #include "services/PowerProfiles.hpp"
 #include "services/ScopeModules.hpp"
+#include "services/companion/VoiceConfig.hpp"
+#include "services/companion/VoiceSetup.hpp"
 #include "services/RightSidebarServices.hpp"
 #include "ui/GtkApp.hpp"
 #include "ui/ResolutionDiagnostics.hpp"
@@ -46,6 +48,7 @@ void print_usage() {
               << "  realmheart --command NAME        Send a command to the running shell\n"
               << "  realmheart --sidebar [--timeout N] Show the right sidebar MVP layer surface\n"
               << "  realmheart --companion-widget [--timeout N] Show the companion widget layer surface\n"
+              << "  realmheart --voice-setup <wake|stt|tts|all> [--json] Install/verify local voice engines\n"
               << "  realmheart --bar [--timeout N]     Show the safe vertical bar MVP layer surface\n"
               << "  realmheart --test-layer [--timeout N] Show a temporary GTK layer-shell test surface\n"
               << "  realmheart --lockscreen-test [--timeout N] Show the lockscreen surface\n"
@@ -393,6 +396,108 @@ int main(int argc, char** argv) {
         }
 
         return realmheart::ui::run_sidebar(timeout_seconds);
+    }
+
+    if (command == "--voice-setup") {
+        // Headless local voice setup for the installer (owner review
+        // 12-13v): pulls/probes engines via the same VoiceSetup
+        // service the widget uses, rewires voice.json on STT
+        // success, prints human lines or one JSON object.
+        using namespace realmheart::services::companion;
+        std::string engine_arg = argc > 2 ? argv[2] : "";
+        bool json_out = false;
+        for (int i = 3; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--json") {
+                json_out = true;
+            }
+        }
+        std::vector<VoiceEngineKind> kinds;
+        if (engine_arg == "all") {
+            kinds = {VoiceEngineKind::Stt, VoiceEngineKind::Wake, VoiceEngineKind::Tts};
+        } else if (engine_arg == "stt") {
+            kinds = {VoiceEngineKind::Stt};
+        } else if (engine_arg == "wake") {
+            kinds = {VoiceEngineKind::Wake};
+        } else if (engine_arg == "tts") {
+            kinds = {VoiceEngineKind::Tts};
+        } else {
+            std::cerr << "usage: realmheart --voice-setup <wake|stt|tts|all> [--json]\n";
+            return 2;
+        }
+        VoiceConfig config = VoiceConfig::suggested_defaults();
+        const auto cfg_path = companion_voice_config_path();
+        std::string load_error;
+        if (std::filesystem::exists(cfg_path)) {
+            const bool loaded = config.load_from(cfg_path, load_error);
+            (void)loaded; // defaults already in place on failure
+        }
+        const auto json_escape = [](const std::string& text) {
+            std::string out;
+            for (char c : text) {
+                if (c == '"' || c == '\\') {
+                    out += '\\';
+                }
+                if (c == '\n') {
+                    out += "\\n";
+                } else if (c == '\r') {
+                    out += "\\r";
+                } else if (c == '\t') {
+                    out += "\\t";
+                } else {
+                    out += c;
+                }
+            }
+            return out;
+        };
+        bool all_ok = true;
+        std::string json_engine_parts;
+        for (const VoiceEngineKind kind : kinds) {
+            VoiceSetupResult result = setup_engine(kind, config);
+            if (result.ok &&
+                (kind == VoiceEngineKind::Stt || kind == VoiceEngineKind::Wake) &&
+                !stt_binary_ready(config.stt.local_command)) {
+                if (const auto binary = find_stt_binary(
+                        companion_voice_models_dir(VoiceEngineKind::Stt));
+                    binary.has_value()) {
+                    config.stt.local_command = binary->string() +
+                        " transcribe --model {model} --input {wav} --decoder tdt --json";
+                    if (config.stt.local_model_path.empty()) {
+                        config.stt.local_model_path =
+                            (companion_voice_models_dir(VoiceEngineKind::Stt) /
+                             "tdt_ctc-110m-q8_0.gguf").string();
+                    }
+                    std::string save_error;
+                    std::error_code ec;
+                    std::filesystem::create_directories(cfg_path.parent_path(), ec);
+                    if (!config.save_to(cfg_path, save_error)) {
+                        result.ok = false;
+                        result.error = "rewire save failed: " + save_error;
+                    }
+                }
+            }
+            all_ok = all_ok && result.ok;
+            if (json_out) {
+                if (!json_engine_parts.empty()) {
+                    json_engine_parts += ",";
+                }
+                json_engine_parts +=
+                    "\"" + result.engine + "\":{" +
+                    "\"ok\":" + (result.ok ? "true" : "false") +
+                    ",\"detail\":\"" + json_escape(result.detail) +
+                    "\",\"error\":\"" + json_escape(result.error) +
+                    "\",\"installed_path\":\"" + json_escape(result.installed_path) +
+                    "\"}";
+            } else {
+                std::cout << (result.ok ? "[ok] " : "[failed] ") << result.engine
+                          << ": " << (result.ok ? result.detail : result.error)
+                          << "\n";
+            }
+        }
+        if (json_out) {
+            std::cout << "{\"ok\":" << (all_ok ? "true" : "false")
+                      << ",\"engines\":{" << json_engine_parts << "}}\n";
+        }
+        return all_ok ? 0 : 1;
     }
 
     if (command == "--companion-widget") {
