@@ -842,6 +842,8 @@ void CompanionController::build_window() {
     // (set_voice_strip); captions stay in subtitle_label_ below.
     strip_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_set_halign(strip_box_, GTK_ALIGN_CENTER); // hugs content; subtitle growth widens it
+    g_signal_connect(strip_box_, "size-allocate",
+                     G_CALLBACK(on_strip_pill_allocated), this);
     gtk_widget_add_css_class(strip_box_, "realmheart-companion-strip");
     {
         // Speaker-dependent picture (owner review 12-13l): user PFP
@@ -1785,6 +1787,23 @@ void CompanionController::set_subtitle(const std::string& text) {
     // chat mode keeps the status line above the entry.
     if (voice_strip_ && strip_caption_label_ != nullptr) {
         gtk_label_set_text(GTK_LABEL(strip_caption_label_), text.c_str());
+        // Pill width follows caption length smoothly (owner review
+        // 12-13q): retarget the pill anim instead of jumping per
+        // partial-result word. Mid-stream only widens; shrinkback
+        // happens when the caption clears.
+        if (!strip_animating_ && strip_box_ != nullptr) {
+            int nat_min = 0;
+            int nat_nat = 0;
+            gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
+                               &nat_min, &nat_nat, nullptr, nullptr);
+            const int desired = std::clamp(nat_nat, 150, 710);
+            const int cur = gtk_widget_get_width(strip_box_);
+            if (cur > 0 && desired != cur &&
+                (desired > cur || text.empty())) {
+                strip_animating_ = true;
+                begin_strip_width_anim(cur, desired, true, 160000);
+            }
+        }
         return;
     }
     if (subtitle_label_ != nullptr) {
@@ -3633,6 +3652,19 @@ void CompanionController::on_wake_spotted() {
     fire_core(services::companion::CompanionEvent::wake_word_detected());
 }
 
+void CompanionController::on_strip_pill_allocated(GtkWidget* /*widget*/,
+                                                    GtkAllocation* /*allocation*/,
+                                                    gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr && self->voice_strip_ && self->reveal_ != nullptr) {
+        // Keep the strip input region glued to the pill as its
+        // width animates/grows — a stale narrow region leaves the
+        // mute button unclickable at the pill's right end.
+        self->update_input_region(gtk_widget_get_width(self->reveal_),
+                                  gtk_widget_get_height(self->reveal_));
+    }
+}
+
 void CompanionController::refresh_strip_speaker() {
     if (strip_agent_avatar_ == nullptr || strip_user_avatar_ == nullptr) {
         return;
@@ -3643,7 +3675,8 @@ void CompanionController::refresh_strip_speaker() {
     gtk_widget_set_visible(strip_user_avatar_, user);
 }
 
-void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_strip) {
+void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_strip,
+                                                 gint64 dur_us) {
     // Pill-internal width anim (owner review 12-13p): the WINDOW
     // never resizes during strip transitions (fixed 815x96 at home
     // centre) — only strip_box_'s own width animates, centred by
@@ -3653,6 +3686,7 @@ void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_s
     strip_anim_to_w_ = to_w;
     strip_anim_to_strip_ = to_strip;
     strip_anim_start_us_ = g_get_monotonic_time();
+    strip_anim_dur_us_ = dur_us;
     if (strip_box_ != nullptr) {
         gtk_widget_set_size_request(strip_box_, from_w, -1);
     }
@@ -3677,10 +3711,9 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
         self->apply_voice_strip_mode(self->strip_anim_to_strip_);
         return G_SOURCE_REMOVE;
     }
-    constexpr gint64 kDurUs = 300000;
     const double frac = std::clamp(
         static_cast<double>(g_get_monotonic_time() - self->strip_anim_start_us_) /
-            static_cast<double>(kDurUs),
+            static_cast<double>(self->strip_anim_dur_us_),
         0.0, 1.0);
     const double ease = 1.0 - std::pow(1.0 - frac, 3.0);
     const int w = self->strip_anim_from_w_ +

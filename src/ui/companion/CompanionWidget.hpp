@@ -283,6 +283,7 @@ private:
     bool strip_animating_ = false;
     bool strip_anim_to_strip_ = false;
     gint64 strip_anim_start_us_ = 0;
+    gint64 strip_anim_dur_us_ = 300000;
     int strip_anim_from_w_ = 0;
     int strip_anim_to_w_ = 0;
     int strip_anim_center_x_ = 0;
@@ -312,7 +313,11 @@ private:
     void set_voice_strip(bool strip);
     void apply_voice_strip_mode(bool strip);
     void refresh_strip_speaker();
-    void begin_strip_width_anim(int from_w, int to_w, bool to_strip);
+    void begin_strip_width_anim(int from_w, int to_w, bool to_strip,
+                            gint64 dur_us = 300000);
+    static void on_strip_pill_allocated(GtkWidget* /*widget*/,
+                                        GtkAllocation* /*allocation*/,
+                                        gpointer data);
     static gboolean on_strip_width_tick(gpointer data);
     static gboolean on_strip_enter_phase2(gpointer data);
     void expand_voice_strip();
