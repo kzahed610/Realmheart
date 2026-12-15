@@ -80,6 +80,7 @@ private:
         Kind kind = Kind::Submit;
         std::string core_token;
         std::string text;
+        std::string api_prefix; // H-traces: model-side only, never display text
         bool hidden = false;
         std::vector<std::string> attachments{}; // capture file paths (panel images)
     };

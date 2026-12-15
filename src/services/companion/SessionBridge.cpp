@@ -1142,6 +1142,35 @@ bool SessionBridge::bind_session(std::string& error) {
                                 }
                             }
                         }
+                        if (role == "user") {
+                            // History cosmetics: older sends prepended
+                            // H-traces to display text. Strip leading
+                            // "System note:" lines (and the multi-line
+                            // desktop-context trace through its end
+                            // marker) so notes never surface as rows.
+                            for (;;) {
+                                if (text.rfind("System note", 0) != 0) {
+                                    break;
+                                }
+                                const std::string marker =
+                                    "Browser window titles name the active tab.";
+                                const std::size_t mend = text.find(marker);
+                                if (mend != std::string::npos) {
+                                    text.erase(0, mend + marker.size());
+                                    while (!text.empty() &&
+                                           (text.front() == '\n' || text.front() == ' ')) {
+                                        text.erase(text.begin());
+                                    }
+                                    continue;
+                                }
+                                const std::size_t nl = text.find('\n');
+                                if (nl == std::string::npos) {
+                                    text.clear();
+                                    break;
+                                }
+                                text.erase(0, nl + 1);
+                            }
+                        }
                         if (!text.empty()) {
                             seeded_transcript_.emplace_back(text, role == "user");
                         }

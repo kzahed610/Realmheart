@@ -1557,19 +1557,21 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 queue_temporal_context_trace(now_wall_ms); // H11 (>=30min gaps)
                 last_user_send_wall_ms_ = now_wall_ms;
-                std::string prompt_text = effect.text;
+                // H-traces ride api_text ONLY (owner-hit bug
+                // 12-13u: they were prepended to the DISPLAY text,
+                // so system notes surfaced in the transcript).
+                std::string trace_prefix;
                 if (!pending_context_traces_.empty()) {
                     // L-24: join the whole queued burst in order (was
                     // single-slot: a second reflex action overwrote
                     // the first trace).
-                    std::string joined;
                     for (const std::string& trace : pending_context_traces_) {
-                        joined += trace + "\n";
+                        trace_prefix += trace + "\n";
                     }
-                    prompt_text = joined + prompt_text;
                     pending_context_traces_.clear();
                 }
-                BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, prompt_text, false};
+                BridgeCommand submit_command{BridgeCommand::Kind::Submit, effect.token, effect.text, "", false};
+                submit_command.api_prefix = std::move(trace_prefix);
                 submit_command.attachments = effect.attachments;
                 outstanding_tokens_[effect.token] =
                     OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
@@ -1591,10 +1593,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::SendHiddenTurn:
                 outstanding_tokens_[effect.token] =
                     OutstandingInfo{g_get_monotonic_time() + 120LL * 1000000LL, false, "", false};
-                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, true});
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, effect.token, effect.text, "", true});
                 break;
             case EffectKind::CancelPrompt:
-                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Cancel, effect.token, "", false});
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Cancel, effect.token, "", "", false});
                 break;
             case EffectKind::DeleteTurn:
                 // M-01: the worker rewinds the bound session past the
@@ -1603,14 +1605,14 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // never shows the turn either way.
                 set_subtitle("Cancelling that reply…");
                 enqueue_bridge_command(
-                    BridgeCommand{BridgeCommand::Kind::Rewind, effect.token, "", false});
+                    BridgeCommand{BridgeCommand::Kind::Rewind, effect.token, "", "", false});
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
                 break;
             case EffectKind::StartNewSession:
                 clear_attachment_strip(true);
-                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", false});
+                enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", "", false});
                 break;
             case EffectKind::StartListening:
                 // M-06: never start a mic session in the same batch the
@@ -2857,7 +2859,7 @@ void CompanionController::pump_hidden_queue() {
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
         outstanding_tokens_[token] =
             OutstandingInfo{now + 120LL * 1000000LL, true, text, requeued};
-        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, true});
+        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, "", true});
     }
 }
 
@@ -6475,10 +6477,16 @@ void CompanionController::bridge_worker_loop() {
                     std::string api_text;
                     if (command.hidden) {
                         api_text = command.text;
-                    } else if (first_submit) {
-                        // api_text REPLACES the turn text model-side, so the
-                        // bedding must carry the user's prompt along with it.
-                        api_text = bedding + "\n\n" + command.text;
+                    } else {
+                        // api_text REPLACES the turn text model-side:
+                        // traces + bedding must carry user text along.
+                        std::string prefix = command.api_prefix;
+                        if (first_submit) {
+                            prefix = bedding + "\n\n" + prefix;
+                        }
+                        if (!prefix.empty()) {
+                            api_text = prefix + command.text;
+                        }
                     }
                     std::vector<std::pair<std::string, std::string>> attachment_pairs;
                     for (const std::string& path : command.attachments) {
