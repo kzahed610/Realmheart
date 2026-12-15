@@ -273,6 +273,8 @@ private:
     void refresh_settings_view();
     static void on_pause_toggle_clicked(GtkButton* /*button*/, gpointer data);
     GtkWidget* strip_box_ = nullptr;
+    GtkWidget* strip_clip_overlay_ = nullptr; // pill clip container (strip width anim)
+    GtkWidget* strip_clip_spacer_ = nullptr; // overlay main child carrying anim width
     GtkWidget* strip_bars_ = nullptr;
     guint strip_eq_source_ = 0;
     GtkWidget* strip_agent_avatar_ = nullptr; // speaker-dependent PFP swap
@@ -315,9 +317,6 @@ private:
     void refresh_strip_speaker();
     void begin_strip_width_anim(int from_w, int to_w, bool to_strip,
                             gint64 dur_us = 300000);
-    static void on_strip_pill_allocated(GtkWidget* /*widget*/,
-                                        GtkAllocation* /*allocation*/,
-                                        gpointer data);
     static gboolean on_strip_width_tick(gpointer data);
     static gboolean on_strip_enter_phase2(gpointer data);
     void expand_voice_strip();

@@ -842,8 +842,6 @@ void CompanionController::build_window() {
     // (set_voice_strip); captions stay in subtitle_label_ below.
     strip_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_set_halign(strip_box_, GTK_ALIGN_CENTER); // hugs content; subtitle growth widens it
-    g_signal_connect(strip_box_, "size-allocate",
-                     G_CALLBACK(on_strip_pill_allocated), this);
     gtk_widget_add_css_class(strip_box_, "realmheart-companion-strip");
     {
         // Speaker-dependent picture (owner review 12-13l): user PFP
@@ -882,8 +880,19 @@ void CompanionController::build_window() {
     gtk_widget_set_valign(strip_mute, GTK_ALIGN_CENTER);
     g_signal_connect(strip_mute, "clicked", G_CALLBACK(on_strip_mute_clicked), this);
     gtk_box_append(GTK_BOX(strip_box_), strip_mute);
-    gtk_widget_set_visible(strip_box_, FALSE);
-    gtk_box_append(GTK_BOX(chat_page), strip_box_);
+    // Clip structure (owner review 12-13r): size_request is a
+    // MINIMUM in GTK, so the pill could never be forced narrower
+    // than natural — width "animation" was a no-op and subtitle
+    // changes jumped instantly. Instead the pill (natural size,
+    // centred) is CLIPPED by an overlay whose main-child spacer
+    // carries the animated width: true centred expansion.
+    strip_clip_spacer_ = gtk_label_new("");
+    strip_clip_overlay_ = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(strip_clip_overlay_), strip_clip_spacer_);
+    gtk_overlay_add_overlay(GTK_OVERLAY(strip_clip_overlay_), strip_box_);
+    gtk_overlay_set_clip_overlay(GTK_OVERLAY(strip_clip_overlay_), strip_box_, TRUE);
+    gtk_widget_set_visible(strip_clip_overlay_, FALSE);
+    gtk_box_append(GTK_BOX(chat_page), strip_clip_overlay_);
 
     scrolled_ = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scrolled_, TRUE);
@@ -1729,7 +1738,7 @@ void CompanionController::update_input_region(int width, int height) {
                 return;
             }
             graphene_rect_t bounds{};
-            if (gtk_widget_compute_bounds(widget, window_, &bounds)) {
+    if (gtk_widget_compute_bounds(widget, window_, &bounds)) {
                 cairo_rectangle_int_t rect{
                     .x = static_cast<int>(bounds.origin.x) - 2,
                     .y = static_cast<int>(bounds.origin.y) - 2,
@@ -1741,8 +1750,7 @@ void CompanionController::update_input_region(int width, int height) {
                 }
             }
         };
-        add_bounds(strip_box_);
-        add_bounds(strip_caption_label_);
+        add_bounds(strip_clip_overlay_);
         gdk_surface_set_input_region(surface, region);
         cairo_region_destroy(region);
         return;
@@ -1797,7 +1805,9 @@ void CompanionController::set_subtitle(const std::string& text) {
             gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
                                &nat_min, &nat_nat, nullptr, nullptr);
             const int desired = std::clamp(nat_nat, 150, 710);
-            const int cur = gtk_widget_get_width(strip_box_);
+            const int cur = strip_clip_overlay_ != nullptr
+                                  ? gtk_widget_get_width(strip_clip_overlay_)
+                                  : 0;
             if (cur > 0 && desired != cur &&
                 (desired > cur || text.empty())) {
                 strip_animating_ = true;
@@ -3652,19 +3662,6 @@ void CompanionController::on_wake_spotted() {
     fire_core(services::companion::CompanionEvent::wake_word_detected());
 }
 
-void CompanionController::on_strip_pill_allocated(GtkWidget* /*widget*/,
-                                                    GtkAllocation* /*allocation*/,
-                                                    gpointer data) {
-    auto* self = static_cast<CompanionController*>(data);
-    if (self != nullptr && self->voice_strip_ && self->reveal_ != nullptr) {
-        // Keep the strip input region glued to the pill as its
-        // width animates/grows — a stale narrow region leaves the
-        // mute button unclickable at the pill's right end.
-        self->update_input_region(gtk_widget_get_width(self->reveal_),
-                                  gtk_widget_get_height(self->reveal_));
-    }
-}
-
 void CompanionController::refresh_strip_speaker() {
     if (strip_agent_avatar_ == nullptr || strip_user_avatar_ == nullptr) {
         return;
@@ -3687,8 +3684,8 @@ void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_s
     strip_anim_to_strip_ = to_strip;
     strip_anim_start_us_ = g_get_monotonic_time();
     strip_anim_dur_us_ = dur_us;
-    if (strip_box_ != nullptr) {
-        gtk_widget_set_size_request(strip_box_, from_w, -1);
+    if (strip_clip_spacer_ != nullptr) {
+        gtk_widget_set_size_request(strip_clip_spacer_, from_w, 46);
     }
     if (strip_anim_source_ != 0) {
         g_source_remove(strip_anim_source_);
@@ -3705,9 +3702,6 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
         // Hidden mid-animation: settle instantly into the target mode.
         self->strip_anim_source_ = 0;
         self->strip_animating_ = false;
-        if (self->strip_box_ != nullptr) {
-            gtk_widget_set_size_request(self->strip_box_, -1, -1);
-        }
         self->apply_voice_strip_mode(self->strip_anim_to_strip_);
         return G_SOURCE_REMOVE;
     }
@@ -3718,17 +3712,14 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
     const double ease = 1.0 - std::pow(1.0 - frac, 3.0);
     const int w = self->strip_anim_from_w_ +
                   static_cast<int>((self->strip_anim_to_w_ - self->strip_anim_from_w_) * ease);
-    if (self->strip_box_ != nullptr) {
-        gtk_widget_set_size_request(self->strip_box_, w, -1);
+    if (self->strip_clip_spacer_ != nullptr) {
+        gtk_widget_set_size_request(self->strip_clip_spacer_, w, 46);
     }
     if (frac < 1.0) {
         return G_SOURCE_CONTINUE;
     }
     self->strip_anim_source_ = 0;
     self->strip_animating_ = false;
-    if (self->strip_box_ != nullptr) {
-        gtk_widget_set_size_request(self->strip_box_, -1, -1);
-    }
     if (!self->strip_anim_to_strip_) {
         // Exit complete: restore chat chrome, vertical open. The
         // pill has already shrunk to centre-narrow invisibly inside
@@ -3799,8 +3790,8 @@ void CompanionController::set_voice_strip(bool strip) {
         strip_phase_source_ = g_timeout_add(340, on_strip_enter_phase2, this);
     } else {
         strip_anim_to_strip_ = false;
-        const int cur_pill_w = strip_box_ != nullptr
-                                   ? gtk_widget_get_width(strip_box_)
+        const int cur_pill_w = strip_clip_overlay_ != nullptr
+                                   ? gtk_widget_get_width(strip_clip_overlay_)
                                    : 0;
         begin_strip_width_anim(cur_pill_w > 0 ? cur_pill_w : 710, 150, false);
     }
@@ -3814,8 +3805,16 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
     if (strip && rail_view_ != "chat") {
         select_rail_view("chat"); // voice exchange lives in chat view
     }
-    if (strip_box_ != nullptr) {
-        gtk_widget_set_visible(strip_box_, strip);
+    if (strip_clip_overlay_ != nullptr) {
+        gtk_widget_set_visible(strip_clip_overlay_, strip);
+        if (strip && strip_clip_spacer_ != nullptr && strip_box_ != nullptr) {
+            int nat_min = 0;
+            int nat_nat = 0;
+            gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
+                               &nat_min, &nat_nat, nullptr, nullptr);
+            gtk_widget_set_size_request(
+                strip_clip_spacer_, std::clamp(nat_nat, 150, 710), 46);
+        }
     }
     if (strip) {
         if (strip_eq_source_ == 0) {
@@ -5622,6 +5621,13 @@ gboolean CompanionController::on_strip_eq_tick(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     self->refresh_strip_speaker();
+    // Keep the strip input region glued to the visible (clipped)
+    // pill: "size-allocate" is a vfunc, not a signal, in GTK4 —
+    // the 120ms EQ tick is the reliable region refresh cadence.
+    if (self->reveal_ != nullptr) {
+        self->update_input_region(gtk_widget_get_width(self->reveal_),
+                                  gtk_widget_get_height(self->reveal_));
+    }
     self->voice_level_.store(self->voice_level_.load() * 0.82);
     if (self->strip_bars_ != nullptr) {
         gtk_widget_queue_draw(self->strip_bars_);
