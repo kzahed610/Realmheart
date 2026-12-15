@@ -139,7 +139,7 @@
 
 .realmheart-companion-panel-frame {
   background-color: alpha(@rh_background, 0.97);
-  border: 1px solid @rh_outline;
+  border: 2px solid @rh_primary;
   border-radius: 14px;
 }
 
@@ -202,11 +202,16 @@
 }
 
 .realmheart-companion-panel-close {
-  background-color: @rh_surface_variant;
-  color: @rh_text;
-  border: 1px solid @rh_outline;
-  border-radius: 10px;
-  padding: 4px 12px;
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: none;
+  box-shadow: none;
+  padding: 4px;
+}
+
+.realmheart-companion-panel-resize:hover {
+  background-color: alpha(@rh_primary, 0.25);
+  border-radius: 6px;
 }
 
 .realmheart-companion-inbox-card {

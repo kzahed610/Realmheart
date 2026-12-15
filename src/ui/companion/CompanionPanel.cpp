@@ -4,6 +4,8 @@
 
 #include "services/companion/VoiceSetup.hpp"
 
+#include <gtk-layer-shell/gtk-layer-shell.h>
+
 #include <gdk/gdk.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
@@ -189,11 +191,41 @@ void panel_text_clicked(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, g
     launch_link_at_iter(&iter);
 }
 
+void panel_text_motion(GtkEventControllerMotion* controller, double x, double y,
+                       gpointer /*data*/) {
+    GtkWidget* widget = gtk_event_controller_get_widget(
+        GTK_EVENT_CONTROLLER(controller));
+    if (!GTK_IS_TEXT_VIEW(widget)) {
+        return;
+    }
+    gint bx = static_cast<gint>(x);
+    gint by = static_cast<gint>(y);
+    gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(widget),
+                                          GTK_TEXT_WINDOW_TEXT, bx, by, &bx, &by);
+    GtkTextIter iter;
+    bool over_link = false;
+    if (gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(widget), &iter, bx, by)) {
+        GSList* tags = gtk_text_iter_get_tags(&iter);
+        for (GSList* node = tags; node != nullptr && !over_link; node = node->next) {
+            auto* tag = GTK_TEXT_TAG(node->data);
+            gchar* name = nullptr;
+            g_object_get(tag, "name", &name, nullptr);
+            over_link = name != nullptr && std::string(name).starts_with("link:");
+            g_free(name);
+        }
+        g_slist_free(tags);
+    }
+    gtk_widget_set_cursor_from_name(widget, over_link ? "pointer" : "default");
+}
+
 void add_link_click_gesture(GtkWidget* view) {
     auto* click = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
     g_signal_connect(click, "pressed", G_CALLBACK(panel_text_clicked), nullptr);
     gtk_widget_add_controller(view, GTK_EVENT_CONTROLLER(click));
+    auto* motion = gtk_event_controller_motion_new();
+    g_signal_connect(motion, "motion", G_CALLBACK(panel_text_motion), nullptr);
+    gtk_widget_add_controller(view, GTK_EVENT_CONTROLLER(motion));
 }
 
 bool raster_format_allowed(const char* name) {
@@ -744,24 +776,56 @@ void CompanionPanel::build_window() {
     spec.margin_bottom = 140;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
+    if (GdkDisplay* display = gdk_display_get_default()) {
+        GListModel* monitors = gdk_display_get_monitors(display);
+        const guint count = g_list_model_get_n_items(monitors);
+        if (count > 0) {
+            const guint index =
+                std::clamp(monitor_index_, 0, static_cast<int>(count) - 1);
+            if (auto* monitor = GDK_MONITOR(g_list_model_get_item(
+                    monitors, static_cast<guint>(index)))) {
+                GdkRectangle geo{};
+                gdk_monitor_get_geometry(monitor, &geo);
+                if (geo.width > 0 && geo.height > 0) {
+                    monitor_w_ = geo.width;
+                    monitor_h_ = geo.height;
+                }
+                g_object_unref(monitor);
+            }
+        }
+    }
+    panel_w_ = std::clamp(monitor_w_ - 360, 480, monitor_w_);
+    panel_h_ = std::clamp(monitor_h_ - 280, 320, monitor_h_);
+    panel_x_ = std::clamp(180, 0, std::max(0, monitor_w_ - panel_w_));
+    panel_y_ = std::clamp(140, 0, std::max(0, monitor_h_ - panel_h_));
+    apply_panel_geometry();
 
     auto* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(outer, "realmheart-companion-panel-frame");
-    gtk_widget_set_margin_start(outer, 20);
-    gtk_widget_set_margin_end(outer, 20);
-    gtk_widget_set_margin_top(outer, 16);
-    gtk_widget_set_margin_bottom(outer, 16);
+    gtk_widget_set_margin_start(outer, 8);
+    gtk_widget_set_margin_end(outer, 8);
+    gtk_widget_set_margin_top(outer, 8);
+    gtk_widget_set_margin_bottom(outer, 8);
 
     auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     title_label_ = gtk_label_new("");
     gtk_widget_add_css_class(title_label_, "realmheart-companion-panel-title");
     gtk_label_set_xalign(GTK_LABEL(title_label_), 0.0f);
     gtk_widget_set_hexpand(title_label_, TRUE);
-    auto* close_button = gtk_button_new_with_label("Close");
+    auto* close_button = gtk_button_new();
+    auto* close_icon = gtk_image_new_from_icon_name("window-close-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(close_icon), 16);
+    gtk_button_set_child(GTK_BUTTON(close_button), close_icon);
     gtk_widget_add_css_class(close_button, "realmheart-companion-panel-close");
     g_signal_connect(close_button, "clicked", G_CALLBACK(on_close_clicked), this);
     gtk_box_append(GTK_BOX(header), title_label_);
     gtk_box_append(GTK_BOX(header), close_button);
+    auto* header_drag = gtk_gesture_drag_new();
+    g_signal_connect(header_drag, "drag-begin",
+                     G_CALLBACK(on_header_drag_begin), this);
+    g_signal_connect(header_drag, "drag-update",
+                     G_CALLBACK(on_header_drag_update), this);
+    gtk_widget_add_controller(header, GTK_EVENT_CONTROLLER(header_drag));
     gtk_box_append(GTK_BOX(outer), header);
 
     auto* scrolled = gtk_scrolled_window_new();
@@ -781,11 +845,41 @@ void CompanionPanel::build_window() {
     // Centred column: outer fills the anchored surface, inner box takes a
     // bounded width in the middle (same pattern as the home widget).
     auto* column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_size_request(column, 760, -1);
-    gtk_widget_set_halign(column, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(column, TRUE);
     gtk_widget_set_vexpand(column, TRUE);
     gtk_box_append(GTK_BOX(column), outer);
-    gtk_window_set_child(GTK_WINDOW(window_), column);
+    auto* overlay = GTK_OVERLAY(gtk_overlay_new());
+    gtk_overlay_set_child(overlay, column);
+    struct CornerSpec {
+        int corner;
+        GtkAlign halign;
+        GtkAlign valign;
+        const char* cursor;
+    };
+    const CornerSpec corners[] = {
+        {0, GTK_ALIGN_START, GTK_ALIGN_START, "nwse-resize"},
+        {1, GTK_ALIGN_END, GTK_ALIGN_START, "nesw-resize"},
+        {2, GTK_ALIGN_START, GTK_ALIGN_END, "nesw-resize"},
+        {3, GTK_ALIGN_END, GTK_ALIGN_END, "nwse-resize"},
+    };
+    for (const CornerSpec& c : corners) {
+        auto* handle = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_add_css_class(handle, "realmheart-companion-panel-resize");
+        gtk_widget_set_size_request(handle, 18, 18);
+        gtk_widget_set_halign(handle, c.halign);
+        gtk_widget_set_valign(handle, c.valign);
+        gtk_widget_set_cursor_from_name(handle, c.cursor);
+        auto* drag = gtk_gesture_drag_new();
+        g_object_set_data(G_OBJECT(handle), "corner",
+                          GINT_TO_POINTER(c.corner));
+        g_signal_connect(drag, "drag-begin", G_CALLBACK(on_corner_drag_begin),
+                         this);
+        g_signal_connect(drag, "drag-update",
+                         G_CALLBACK(on_corner_drag_update), this);
+        gtk_widget_add_controller(handle, GTK_EVENT_CONTROLLER(drag));
+        gtk_overlay_add_overlay(overlay, handle);
+    }
+    gtk_window_set_child(GTK_WINDOW(window_), GTK_WIDGET(overlay));
 
     g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
     g_signal_connect(window_, "destroy", G_CALLBACK(on_destroy), this);
@@ -1227,6 +1321,92 @@ void CompanionPanel::on_destroy(GtkWidget* /*window*/, gpointer data) {
     self->text_view_ = nullptr;
     self->tag_table_ = nullptr;
     self->link_tags_.clear();
+}
+
+void CompanionPanel::apply_panel_geometry() {
+    if (window_ == nullptr) {
+        return;
+    }
+    GtkWindow* window = GTK_WINDOW(window_);
+    gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_LEFT,
+                         std::max(0, panel_x_));
+    gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP,
+                         std::max(0, panel_y_));
+    gtk_layer_set_margin(
+        window, GTK_LAYER_SHELL_EDGE_RIGHT,
+        std::max(0, monitor_w_ - panel_x_ - panel_w_));
+    gtk_layer_set_margin(
+        window, GTK_LAYER_SHELL_EDGE_BOTTOM,
+        std::max(0, monitor_h_ - panel_y_ - panel_h_));
+}
+
+// Header drag moves the panel (owner 12-13w). Offset-based: begin
+// snapshots panel geometry, update applies clamped absolute values.
+void CompanionPanel::on_header_drag_begin(GtkGestureDrag* /*gesture*/,
+                                          double /*start_x*/,
+                                          double /*start_y*/, gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    panel->drag_panel_x_ = panel->panel_x_;
+    panel->drag_panel_y_ = panel->panel_y_;
+}
+
+void CompanionPanel::on_header_drag_update(GtkGestureDrag* /*gesture*/,
+                                           double offset_x, double offset_y,
+                                           gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    panel->panel_x_ = std::clamp(
+        panel->drag_panel_x_ + static_cast<int>(std::lround(offset_x)), 0,
+        std::max(0, panel->monitor_w_ - panel->panel_w_));
+    panel->panel_y_ = std::clamp(
+        panel->drag_panel_y_ + static_cast<int>(std::lround(offset_y)), 0,
+        std::max(0, panel->monitor_h_ - panel->panel_h_));
+    panel->apply_panel_geometry();
+}
+
+void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* gesture,
+                                          double /*start_x*/,
+                                          double /*start_y*/, gpointer data) {
+    (void)gesture;
+    auto* panel = static_cast<CompanionPanel*>(data);
+    panel->drag_panel_x_ = panel->panel_x_;
+    panel->drag_panel_y_ = panel->panel_y_;
+    panel->drag_panel_w_ = panel->panel_w_;
+    panel->drag_panel_h_ = panel->panel_h_;
+}
+
+// Corners: 0=NW 1=NE 2=SW 3=SE. Moving edges follow the pointer;
+// opposite edges stay fixed; size clamps at 480x320 minimum.
+void CompanionPanel::on_corner_drag_update(GtkGestureDrag* gesture,
+                                           double offset_x, double offset_y,
+                                           gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    GtkWidget* handle_widget =
+        gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    const int corner = GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(handle_widget), "corner"));
+    const int dx = static_cast<int>(std::lround(offset_x));
+    const int dy = static_cast<int>(std::lround(offset_y));
+    const int right_edge = panel->drag_panel_x_ + panel->drag_panel_w_;
+    const int bottom_edge = panel->drag_panel_y_ + panel->drag_panel_h_;
+    if (corner == 0 || corner == 2) { // west edge moves
+        panel->panel_x_ = std::clamp(panel->drag_panel_x_ + dx, 0,
+                                     right_edge - 480);
+        panel->panel_w_ = right_edge - panel->panel_x_;
+    }
+    if (corner == 1 || corner == 3) { // east edge moves
+        panel->panel_w_ = std::clamp(panel->drag_panel_w_ + dx, 480,
+                                     panel->monitor_w_ - panel->panel_x_);
+    }
+    if (corner == 0 || corner == 1) { // north edge moves
+        panel->panel_y_ = std::clamp(panel->drag_panel_y_ + dy, 0,
+                                     bottom_edge - 320);
+        panel->panel_h_ = bottom_edge - panel->panel_y_;
+    }
+    if (corner == 2 || corner == 3) { // south edge moves
+        panel->panel_h_ = std::clamp(panel->drag_panel_h_ + dy, 320,
+                                     panel->monitor_h_ - panel->panel_y_);
+    }
+    panel->apply_panel_geometry();
 }
 
 gboolean CompanionPanel::on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,

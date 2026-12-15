@@ -53,6 +53,27 @@ private:
     GtkWidget* window_ = nullptr;
     GtkWidget* title_label_ = nullptr;
     GtkWidget* scrolled_ = nullptr; // long documents/diagrams scroll here
+    // Movable/resizable geometry (owner 12-13w): the surface stays
+    // anchored on all edges; position+size map to layer margins.
+    int monitor_w_ = 1920;
+    int monitor_h_ = 1080;
+    int panel_x_ = 180;
+    int panel_y_ = 140;
+    int panel_w_ = 760;
+    int panel_h_ = 560;
+    int drag_panel_x_ = 0;
+    int drag_panel_y_ = 0;
+    int drag_panel_w_ = 0;
+    int drag_panel_h_ = 0;
+    void apply_panel_geometry();
+    static void on_header_drag_begin(GtkGestureDrag* gesture, double start_x,
+                                     double start_y, gpointer data);
+    static void on_header_drag_update(GtkGestureDrag* gesture, double offset_x,
+                                      double offset_y, gpointer data);
+    static void on_corner_drag_begin(GtkGestureDrag* gesture, double start_x,
+                                     double start_y, gpointer data);
+    static void on_corner_drag_update(GtkGestureDrag* gesture, double offset_x,
+                                      double offset_y, gpointer data);
     GtkTextView* text_view_ = nullptr;
     GtkTextTagTable* tag_table_ = nullptr;
     std::vector<GtkTextTag*> link_tags_; // tracked for removal on re-render
