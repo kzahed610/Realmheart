@@ -665,7 +665,8 @@ void CompanionController::build_window() {
                          if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
                              GdkRectangle geometry{};
                              gdk_monitor_get_geometry(monitor, &geometry);
-                             const int margin = std::max(0, (geometry.width - 875) / 2);
+                             const int width_term = self->voice_strip_ ? 815 : 875;
+                             const int margin = std::max(0, (geometry.width - width_term) / 2);
                              gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
                                                   static_cast<guint>(margin));
                          }
@@ -3889,15 +3890,11 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        // Constant 875x504 surface in BOTH modes (owner review
-        // 12-13t): strip presentation is clip + internal layout
-        // only — surface resizes during transitions desynced with
-        // the clip and read as glitch/translation artefacts.
-        gtk_widget_set_size_request(overlay_, 875, 504);
+        gtk_widget_set_size_request(overlay_, strip ? 815 : 875, strip ? 96 : 504);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), 875, 504);
-        gtk_widget_set_size_request(window_, 875, 504);
+        gtk_window_set_default_size(GTK_WINDOW(window_), strip ? 815 : 875, strip ? 96 : 504);
+        gtk_widget_set_size_request(window_, strip ? 815 : 875, strip ? 96 : 504);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
@@ -3910,6 +3907,15 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         gtk_layer_set_margin(
             GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
             static_cast<guint>(std::max(0, home.y)) + (strip ? 12u : 0u));
+        if (strip) {
+            const auto [mon_w_s, mon_h_s] = monitor_geometry_size();
+            (void)mon_h_s;
+            if (mon_w_s > 0) {
+                gtk_layer_set_margin(
+                    GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
+                    static_cast<guint>(std::max(0, (mon_w_s - 815) / 2)));
+            }
+        }
         if (!strip) {
             // Chat restore must also undo the width-animation's left
             // margin (shrunk pill centre ≈885px otherwise strands
