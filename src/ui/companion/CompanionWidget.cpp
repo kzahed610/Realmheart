@@ -665,7 +665,8 @@ void CompanionController::build_window() {
                          if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
                              GdkRectangle geometry{};
                              gdk_monitor_get_geometry(monitor, &geometry);
-                             const int margin = std::max(0, (geometry.width - 875) / 2);
+                             const int width_term = self->voice_strip_ ? 815 : 875;
+                             const int margin = std::max(0, (geometry.width - width_term) / 2);
                              gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
                                                   static_cast<guint>(margin));
                          }
@@ -3643,42 +3644,18 @@ void CompanionController::refresh_strip_speaker() {
 }
 
 void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_strip) {
+    // Pill-internal width anim (owner review 12-13p): the WINDOW
+    // never resizes during strip transitions (fixed 815x96 at home
+    // centre) — only strip_box_'s own width animates, centred by
+    // its container. Surface size+margin animation desynced per
+    // compositor frame and read as left/right translation.
     strip_anim_from_w_ = from_w;
     strip_anim_to_w_ = to_w;
     strip_anim_to_strip_ = to_strip;
     strip_anim_start_us_ = g_get_monotonic_time();
-    int cur_w = gtk_widget_get_width(window_);
-    if (cur_w <= 0) {
-        // Pre-allocation (ctor DEMO path): use the settled width for
-        // this mode so the centre stays screen-centre, not margin-left.
-        cur_w = to_strip ? 815 : 875;
+    if (strip_box_ != nullptr) {
+        gtk_widget_set_size_request(strip_box_, from_w, -1);
     }
-    const int margin_left =
-        gtk_layer_get_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT);
-    // Centre anchor: at home the strip must stay at true screen
-    // centre — deriving it from margin+width reads stale allocations
-    // mid-resize and the pill visibly drifts left/right (owner-hit
-    // bug 12-13o). Evaded placement keeps its own centre.
-    strip_anim_center_x_ = margin_left + cur_w / 2;
-    if (docked_fraction_ >= 1.0) {
-        const auto [mon_w, mon_h] = monitor_geometry_size();
-        (void)mon_h;
-        if (mon_w > 0) {
-            strip_anim_center_x_ = mon_w / 2;
-        }
-    }
-    // Height is 96 for the whole strip animation (chat height is
-    // restored by apply_voice_strip_mode(false) at exit end);
-    // reading gtk_widget_get_height here chases stale allocations.
-    gtk_widget_set_size_request(window_, from_w, 96);
-    // Overlay request must follow too: its fixed 815px minimum would
-    // override the window animation and turn it into a pure
-    // margin slide (whole strip translating left/right — bug 12-13p).
-    if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, from_w, 96);
-    }
-    gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
-                         static_cast<guint>(std::max(0, strip_anim_center_x_ - from_w / 2)));
     if (strip_anim_source_ != 0) {
         g_source_remove(strip_anim_source_);
     }
@@ -3694,6 +3671,9 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
         // Hidden mid-animation: settle instantly into the target mode.
         self->strip_anim_source_ = 0;
         self->strip_animating_ = false;
+        if (self->strip_box_ != nullptr) {
+            gtk_widget_set_size_request(self->strip_box_, -1, -1);
+        }
         self->apply_voice_strip_mode(self->strip_anim_to_strip_);
         return G_SOURCE_REMOVE;
     }
@@ -3705,19 +3685,21 @@ gboolean CompanionController::on_strip_width_tick(gpointer data) {
     const double ease = 1.0 - std::pow(1.0 - frac, 3.0);
     const int w = self->strip_anim_from_w_ +
                   static_cast<int>((self->strip_anim_to_w_ - self->strip_anim_from_w_) * ease);
-    gtk_widget_set_size_request(self->window_, w, 96);
-    if (self->overlay_ != nullptr) {
-        gtk_widget_set_size_request(self->overlay_, w, 96);
+    if (self->strip_box_ != nullptr) {
+        gtk_widget_set_size_request(self->strip_box_, w, -1);
     }
-    gtk_layer_set_margin(GTK_WINDOW(self->window_), GTK_LAYER_SHELL_EDGE_LEFT,
-                         static_cast<guint>(std::max(0, self->strip_anim_center_x_ - w / 2)));
     if (frac < 1.0) {
         return G_SOURCE_CONTINUE;
     }
     self->strip_anim_source_ = 0;
     self->strip_animating_ = false;
+    if (self->strip_box_ != nullptr) {
+        gtk_widget_set_size_request(self->strip_box_, -1, -1);
+    }
     if (!self->strip_anim_to_strip_) {
-        // Exit complete: restore chat chrome, vertical open.
+        // Exit complete: restore chat chrome, vertical open. The
+        // pill has already shrunk to centre-narrow invisibly inside
+        // the fixed strip surface, so the swap never pops over it.
         self->apply_voice_strip_mode(false);
         realmheart_vertical_reveal_clip_set_revealed(
             REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
@@ -3739,7 +3721,14 @@ gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
     self->apply_voice_strip_mode(true);
     realmheart_vertical_reveal_clip_set_revealed_immediately(
         REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
-    self->begin_strip_width_anim(150, 815, true);
+    int nat_min = 0;
+    int nat_nat = 0;
+    if (self->strip_box_ != nullptr) {
+        gtk_widget_measure(self->strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
+                           &nat_min, &nat_nat, nullptr, nullptr);
+    }
+    const int to_w = std::clamp(nat_nat, 150, 710);
+    self->begin_strip_width_anim(150, to_w, true);
     return G_SOURCE_REMOVE;
 }
 
@@ -3777,7 +3766,10 @@ void CompanionController::set_voice_strip(bool strip) {
         strip_phase_source_ = g_timeout_add(340, on_strip_enter_phase2, this);
     } else {
         strip_anim_to_strip_ = false;
-        begin_strip_width_anim(gtk_widget_get_width(window_), 150, false);
+        const int cur_pill_w = strip_box_ != nullptr
+                                   ? gtk_widget_get_width(strip_box_)
+                                   : 0;
+        begin_strip_width_anim(cur_pill_w > 0 ? cur_pill_w : 710, 150, false);
     }
 }
 
@@ -3840,6 +3832,15 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         gtk_layer_set_margin(
             GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP,
             static_cast<guint>(std::max(0, home.y)) + (strip ? 12u : 0u));
+        if (strip) {
+            const auto [mon_w_s, mon_h_s] = monitor_geometry_size();
+            (void)mon_h_s;
+            if (mon_w_s > 0) {
+                gtk_layer_set_margin(
+                    GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
+                    static_cast<guint>(std::max(0, (mon_w_s - 815) / 2)));
+            }
+        }
         if (!strip) {
             // Chat restore must also undo the width-animation's left
             // margin (shrunk pill centre ≈885px otherwise strands
