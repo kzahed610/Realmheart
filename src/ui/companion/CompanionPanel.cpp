@@ -1340,12 +1340,37 @@ void CompanionPanel::apply_panel_geometry() {
         std::max(0, monitor_h_ - panel_y_ - panel_h_));
 }
 
+// First-drag geometry sync: gdk monitor geometry and layer-shell
+// margin units can disagree under output scaling (the invisible
+// wall bug). The surface's own allocation + the margins we applied
+// at init are ground truth in margin units.
+void CompanionPanel::sync_geometry_from_surface() {
+    if (geometry_synced_ || window_ == nullptr) {
+        return;
+    }
+    const int alloc_w = gtk_widget_get_width(window_);
+    const int alloc_h = gtk_widget_get_height(window_);
+    if (alloc_w <= 0 || alloc_h <= 0) {
+        return;
+    }
+    const int applied_right =
+        std::max(0, monitor_w_ - panel_x_ - panel_w_);
+    const int applied_bottom =
+        std::max(0, monitor_h_ - panel_y_ - panel_h_);
+    monitor_w_ = alloc_w + panel_x_ + applied_right;
+    monitor_h_ = alloc_h + panel_y_ + applied_bottom;
+    panel_w_ = alloc_w;
+    panel_h_ = alloc_h;
+    geometry_synced_ = true;
+}
+
 // Header drag moves the panel (owner 12-13w). Offset-based: begin
 // snapshots panel geometry, update applies clamped absolute values.
 void CompanionPanel::on_header_drag_begin(GtkGestureDrag* /*gesture*/,
                                           double /*start_x*/,
                                           double /*start_y*/, gpointer data) {
     auto* panel = static_cast<CompanionPanel*>(data);
+    panel->sync_geometry_from_surface();
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;
 }
@@ -1368,6 +1393,7 @@ void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* gesture,
                                           double /*start_y*/, gpointer data) {
     (void)gesture;
     auto* panel = static_cast<CompanionPanel*>(data);
+    panel->sync_geometry_from_surface();
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;
     panel->drag_panel_w_ = panel->panel_w_;

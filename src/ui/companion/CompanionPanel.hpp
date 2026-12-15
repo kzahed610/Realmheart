@@ -65,7 +65,9 @@ private:
     int drag_panel_y_ = 0;
     int drag_panel_w_ = 0;
     int drag_panel_h_ = 0;
+    bool geometry_synced_ = false;
     void apply_panel_geometry();
+    void sync_geometry_from_surface();
     static void on_header_drag_begin(GtkGestureDrag* gesture, double start_x,
                                      double start_y, gpointer data);
     static void on_header_drag_update(GtkGestureDrag* gesture, double offset_x,
