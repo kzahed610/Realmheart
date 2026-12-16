@@ -1708,11 +1708,6 @@ void CompanionPanel::on_drag_pressed(GtkGestureClick* /*gesture*/,
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count();
                 (void)clock;
-                if (self->drag_last_frame_ms_ != 0 &&
-                    now - self->drag_last_frame_ms_ > 40) {
-                    std::fprintf(stderr, "[dot-drag] frame-gap %lldms\n",
-                                 now - self->drag_last_frame_ms_);
-                }
                 self->drag_last_frame_ms_ = now;
                 return self->dragging_ ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
             },
@@ -1720,13 +1715,13 @@ void CompanionPanel::on_drag_pressed(GtkGestureClick* /*gesture*/,
     }
 }
 
-void CompanionPanel::on_drag_motion(GtkEventControllerMotion* controller,
+void CompanionPanel::on_drag_motion(GtkEventControllerMotion* /*controller*/,
                                     double x, double y, gpointer data) {
     auto* panel = static_cast<CompanionPanel*>(data);
     if (!panel->dragging_) {
         return;
     }
-    const auto t0 = std::chrono::steady_clock::now();
+
     const double dx = x - panel->drag_last_x_;
     const double dy = y - panel->drag_last_y_;
     panel->drag_last_x_ = x;
@@ -1741,29 +1736,6 @@ void CompanionPanel::on_drag_motion(GtkEventControllerMotion* controller,
         std::clamp(panel->panel_y_ + static_cast<int>(std::lround(dy)), 0,
                    std::max(0, panel->monitor_h_ - eff_h));
     panel->apply_panel_geometry_now();
-    const auto t1 = std::chrono::steady_clock::now();
-    GdkEvent* current =
-        gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
-    const long long evt_age =
-        current == nullptr
-            ? -1
-            : static_cast<long long>(
-                  std::chrono::duration_cast<std::chrono::milliseconds>(
-                      t0.time_since_epoch())
-                      .count()) -
-                  static_cast<long long>(gdk_event_get_time(current));
-    std::fprintf(stderr,
-                 "[dot-drag] t=%lld age=%lld dx=%.1f dy=%.1f pos=(%d,%d) apply_us=%lld\n",
-                 static_cast<long long>(
-                     std::chrono::duration_cast<std::chrono::milliseconds>(
-                         t0.time_since_epoch())
-                         .count()),
-                 evt_age,
-                 dx, dy, panel->panel_x_, panel->panel_y_,
-                 static_cast<long long>(
-                     std::chrono::duration_cast<std::chrono::microseconds>(
-                         t1 - t0)
-                         .count()));
 }
 
 void CompanionPanel::on_drag_released(GtkGestureClick* /*gesture*/,
@@ -2021,9 +1993,6 @@ void CompanionPanel::on_header_drag_update(GtkGestureDrag* gesture,
         std::clamp(panel->panel_y_ + static_cast<int>(std::lround(err_y)), 0,
                    std::max(0, panel->monitor_h_ - eff_h));
     panel->apply_panel_geometry_now();
-    std::fprintf(stderr, "[dot-drag] grab=(%.1f,%.1f) cur=(%.1f,%.1f) err=(%.1f,%.1f) pos=(%d,%d)\n",
-                 panel->grab_x_, panel->grab_y_, cur_x, cur_y, err_x, err_y,
-                 panel->panel_x_, panel->panel_y_);
 }
 
 void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* /*gesture*/,
