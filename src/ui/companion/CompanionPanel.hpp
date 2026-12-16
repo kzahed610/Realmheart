@@ -50,6 +50,9 @@ private:
     struct TrackedRow {
         GtkWidget* row = nullptr;
         std::vector<GtkWidget*> cards;
+        bool partial = false; // <per_row: same slot size, group centred
+        GtkWidget* spacer_l = nullptr;
+        GtkWidget* spacer_r = nullptr;
     };
     std::vector<TrackedRow> width_rows_;
     int rendered_per_row_ = -1;
