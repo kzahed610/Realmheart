@@ -433,6 +433,23 @@ void rounded_rect_path(cairo_t* cr, double x, double y, double w, double h, doub
     cairo_close_path(cr);
 }
 
+// Banded canvas height for horizontal diagrams: layers pack into
+// bands of fitting width and stack (owner 12-16 wrap flow).
+int diagram_height_for_width(const PanelBlock& block, int width) {
+    const PanelDiagramLayout layout = panel_diagram_layers(block.diagram);
+    const bool horizontal =
+        block.diagram.direction == "LR" || block.diagram.direction == "RL";
+    if (!horizontal) {
+        return std::clamp(layout.layer_count * 92 + 48, 180, 2400);
+    }
+    const int cols_per_band =
+        std::clamp((width - 48) / 150, 1, std::max(1, layout.layer_count));
+    const int bands =
+        (layout.layer_count + cols_per_band - 1) / cols_per_band;
+    return std::clamp(bands * (layout.max_layer_size * 48 + 24) + 24, 180,
+                      4000);
+}
+
 void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data) {
     const auto* block = static_cast<const PanelBlock*>(data);
     const PanelDiagram& diagram = block->diagram;
@@ -455,9 +472,24 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     // allocation; deeper layers are counted and captioned below,
     // never drawn off-canvas silently (256-layer chains used to
     // vanish past ~130 layers).
+    // Horizontal diagrams wrap into bands (never skipped); vertical
+    // diagrams keep the L-05 fit floor + caption.
     const int fit_main = horizontal
-                             ? std::max(1, static_cast<int>((width - 48.0) / 18.0))
+                             ? std::max(1, layout.layer_count)
                              : std::max(1, static_cast<int>((height - 48.0) / 18.0));
+    const int cols_per_band =
+        horizontal ? std::clamp((width - 48) / 150, 1,
+                                std::max(1, layout.layer_count))
+                   : 1;
+    const int band_count =
+        horizontal ? (layout.layer_count + cols_per_band - 1) / cols_per_band
+                   : 1;
+    const double band_h =
+        horizontal ? height / static_cast<double>(std::max(1, band_count))
+                   : height;
+    const double band_col_step =
+        horizontal ? std::clamp((width - 48.0) / cols_per_band, 18.0, 240.0)
+                   : col_step;
     int skipped_nodes = 0;
     for (const PanelNode& node : diagram.nodes) {
         const int layer = layout.layer_of.at(node.id);
@@ -481,11 +513,18 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
             x = width * (static_cast<double>(slot + 1) / (layer_size + 1)) - bw / 2.0;
             y = 24.0 + eff_layer * row_step;
         } else {
-            x = 24.0 + eff_layer * col_step;
+            const int band = eff_layer / cols_per_band;
+            const int col_in_band = eff_layer % cols_per_band;
+            x = 24.0 + col_in_band * band_col_step;
             const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
                                                    ? layout.layer_sizes.at(layer)
                                                    : 1);
-            y = height * (static_cast<double>(slot + 1) / (layer_size + 1)) - bh / 2.0;
+            const double band_top = band * band_h + 12.0;
+            const double band_usable = std::max(34.0, band_h - 24.0);
+            y = band_top +
+                band_usable * (static_cast<double>(slot + 1) /
+                               (layer_size + 1)) -
+                bh / 2.0;
         }
         center[node.id] = {x + bw / 2.0, y + bh / 2.0};
         box_size[node.id] = {bw, bh};
@@ -1328,12 +1367,14 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
     const PanelDiagramLayout layout = panel_diagram_layers(block.diagram);
     const bool horizontal =
         block.diagram.direction == "LR" || block.diagram.direction == "RL";
-    // Grow the drawing area with extent (the text view scrolls), so spacing
-    // never needs a floor that pushes deep chains off-canvas.
-    const int height_req = horizontal ? std::clamp(layout.max_layer_size * 92 + 48, 180, 1200)
-                                      : std::clamp(layout.layer_count * 92 + 48, 180, 2400);
+    // Width is capped at the tracked row width; horizontal diagrams
+    // wrap into stacked bands instead of overflowing (owner 12-16).
+    const int avail_w = std::max(280, panel_w_ - 92);
     const int width_req =
-        horizontal ? std::clamp(layout.layer_count * 190 + 48, 320, 2400) : 320;
+        horizontal ? std::min(std::clamp(layout.layer_count * 190 + 48, 320, 2400),
+                              avail_w)
+                   : std::min(320, avail_w);
+    const int height_req = diagram_height_for_width(block, width_req);
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
     gtk_widget_set_size_request(area, width_req, height_req);
@@ -1342,6 +1383,9 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
                            +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw_diagram_block, owned, nullptr);
     gtk_box_append(GTK_BOX(box), area);
+    gtk_widget_set_size_request(box, avail_w, height_req + 28);
+    width_rows_.push_back(
+        TrackedRow{box, {}, false, nullptr, nullptr, false, area, owned});
     return box;
 }
 
@@ -1675,6 +1719,13 @@ void CompanionPanel::apply_panel_geometry_now() {
                 continue;
             }
             gtk_widget_set_size_request(tracked.row, row_width, -1);
+            if (tracked.diagram_area != nullptr &&
+                tracked.diagram_data != nullptr) {
+                const int dh =
+                    diagram_height_for_width(*tracked.diagram_data, row_width);
+                gtk_widget_set_size_request(tracked.diagram_area, row_width, dh);
+                gtk_widget_set_size_request(tracked.row, row_width, dh + 28);
+            }
             const auto& cards = tracked.cards;
             if (tracked.solo) {
                 for (GtkWidget* card : cards) {

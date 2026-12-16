@@ -56,6 +56,8 @@ private:
         GtkWidget* spacer_l = nullptr;
         GtkWidget* spacer_r = nullptr;
         bool solo = false; // tall outlier: own full-width row
+        GtkWidget* diagram_area = nullptr; // banded height recompute
+        const services::companion::PanelBlock* diagram_data = nullptr;
     };
     std::vector<TrackedRow> width_rows_;
     int rendered_per_row_ = -1;
