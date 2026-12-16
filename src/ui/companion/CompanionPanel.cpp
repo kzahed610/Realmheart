@@ -515,7 +515,13 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         } else {
             const int band = eff_layer / cols_per_band;
             const int col_in_band = eff_layer % cols_per_band;
-            x = 24.0 + col_in_band * band_col_step;
+            // Snake flow: odd bands run right-to-left so the chain
+            // continues directly below the previous band's end.
+            const bool reversed =
+                ((band % 2) == 1) != (diagram.direction == "RL");
+            const int visual_col =
+                reversed ? (cols_per_band - 1 - col_in_band) : col_in_band;
+            x = 24.0 + visual_col * band_col_step;
             const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
                                                    ? layout.layer_sizes.at(layer)
                                                    : 1);
@@ -1374,7 +1380,9 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
         horizontal ? std::min(std::clamp(layout.layer_count * 190 + 48, 320, 2400),
                               avail_w)
                    : std::min(320, avail_w);
-    const int height_req = diagram_height_for_width(block, width_req);
+    const int height_req =
+        std::min(diagram_height_for_width(block, width_req),
+                 std::max(180, panel_h_ - 120));
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
     gtk_widget_set_size_request(area, width_req, height_req);
@@ -1721,8 +1729,9 @@ void CompanionPanel::apply_panel_geometry_now() {
             gtk_widget_set_size_request(tracked.row, row_width, -1);
             if (tracked.diagram_area != nullptr &&
                 tracked.diagram_data != nullptr) {
-                const int dh =
-                    diagram_height_for_width(*tracked.diagram_data, row_width);
+                const int dh = std::min(
+                    diagram_height_for_width(*tracked.diagram_data, row_width),
+                    std::max(180, panel_h_ - 120));
                 gtk_widget_set_size_request(tracked.diagram_area, row_width, dh);
                 gtk_widget_set_size_request(tracked.row, row_width, dh + 28);
             }
