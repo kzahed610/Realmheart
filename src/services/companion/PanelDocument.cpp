@@ -2417,6 +2417,10 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
         } else if (kind == "table") {
             PanelBlock block;
             block.kind = PanelBlockKind::Table;
+            if (const JsonValue* hh = item.find("has_header");
+                hh != nullptr && hh->is_bool()) {
+                block.has_header = hh->as_bool(true);
+            }
             if (const JsonValue* rows = item.find("rows"); rows != nullptr && rows->is_array()) {
                 for (const JsonValue& row : *rows->as_array()) {
                     if (!row.is_array() || block.rows.size() >= 128) {

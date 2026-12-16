@@ -214,6 +214,10 @@
   border-bottom: 2px solid alpha(@rh_taskbar_gold, 0.55);
 }
 
+.realmheart-companion-panel-table-vdiv {
+  border-left: 1px solid alpha(@rh_outline, 0.35);
+}
+
 .realmheart-companion-panel-table-key {
   color: @rh_text_muted;
   font-weight: 600;

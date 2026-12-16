@@ -149,7 +149,7 @@ def _elements_to_blocks(elements) -> list:
                     elif isinstance(item, (list, tuple)) and len(item) == 2:
                         rows.append([str(item[0]), str(item[1])])
             if rows:
-                blocks.append({"kind": "table", "rows": rows})
+                blocks.append({"kind": "table", "rows": rows, "has_header": False})
         elif kind == "list":
             items = element.get("items")
             texts = [str(i) for i in items if isinstance(i, str)][:256] if isinstance(items, list) else []
@@ -185,7 +185,11 @@ def _elements_to_blocks(elements) -> list:
                     if isinstance(row, list):
                         rows.append([str(c) if not isinstance(c, (int, float)) else c for c in row])
             if rows:
-                blocks.append({"kind": "table", "rows": rows})
+                blocks.append({
+                    "kind": "table",
+                    "rows": rows,
+                    "has_header": bool(headers),
+                })
         elif kind == "diagram":
             nodes = element.get("nodes")
             edges = element.get("edges")

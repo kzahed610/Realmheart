@@ -99,6 +99,7 @@ struct PanelBlock {
     std::vector<std::vector<PanelRun>> items; // List items (each item's runs)
     std::string code;                         // CodeBlock (verbatim)
     std::vector<std::vector<std::vector<PanelRun>>> rows; // rows -> cells -> runs
+    bool has_header = true; // Table: row 0 is a header (gold/head style)
     PanelImage image;                                     // Image
     std::string card_title;                             // Card
     PanelChart chart;                                     // Chart

@@ -1222,9 +1222,10 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
                    return std::isalpha(ch) != 0;
                });
     };
+    const std::size_t first_body = block.has_header ? 1 : 0;
     for (std::size_t col = 0; col < col_count; ++col) {
-        bool numeric = block.rows.size() > 1;
-        for (std::size_t r = 1; r < block.rows.size() && numeric; ++r) {
+        bool numeric = block.rows.size() > first_body;
+        for (std::size_t r = first_body; r < block.rows.size() && numeric; ++r) {
             if (col < block.rows[r].size() &&
                 !looks_numeric(cell_text(block.rows[r][col]))) {
                 numeric = false;
@@ -1249,10 +1250,14 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
             gtk_text_buffer_get_end_iter(cell_buffer, &cell_iter);
             insert_runs_into(cell_buffer, &cell_iter, cell_table, cell, nullptr);
             add_link_click_gesture(GTK_WIDGET(cell_view));
-            if (row_index == 0) {
+            const bool is_head = block.has_header && row_index == 0;
+            if (is_head) {
                 gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-head");
             } else if (col_count == 2 && col_index == 0) {
                 gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-key");
+            }
+            if (col_index > 0) {
+                gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-vdiv");
             }
             if (col_index < static_cast<int>(right_aligned.size()) &&
                 right_aligned[static_cast<std::size_t>(col_index)] != 0) {
