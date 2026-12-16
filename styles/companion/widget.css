@@ -225,7 +225,7 @@
 .realmheart-companion-panel-table .realmheart-companion-panel-table-head {
   color: @rh_taskbar_gold;
   font-weight: 700;
-  background-color: alpha(@rh_primary, 0.45);
+  background-color: alpha(@rh_background, 0.55);
 }
 
 .realmheart-companion-panel-table-key {
