@@ -41,6 +41,7 @@ private:
     GtkWidget* make_chart_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_diagram_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_card_widget(const services::companion::PanelBlock& block);
+    GtkWidget* make_code_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_card_row(const std::vector<services::companion::PanelBlock>& blocks,
                              std::size_t begin, std::size_t end);
     GtkWidget* make_card_solo_row(const services::companion::PanelBlock& block);

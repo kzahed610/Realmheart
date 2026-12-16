@@ -171,12 +171,26 @@
 }
 
 .realmheart-companion-panel-card {
-  background-color: @rh_surface_variant;
+  background-color: alpha(@rh_surface_variant, 0.75);
   border-left: 3px solid @rh_taskbar_gold;
   border-radius: 10px;
   padding: 18px 24px;
   margin: 4px 12px;
   font-family: "Google Sans Flex", Roboto, "Noto Sans", sans-serif;
+}
+
+.realmheart-companion-panel-code {
+  background-color: alpha(@rh_surface_variant, 0.8);
+  border-left: 3px solid @rh_primary;
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin: 2px 0;
+}
+
+.realmheart-companion-panel-code-text {
+  color: @rh_text;
+  font-family: "CaskaydiaCove Nerd Font Mono", "JetBrains Mono", monospace;
+  font-size: 14px;
 }
 
 .realmheart-companion-panel-card-title {
@@ -192,10 +206,10 @@
 }
 
 .realmheart-companion-panel-table {
-  background-color: alpha(@rh_surface_variant, 0.5);
+  background-color: @rh_surface;
   border: 1px solid alpha(@rh_outline, 0.6);
   border-radius: 10px;
-  padding: 12px 16px;
+  padding: 10px;
 }
 
 .realmheart-companion-panel-close:hover {
@@ -211,11 +225,7 @@
 .realmheart-companion-panel-table-head {
   color: @rh_taskbar_gold;
   font-weight: 700;
-  border-bottom: 2px solid alpha(@rh_taskbar_gold, 0.55);
-}
-
-.realmheart-companion-panel-table-vdiv {
-  border-left: 1px solid alpha(@rh_outline, 0.35);
+  background-color: alpha(@rh_primary, 0.28);
 }
 
 .realmheart-companion-panel-table-key {
@@ -224,8 +234,9 @@
 }
 
 .realmheart-companion-panel-table textview {
-  border-bottom: 1px solid alpha(@rh_outline, 0.35);
-  padding: 6px 10px;
+  background-color: alpha(@rh_surface_variant, 0.55);
+  border-radius: 6px;
+  padding: 8px 12px;
 }
 
 .realmheart-companion-panel-close {

@@ -1135,6 +1135,21 @@ GtkWidget* CompanionPanel::make_card_solo_row(const PanelBlock& block) {
     return row;
 }
 
+GtkWidget* CompanionPanel::make_code_widget(const PanelBlock& block) {
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(box, "realmheart-companion-panel-code");
+    auto* label = gtk_label_new(block.code.c_str());
+    gtk_widget_add_css_class(label, "realmheart-companion-panel-code-text");
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+    gtk_box_append(GTK_BOX(box), label);
+    gtk_widget_set_hexpand(box, TRUE);
+    gtk_widget_set_size_request(box, std::max(280, panel_w_ - 76), -1);
+    width_rows_.push_back(TrackedRow{box, {}, false, nullptr, nullptr});
+    return box;
+}
+
 GtkWidget* CompanionPanel::make_card_widget(
     const services::companion::PanelBlock& block) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
@@ -1176,8 +1191,9 @@ GtkWidget* CompanionPanel::make_card_widget(
 
 GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
     auto* grid = gtk_grid_new();
-    gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
-    gtk_grid_set_column_spacing(GTK_GRID(grid), 28);
+    // 3px seams: cells read as joined blocks over the container tint.
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 3);
     gtk_widget_add_css_class(grid, "realmheart-companion-panel-table");
     // Full-width row tracked like card rows (anchors allocate natural
     // width otherwise, leaving tables stranded at the left edge).
@@ -1255,9 +1271,6 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
                 gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-head");
             } else if (col_count == 2 && col_index == 0) {
                 gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-key");
-            }
-            if (col_index > 0) {
-                gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-vdiv");
             }
             if (col_index < static_cast<int>(right_aligned.size()) &&
                 right_aligned[static_cast<std::size_t>(col_index)] != 0) {
@@ -1528,16 +1541,12 @@ void CompanionPanel::render(const PanelDocument& document) {
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             break;
         }
-        case PanelBlockKind::CodeBlock: {
-            const int start_offset = gtk_text_iter_get_offset(&iter);
-            gtk_text_buffer_insert(buffer, &iter, block.code.data(),
-                                   static_cast<int>(block.code.size()));
-            GtkTextIter start;
-            gtk_text_buffer_get_iter_at_offset(buffer, &start, start_offset);
-            gtk_text_buffer_apply_tag(buffer, code_tag, &start, &iter);
+        case PanelBlockKind::CodeBlock:
+            (void)code_tag;
+            gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            insert_child(make_code_widget(block));
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
-        }
         case PanelBlockKind::Table:
             if (block.rows.empty()) {
                 break; // emptied by budget truncation: no widget cost
