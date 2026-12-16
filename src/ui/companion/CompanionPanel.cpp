@@ -1083,24 +1083,42 @@ GtkWidget* CompanionPanel::make_card_row(
     // The row must claim the full text-view width; otherwise it
     // shrink-wraps to natural card widths and never stretches.
     gtk_widget_set_hexpand(row, TRUE);
-    const bool single = end - begin == 1;
+    const std::size_t count = end - begin;
+    const std::size_t per_row =
+        static_cast<std::size_t>(std::max(1, rendered_per_row_));
+    const bool partial = count < per_row;
+    const int row_width = std::max(280, panel_w_ - 76);
+    const int slot =
+        (row_width - 12 * static_cast<int>(per_row - 1)) /
+        static_cast<int>(per_row);
+    GtkWidget* spacer_l = nullptr;
+    GtkWidget* spacer_r = nullptr;
+    if (partial) {
+        // Deterministic centring: spacer widths computed from the
+        // known group width (hexpand sharing proved erratic).
+        spacer_l = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_append(GTK_BOX(row), spacer_l);
+    }
     std::vector<GtkWidget*> cards;
     for (std::size_t i = begin; i < end; ++i) {
         GtkWidget* card = make_card_widget(blocks[i]);
         cards.push_back(card);
-        if (single) {
-            // Lone card: centred, capped width (owner 12-13x).
-            gtk_widget_set_halign(card, GTK_ALIGN_CENTER);
-            gtk_widget_set_size_request(
-                card, std::min(640, std::max(280, panel_w_ - 48)), -1);
+        if (partial) {
+            // Overflow row: same slot size as the full row, group
+            // centred by computed spacers (owner 12-15/16).
+            gtk_widget_set_size_request(card, std::max(160, slot), -1);
         } else {
             gtk_widget_set_hexpand(card, TRUE);
         }
         gtk_box_append(GTK_BOX(row), card);
     }
+    if (partial) {
+        spacer_r = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_append(GTK_BOX(row), spacer_r);
+    }
     gtk_widget_set_size_request(
         row, std::max(280, panel_w_ - 76), -1);
-    width_rows_.push_back(TrackedRow{row, cards});
+    width_rows_.push_back(TrackedRow{row, cards, partial, spacer_l, spacer_r});
     return row;
 }
 
@@ -1346,7 +1364,7 @@ void CompanionPanel::render(const PanelDocument& document) {
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             GtkWidget* hairline = make_hairline_widget(false);
             insert_child(hairline);
-            width_rows_.push_back(TrackedRow{hairline, {}});
+            width_rows_.push_back(TrackedRow{hairline, {}, false, nullptr, nullptr});
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
@@ -1420,7 +1438,7 @@ void CompanionPanel::render(const PanelDocument& document) {
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
             GtkWidget* hairline = make_hairline_widget(true);
             insert_child(hairline);
-            width_rows_.push_back(TrackedRow{hairline, {}});
+            width_rows_.push_back(TrackedRow{hairline, {}, false, nullptr, nullptr});
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
@@ -1503,7 +1521,34 @@ void CompanionPanel::apply_panel_geometry_now() {
             }
             gtk_widget_set_size_request(tracked.row, row_width, -1);
             const auto& cards = tracked.cards;
-            if (cards.size() > 1) {
+            if (tracked.partial) {
+                const int per_row = std::max(1, cards_per_row());
+                int slot = (row_width - 12 * (per_row - 1)) / per_row;
+                // Breathing floor: keep >=64px clear on both sides;
+                // shrink slots just enough if the group would crowd.
+                const int group_w = static_cast<int>(cards.size()) * slot +
+                                    12 * static_cast<int>(cards.size() - 1);
+                const int max_group = row_width - 128;
+                if (group_w > max_group && !cards.empty()) {
+                    slot = std::max(
+                        160, (max_group -
+                              12 * static_cast<int>(cards.size() - 1)) /
+                                 static_cast<int>(cards.size()));
+                }
+                for (GtkWidget* card : cards) {
+                    gtk_widget_set_size_request(
+                        card, std::max(160, slot), -1);
+                }
+                const int group = static_cast<int>(cards.size()) * slot +
+                                  12 * static_cast<int>(cards.size() - 1);
+                const int offset = std::max(0, (row_width - group) / 2);
+                if (tracked.spacer_l != nullptr) {
+                    gtk_widget_set_size_request(tracked.spacer_l, offset, -1);
+                }
+                if (tracked.spacer_r != nullptr) {
+                    gtk_widget_set_size_request(tracked.spacer_r, offset, -1);
+                }
+            } else if (cards.size() > 1) {
                 // Equal slots: box surplus-sharing on differing
                 // naturals would drift uneven (measured 255/222/169).
                 const int slot = (row_width - 12 * static_cast<int>(cards.size() - 1)) /
