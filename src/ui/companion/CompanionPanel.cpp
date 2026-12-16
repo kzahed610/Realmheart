@@ -833,8 +833,10 @@ void CompanionPanel::build_window() {
     auto* scrolled = gtk_scrolled_window_new();
     scrolled_ = scrolled;
     gtk_widget_add_css_class(scrolled, "realmheart-companion-panel-scroll");
+    // Horizontal scrolling is banned in the panel (owner 12-16):
+    // wide content wraps or clips vertically instead.
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_AUTOMATIC,
-                                   GTK_POLICY_AUTOMATIC);
+                                   GTK_POLICY_NEVER);
     gtk_widget_set_vexpand(scrolled, TRUE);
     text_view_ = GTK_TEXT_VIEW(gtk_text_view_new());
     gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-text");
