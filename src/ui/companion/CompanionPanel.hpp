@@ -81,6 +81,8 @@ private:
     GtkWidget* dot_box_ = nullptr;
     std::vector<GtkWidget*> handles_;
     bool collapsed_ = false;
+    guint collapse_tick_id_ = 0;
+    int collapse_phase_ = 0; // 1 = resize next frame, 2 = reveal next frame
     void toggle_collapsed();
     static void on_dot_drag_end(GtkGestureDrag* gesture, double offset_x,
                                 double offset_y, gpointer data);

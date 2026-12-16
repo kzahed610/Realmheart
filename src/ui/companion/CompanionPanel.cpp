@@ -928,8 +928,8 @@ void CompanionPanel::build_window() {
     // Collapsed dot: gold-ringed circle, draggable, click/drag-end restores.
     dot_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(dot_box_, "realmheart-companion-panel-dot-box");
-    gtk_widget_set_halign(dot_box_, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign(dot_box_, GTK_ALIGN_CENTER);
+    gtk_widget_set_halign(dot_box_, GTK_ALIGN_START);
+    gtk_widget_set_valign(dot_box_, GTK_ALIGN_START);
     gtk_widget_set_size_request(dot_box_, 44, 44);
     auto* dot_glyph = gtk_label_new("\u25c6");
     gtk_widget_add_css_class(dot_glyph, "realmheart-companion-panel-dot-glyph");
@@ -1757,16 +1757,53 @@ void CompanionPanel::on_drag_released(GtkGestureClick* /*gesture*/,
 void CompanionPanel::toggle_collapsed() {
     dragging_ = false;
     collapsed_ = !collapsed_;
-    if (column_ != nullptr) {
-        gtk_widget_set_visible(column_, !collapsed_);
-    }
-    if (dot_box_ != nullptr) {
-        gtk_widget_set_visible(dot_box_, collapsed_);
-    }
     for (GtkWidget* handle : handles_) {
         gtk_widget_set_visible(handle, !collapsed_);
     }
-    apply_panel_geometry_now();
+    // Two-phase: content swaps first (framed column hidden), the
+    // resize commits on the NEXT frame. A one-shot resize animates
+    // the gold frame border sweeping into the dot (owner 12-16);
+    // resizing a frameless surface trails nothing.
+    if (collapsed_) {
+        if (column_ != nullptr) {
+            gtk_widget_set_visible(column_, FALSE);
+        }
+        if (dot_box_ != nullptr) {
+            gtk_widget_set_visible(dot_box_, TRUE);
+        }
+        collapse_phase_ = 1;
+    } else {
+        apply_panel_geometry_now();
+        collapse_phase_ = 2;
+    }
+    if (collapse_tick_id_ == 0 && window_ != nullptr) {
+        collapse_tick_id_ = gtk_widget_add_tick_callback(
+            window_,
+            +[](GtkWidget* /*widget*/, GdkFrameClock* /*clock*/,
+                gpointer data) {
+                auto* panel = static_cast<CompanionPanel*>(data);
+                if (panel->collapse_phase_ == 1) {
+                    panel->apply_panel_geometry_now();
+                    panel->collapse_phase_ = 0;
+                    panel->collapse_tick_id_ = 0;
+                    return G_SOURCE_REMOVE;
+                }
+                if (panel->collapse_phase_ == 2) {
+                    if (panel->column_ != nullptr) {
+                        gtk_widget_set_visible(panel->column_, TRUE);
+                    }
+                    if (panel->dot_box_ != nullptr) {
+                        gtk_widget_set_visible(panel->dot_box_, FALSE);
+                    }
+                    panel->collapse_phase_ = 0;
+                    panel->collapse_tick_id_ = 0;
+                    return G_SOURCE_REMOVE;
+                }
+                panel->collapse_tick_id_ = 0;
+                return G_SOURCE_REMOVE;
+            },
+            this, nullptr);
+    }
 }
 
 void CompanionPanel::on_collapse_clicked(GtkButton* /*button*/, gpointer data) {
