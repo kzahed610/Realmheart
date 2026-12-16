@@ -63,6 +63,9 @@ private:
     int rendered_per_row_ = -1;
 
     static void on_close_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_collapse_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_title_pressed(GtkGestureClick* gesture, gint n_press,
+                                 double x, double y, gpointer data);
     static gboolean on_close_request(GtkWidget* /*window*/, gpointer data);
     static void on_destroy(GtkWidget* /*window*/, gpointer data);
     static gboolean on_key_pressed(GtkEventControllerKey* /*controller*/, guint keyval,
@@ -74,6 +77,13 @@ private:
     GtkWidget* title_label_ = nullptr;
     GtkWidget* scrolled_ = nullptr; // long documents/diagrams scroll here
     GtkWidget* panel_root_ = nullptr; // overlay; size-requested for resize
+    GtkWidget* column_ = nullptr;
+    GtkWidget* dot_box_ = nullptr;
+    std::vector<GtkWidget*> handles_;
+    bool collapsed_ = false;
+    void toggle_collapsed();
+    static void on_dot_drag_end(GtkGestureDrag* gesture, double offset_x,
+                                double offset_y, gpointer data);
     // Movable/resizable geometry (owner 12-13w): the surface stays
     // anchored on all edges; position+size map to layer margins.
     int monitor_w_ = 1920;

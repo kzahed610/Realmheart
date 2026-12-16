@@ -864,8 +864,21 @@ void CompanionPanel::build_window() {
     gtk_button_set_child(GTK_BUTTON(close_button), close_icon);
     gtk_widget_add_css_class(close_button, "realmheart-companion-panel-close");
     g_signal_connect(close_button, "clicked", G_CALLBACK(on_close_clicked), this);
+    auto* collapse_button = gtk_button_new();
+    auto* collapse_glyph = gtk_label_new("\u25c6");
+    gtk_widget_add_css_class(collapse_glyph, "realmheart-companion-panel-collapse-glyph");
+    gtk_button_set_child(GTK_BUTTON(collapse_button), collapse_glyph);
+    gtk_widget_add_css_class(collapse_button, "realmheart-companion-panel-close");
+    gtk_widget_set_tooltip_text(collapse_button, "Collapse to dot (or double-click the title)");
+    g_signal_connect(collapse_button, "clicked",
+                     G_CALLBACK(on_collapse_clicked), this);
     gtk_box_append(GTK_BOX(header), title_label_);
+    gtk_box_append(GTK_BOX(header), collapse_button);
     gtk_box_append(GTK_BOX(header), close_button);
+    auto* title_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(title_click), GDK_BUTTON_PRIMARY);
+    g_signal_connect(title_click, "pressed", G_CALLBACK(on_title_pressed), this);
+    gtk_widget_add_controller(title_label_, GTK_EVENT_CONTROLLER(title_click));
     auto* header_drag = gtk_gesture_drag_new();
     g_signal_connect(header_drag, "drag-begin",
                      G_CALLBACK(on_header_drag_begin), this);
@@ -886,6 +899,14 @@ void CompanionPanel::build_window() {
     text_view_ = GTK_TEXT_VIEW(gtk_text_view_new());
     gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-text");
     gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-body-view");
+    // The text view's buffer-driven minimum height floors the whole
+    // window (content height at min width) and fights corner-height
+    // resizing. The scrolled viewport governs instead: min height 0.
+    gtk_widget_set_size_request(GTK_WIDGET(text_view_), -1, 0);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(scrolled), FALSE);
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(scrolled), FALSE);
     gtk_text_view_set_editable(text_view_, FALSE);
     gtk_text_view_set_cursor_visible(text_view_, FALSE);
     gtk_text_view_set_wrap_mode(text_view_, GTK_WRAP_WORD_CHAR);
@@ -898,9 +919,32 @@ void CompanionPanel::build_window() {
     gtk_widget_set_hexpand(column, TRUE);
     gtk_widget_set_vexpand(column, TRUE);
     gtk_box_append(GTK_BOX(column), outer);
+    column_ = column;
     auto* overlay = GTK_OVERLAY(gtk_overlay_new());
     panel_root_ = GTK_WIDGET(overlay);
     gtk_overlay_set_child(overlay, column);
+    // Collapsed dot: gold-ringed circle, draggable, click/drag-end restores.
+    dot_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(dot_box_, "realmheart-companion-panel-dot-box");
+    gtk_widget_set_halign(dot_box_, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(dot_box_, GTK_ALIGN_FILL);
+    auto* dot_glyph = gtk_label_new("\u25c6");
+    gtk_widget_add_css_class(dot_glyph, "realmheart-companion-panel-dot-glyph");
+    gtk_widget_set_halign(dot_glyph, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(dot_glyph, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(dot_glyph, TRUE);
+    gtk_widget_set_vexpand(dot_glyph, TRUE);
+    gtk_box_append(GTK_BOX(dot_box_), dot_glyph);
+    gtk_widget_set_visible(dot_box_, FALSE);
+    gtk_widget_set_cursor_from_name(dot_box_, "grab");
+    auto* dot_drag = gtk_gesture_drag_new();
+    g_signal_connect(dot_drag, "drag-begin",
+                     G_CALLBACK(on_header_drag_begin), this);
+    g_signal_connect(dot_drag, "drag-update",
+                     G_CALLBACK(on_header_drag_update), this);
+    g_signal_connect(dot_drag, "drag-end", G_CALLBACK(on_dot_drag_end), this);
+    gtk_widget_add_controller(dot_box_, GTK_EVENT_CONTROLLER(dot_drag));
+    gtk_overlay_add_overlay(overlay, dot_box_);
     struct CornerSpec {
         int corner;
         GtkAlign halign;
@@ -928,6 +972,7 @@ void CompanionPanel::build_window() {
         g_signal_connect(drag, "drag-update",
                          G_CALLBACK(on_corner_drag_update), this);
         gtk_widget_add_controller(handle, GTK_EVENT_CONTROLLER(drag));
+        handles_.push_back(handle);
         gtk_overlay_add_overlay(overlay, handle);
     }
     gtk_window_set_child(GTK_WINDOW(window_), GTK_WIDGET(overlay));
@@ -1641,6 +1686,40 @@ void CompanionPanel::render(const PanelDocument& document) {
 
 // (Link activation lives in panel_text_clicked gestures — see anon helpers.)
 
+void CompanionPanel::toggle_collapsed() {
+    collapsed_ = !collapsed_;
+    if (column_ != nullptr) {
+        gtk_widget_set_visible(column_, !collapsed_);
+    }
+    if (dot_box_ != nullptr) {
+        gtk_widget_set_visible(dot_box_, collapsed_);
+    }
+    for (GtkWidget* handle : handles_) {
+        gtk_widget_set_visible(handle, !collapsed_);
+    }
+    apply_panel_geometry_now();
+}
+
+void CompanionPanel::on_collapse_clicked(GtkButton* /*button*/, gpointer data) {
+    static_cast<CompanionPanel*>(data)->toggle_collapsed();
+}
+
+void CompanionPanel::on_title_pressed(GtkGestureClick* /*gesture*/, gint n_press,
+                                      double /*x*/, double /*y*/, gpointer data) {
+    if (n_press == 2) {
+        static_cast<CompanionPanel*>(data)->toggle_collapsed();
+    }
+}
+
+void CompanionPanel::on_dot_drag_end(GtkGestureDrag* /*gesture*/,
+                                     double offset_x, double offset_y,
+                                     gpointer data) {
+    // A click-that-wasn't-a-drag on the dot restores the panel.
+    if (offset_x * offset_x + offset_y * offset_y < 64.0) {
+        static_cast<CompanionPanel*>(data)->toggle_collapsed();
+    }
+}
+
 void CompanionPanel::on_close_clicked(GtkButton* /*button*/, gpointer data) {
     static_cast<CompanionPanel*>(data)->hide();
 }
@@ -1710,15 +1789,17 @@ void CompanionPanel::apply_panel_geometry_now() {
         render(last_document_);
         gtk_adjustment_set_value(vadjustment, saved);
     }
-    if (panel_w_ != applied_w_ || panel_h_ != applied_h_) {
-        applied_w_ = panel_w_;
-        applied_h_ = panel_h_;
+    const int eff_w = collapsed_ ? 44 : panel_w_;
+    const int eff_h = collapsed_ ? 44 : panel_h_;
+    if (eff_w != applied_w_ || eff_h != applied_h_) {
+        applied_w_ = eff_w;
+        applied_h_ = eff_h;
         // GTK4 windows ignore post-map size requests; the window's
         // default-size natural floor wins every allocation. Driving
         // size through gtk_window_set_default_size moves that floor.
-        gtk_window_set_default_size(GTK_WINDOW(window_), panel_w_, panel_h_);
+        gtk_window_set_default_size(GTK_WINDOW(window_), eff_w, eff_h);
         if (panel_root_ != nullptr) {
-            gtk_widget_set_size_request(panel_root_, panel_w_, panel_h_);
+            gtk_widget_set_size_request(panel_root_, eff_w, eff_h);
         }
         gtk_widget_queue_resize(window_);
         const int row_width = std::max(280, panel_w_ - 92);
@@ -1804,19 +1885,20 @@ void CompanionPanel::on_header_drag_update(GtkGestureDrag* /*gesture*/,
                                            double offset_x, double offset_y,
                                            gpointer data) {
     auto* panel = static_cast<CompanionPanel*>(data);
+    const int eff_w = panel->collapsed_ ? 44 : panel->panel_w_;
+    const int eff_h = panel->collapsed_ ? 44 : panel->panel_h_;
     panel->panel_x_ = std::clamp(
         panel->drag_panel_x_ + static_cast<int>(std::lround(offset_x)), 0,
-        std::max(0, panel->monitor_w_ - panel->panel_w_));
+        std::max(0, panel->monitor_w_ - eff_w));
     panel->panel_y_ = std::clamp(
         panel->drag_panel_y_ + static_cast<int>(std::lround(offset_y)), 0,
-        std::max(0, panel->monitor_h_ - panel->panel_h_));
+        std::max(0, panel->monitor_h_ - eff_h));
     panel->apply_panel_geometry();
 }
 
-void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* gesture,
+void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* /*gesture*/,
                                           double /*start_x*/,
                                           double /*start_y*/, gpointer data) {
-    (void)gesture;
     auto* panel = static_cast<CompanionPanel*>(data);
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;

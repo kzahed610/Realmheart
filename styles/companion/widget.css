@@ -243,6 +243,26 @@
   padding: 8px 12px;
 }
 
+.realmheart-companion-panel-dot-box {
+  background-color: alpha(@rh_background, 0.97);
+  border: 2px solid @rh_taskbar_gold;
+  border-radius: 50%;
+}
+
+.realmheart-companion-panel-dot-glyph {
+  color: @rh_taskbar_gold;
+  font-size: 18px;
+}
+
+.realmheart-companion-panel-collapse-glyph {
+  color: @rh_text_muted;
+  font-size: 10px;
+}
+
+.realmheart-companion-panel-close:hover .realmheart-companion-panel-collapse-glyph {
+  color: @rh_taskbar_gold;
+}
+
 .realmheart-companion-panel-close {
   background-color: transparent;
   color: @rh_text_muted;
