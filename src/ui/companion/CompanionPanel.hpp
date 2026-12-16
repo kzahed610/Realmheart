@@ -99,6 +99,8 @@ private:
     bool geometry_tick_queued_ = false;
     int applied_w_ = -1;
     int applied_h_ = -1;
+    int layout_w_ = -1;
+    int layout_h_ = -1;
     void apply_panel_geometry();
     void apply_panel_geometry_now();
     static void on_header_drag_begin(GtkGestureDrag* gesture, double start_x,

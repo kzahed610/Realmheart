@@ -926,8 +926,9 @@ void CompanionPanel::build_window() {
     // Collapsed dot: gold-ringed circle, draggable, click/drag-end restores.
     dot_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(dot_box_, "realmheart-companion-panel-dot-box");
-    gtk_widget_set_halign(dot_box_, GTK_ALIGN_FILL);
-    gtk_widget_set_valign(dot_box_, GTK_ALIGN_FILL);
+    gtk_widget_set_halign(dot_box_, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(dot_box_, GTK_ALIGN_CENTER);
+    gtk_widget_set_size_request(dot_box_, 44, 44);
     auto* dot_glyph = gtk_label_new("\u25c6");
     gtk_widget_add_css_class(dot_glyph, "realmheart-companion-panel-dot-glyph");
     gtk_widget_set_halign(dot_glyph, GTK_ALIGN_CENTER);
@@ -1779,8 +1780,13 @@ void CompanionPanel::apply_panel_geometry_now() {
                          std::max(0, panel_x_));
     gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP,
                          std::max(0, panel_y_));
-    if (!last_document_.empty() && cards_per_row() != rendered_per_row_ &&
-        scrolled_ != nullptr) {
+    // Layout work (reflow + tracked-row requests) only runs when the
+    // real size changed and the panel is expanded; pure moves and
+    // collapsed drags are margin-only and stay at full pointer speed.
+    const bool layout_dirty = !collapsed_ &&
+                              (panel_w_ != layout_w_ || panel_h_ != layout_h_);
+    if (layout_dirty && !last_document_.empty() &&
+        cards_per_row() != rendered_per_row_ && scrolled_ != nullptr) {
         // Card flow count changed with width: re-render in place,
         // preserving scroll position.
         GtkAdjustment* vadjustment =
@@ -1803,7 +1809,14 @@ void CompanionPanel::apply_panel_geometry_now() {
         }
         gtk_widget_queue_resize(window_);
         const int row_width = std::max(280, panel_w_ - 92);
+        if (layout_dirty) {
+            layout_w_ = panel_w_;
+            layout_h_ = panel_h_;
+        }
         for (const TrackedRow& tracked : width_rows_) {
+            if (!layout_dirty) {
+                break; // pure move: margins only, no relayout work
+            }
             if (tracked.row == nullptr) {
                 continue;
             }
@@ -1893,7 +1906,9 @@ void CompanionPanel::on_header_drag_update(GtkGestureDrag* /*gesture*/,
     panel->panel_y_ = std::clamp(
         panel->drag_panel_y_ + static_cast<int>(std::lround(offset_y)), 0,
         std::max(0, panel->monitor_h_ - eff_h));
-    panel->apply_panel_geometry();
+    // Pure moves apply synchronously: tick-coalescing here reads as
+    // the dot trailing behind the pointer (owner 12-16).
+    panel->apply_panel_geometry_now();
 }
 
 void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* /*gesture*/,
