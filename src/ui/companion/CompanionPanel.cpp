@@ -1122,6 +1122,19 @@ GtkWidget* CompanionPanel::make_card_row(
     return row;
 }
 
+GtkWidget* CompanionPanel::make_card_solo_row(const PanelBlock& block) {
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(row, "realmheart-companion-panel-card-row");
+    gtk_widget_set_hexpand(row, TRUE);
+    GtkWidget* card = make_card_widget(block);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_box_append(GTK_BOX(row), card);
+    gtk_widget_set_size_request(row, std::max(280, panel_w_ - 76), -1);
+    width_rows_.push_back(
+        TrackedRow{row, {card}, false, nullptr, nullptr, true});
+    return row;
+}
+
 GtkWidget* CompanionPanel::make_card_widget(
     const services::companion::PanelBlock& block) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
@@ -1143,6 +1156,10 @@ GtkWidget* CompanionPanel::make_card_widget(
         std::string body;
         for (const auto& run : block.runs) {
             body += run.text;
+        }
+        if (body.size() > 6000) { // safety valve; graduation handles sane cases
+            body.resize(6000);
+            body += "\u2026";
         }
         auto* label = gtk_label_new(body.c_str());
         gtk_widget_add_css_class(label, "realmheart-companion-panel-card-body");
@@ -1347,14 +1364,57 @@ void CompanionPanel::render(const PanelDocument& document) {
             }
             const std::size_t per_row =
                 static_cast<std::size_t>(std::max(1, rendered_per_row_));
-            for (std::size_t row_begin = block_index; row_begin < run_end;
-                 row_begin += per_row) {
-                const std::size_t row_end =
-                    std::min(run_end, row_begin + per_row);
-                gtk_text_buffer_insert(buffer, &iter, "\n", -1);
-                insert_child(make_card_row(document.blocks, row_begin, row_end));
-                gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+            const int row_width = std::max(280, panel_w_ - 76);
+            const int slot =
+                (row_width - 12 * static_cast<int>(per_row - 1)) /
+                static_cast<int>(per_row);
+            // Tall-outlier graduation (owner 12-16 stress round): a
+            // card far taller than its run-mates would inflate the
+            // whole row and strand siblings in void. Measure at slot
+            // width; outliers get a full-width solo row instead
+            // (wider slot => far fewer lines => sane height).
+            std::vector<int> heights;
+            for (std::size_t i = block_index; i < run_end; ++i) {
+                GtkWidget* probe = make_card_widget(document.blocks[i]);
+                gtk_widget_set_size_request(probe, slot, -1);
+                int measured_min = 0;
+                int measured_nat = 0;
+                gtk_widget_measure(probe, GTK_ORIENTATION_VERTICAL, slot,
+                                   &measured_min, &measured_nat, nullptr,
+                                   nullptr);
+                g_object_ref_sink(probe);
+                g_object_unref(probe);
+                heights.push_back(measured_nat);
             }
+            std::vector<int> sorted = heights;
+            std::sort(sorted.begin(), sorted.end());
+            const int median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
+            const auto is_solo = [median](int height) {
+                return height > 460 || height > 2 * median;
+            };
+            const auto flush_flow = [&](std::size_t begin, std::size_t end) {
+                for (std::size_t row_begin = begin; row_begin < end;
+                     row_begin += per_row) {
+                    const std::size_t row_end =
+                        std::min(end, row_begin + per_row);
+                    gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+                    insert_child(
+                        make_card_row(document.blocks, row_begin, row_end));
+                    gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+                }
+            };
+            std::size_t cursor = block_index;
+            for (std::size_t i = block_index; i < run_end; ++i) {
+                if (!is_solo(heights[i - block_index])) {
+                    continue;
+                }
+                flush_flow(cursor, i);
+                gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+                insert_child(make_card_solo_row(document.blocks[i]));
+                gtk_text_buffer_insert(buffer, &iter, "\n", -1);
+                cursor = i + 1;
+            }
+            flush_flow(cursor, run_end);
             block_index = run_end;
             continue;
         }
@@ -1544,7 +1604,11 @@ void CompanionPanel::apply_panel_geometry_now() {
             }
             gtk_widget_set_size_request(tracked.row, row_width, -1);
             const auto& cards = tracked.cards;
-            if (tracked.partial) {
+            if (tracked.solo) {
+                for (GtkWidget* card : cards) {
+                    cap_card_label_widths(card, row_width);
+                }
+            } else if (tracked.partial) {
                 const int per_row = std::max(1, cards_per_row());
                 int slot = (row_width - 12 * (per_row - 1)) / per_row;
                 // Breathing floor: keep >=64px clear on both sides;

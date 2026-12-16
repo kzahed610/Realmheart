@@ -43,6 +43,7 @@ private:
     GtkWidget* make_card_widget(const services::companion::PanelBlock& block);
     GtkWidget* make_card_row(const std::vector<services::companion::PanelBlock>& blocks,
                              std::size_t begin, std::size_t end);
+    GtkWidget* make_card_solo_row(const services::companion::PanelBlock& block);
     [[nodiscard]] int cards_per_row() const;
     services::companion::PanelDocument last_document_;
     // Full-width rows (card rows + hairlines) whose size-request tracks
@@ -53,6 +54,7 @@ private:
         bool partial = false; // <per_row: same slot size, group centred
         GtkWidget* spacer_l = nullptr;
         GtkWidget* spacer_r = nullptr;
+        bool solo = false; // tall outlier: own full-width row
     };
     std::vector<TrackedRow> width_rows_;
     int rendered_per_row_ = -1;
