@@ -88,6 +88,8 @@ private:
     // offsets are widget-relative and trail when the widget moves
     // under the pointer; deltas cannot.
     bool dragging_ = false;
+    double grab_x_ = 0.0;
+    double grab_y_ = 0.0;
     double drag_last_x_ = 0.0;
     double drag_last_y_ = 0.0;
     double drag_travel_ = 0.0;
@@ -97,6 +99,8 @@ private:
                                  double x, double y, gpointer data);
     static void on_drag_motion(GtkEventControllerMotion* controller,
                                double x, double y, gpointer data);
+    guint drag_tick_id_ = 0;
+    long long drag_last_frame_ms_ = 0;
     // Movable/resizable geometry (owner 12-13w): the surface stays
     // anchored on all edges; position+size map to layer margins.
     int monitor_w_ = 1920;
