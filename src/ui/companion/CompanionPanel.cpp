@@ -1087,7 +1087,7 @@ GtkWidget* CompanionPanel::make_card_row(
     const std::size_t per_row =
         static_cast<std::size_t>(std::max(1, rendered_per_row_));
     const bool partial = count < per_row;
-    const int row_width = std::max(280, panel_w_ - 76);
+    const int row_width = std::max(280, panel_w_ - 92);
     const int slot =
         (row_width - 12 * static_cast<int>(per_row - 1)) /
         static_cast<int>(per_row);
@@ -1117,7 +1117,7 @@ GtkWidget* CompanionPanel::make_card_row(
         gtk_box_append(GTK_BOX(row), spacer_r);
     }
     gtk_widget_set_size_request(
-        row, std::max(280, panel_w_ - 76), -1);
+        row, std::max(280, panel_w_ - 92), -1);
     width_rows_.push_back(TrackedRow{row, cards, partial, spacer_l, spacer_r});
     return row;
 }
@@ -1129,7 +1129,7 @@ GtkWidget* CompanionPanel::make_card_solo_row(const PanelBlock& block) {
     GtkWidget* card = make_card_widget(block);
     gtk_widget_set_hexpand(card, TRUE);
     gtk_box_append(GTK_BOX(row), card);
-    gtk_widget_set_size_request(row, std::max(280, panel_w_ - 76), -1);
+    gtk_widget_set_size_request(row, std::max(280, panel_w_ - 92), -1);
     width_rows_.push_back(
         TrackedRow{row, {card}, false, nullptr, nullptr, true});
     return row;
@@ -1145,7 +1145,7 @@ GtkWidget* CompanionPanel::make_code_widget(const PanelBlock& block) {
     gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_box_append(GTK_BOX(box), label);
     gtk_widget_set_hexpand(box, TRUE);
-    gtk_widget_set_size_request(box, std::max(280, panel_w_ - 76), -1);
+    gtk_widget_set_size_request(box, std::max(280, panel_w_ - 92), -1);
     width_rows_.push_back(TrackedRow{box, {}, false, nullptr, nullptr});
     return box;
 }
@@ -1198,7 +1198,7 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
     // Full-width row tracked like card rows (anchors allocate natural
     // width otherwise, leaving tables stranded at the left edge).
     gtk_widget_set_hexpand(grid, TRUE);
-    gtk_widget_set_size_request(grid, std::max(280, panel_w_ - 76), -1);
+    gtk_widget_set_size_request(grid, std::max(280, panel_w_ - 92), -1);
     width_rows_.push_back(TrackedRow{grid, {}, false, nullptr, nullptr});
     // Numeric columns right-align (owner 12-16 table round).
     const std::size_t col_count =
@@ -1437,7 +1437,7 @@ void CompanionPanel::render(const PanelDocument& document) {
             }
             const std::size_t per_row =
                 static_cast<std::size_t>(std::max(1, rendered_per_row_));
-            const int row_width = std::max(280, panel_w_ - 76);
+            const int row_width = std::max(280, panel_w_ - 92);
             const int slot =
                 (row_width - 12 * static_cast<int>(per_row - 1)) /
                 static_cast<int>(per_row);
@@ -1666,7 +1666,7 @@ void CompanionPanel::apply_panel_geometry_now() {
             gtk_widget_set_size_request(panel_root_, panel_w_, panel_h_);
         }
         gtk_widget_queue_resize(window_);
-        const int row_width = std::max(280, panel_w_ - 76);
+        const int row_width = std::max(280, panel_w_ - 92);
         for (const TrackedRow& tracked : width_rows_) {
             if (tracked.row == nullptr) {
                 continue;
