@@ -838,6 +838,7 @@ void CompanionPanel::build_window() {
     gtk_widget_set_vexpand(scrolled, TRUE);
     text_view_ = GTK_TEXT_VIEW(gtk_text_view_new());
     gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-text");
+    gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-body-view");
     gtk_text_view_set_editable(text_view_, FALSE);
     gtk_text_view_set_cursor_visible(text_view_, FALSE);
     gtk_text_view_set_wrap_mode(text_view_, GTK_WRAP_WORD_CHAR);

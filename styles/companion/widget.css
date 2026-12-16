@@ -141,13 +141,17 @@
   background-color: alpha(@rh_background, 0.97);
   border: 2px solid @rh_taskbar_gold;
   border-radius: 14px;
-  padding: 16px 40px 16px 24px; /* right: scrollbar breathing room */
+  padding: 16px 16px 16px 24px;
 }
 
 .realmheart-companion-panel-title {
   color: @rh_taskbar_gold;
   font-weight: 700;
   font-size: 15px;
+}
+
+.realmheart-companion-panel-body-view {
+  padding-right: 24px; /* scrollbar breathing room inside the view */
 }
 
 .realmheart-companion-panel-text {
