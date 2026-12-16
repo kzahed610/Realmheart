@@ -84,6 +84,19 @@ private:
     void toggle_collapsed();
     static void on_dot_drag_end(GtkGestureDrag* gesture, double offset_x,
                                 double offset_y, gpointer data);
+    // Incremental pointer-delta dragging (header + dot). GestureDrag
+    // offsets are widget-relative and trail when the widget moves
+    // under the pointer; deltas cannot.
+    bool dragging_ = false;
+    double drag_last_x_ = 0.0;
+    double drag_last_y_ = 0.0;
+    double drag_travel_ = 0.0;
+    static void on_drag_pressed(GtkGestureClick* gesture, gint n_press,
+                                double x, double y, gpointer data);
+    static void on_drag_released(GtkGestureClick* gesture, gint n_press,
+                                 double x, double y, gpointer data);
+    static void on_drag_motion(GtkEventControllerMotion* controller,
+                               double x, double y, gpointer data);
     // Movable/resizable geometry (owner 12-13w): the surface stays
     // anchored on all edges; position+size map to layer margins.
     int monitor_w_ = 1920;

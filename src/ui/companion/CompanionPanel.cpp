@@ -879,12 +879,17 @@ void CompanionPanel::build_window() {
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(title_click), GDK_BUTTON_PRIMARY);
     g_signal_connect(title_click, "pressed", G_CALLBACK(on_title_pressed), this);
     gtk_widget_add_controller(title_label_, GTK_EVENT_CONTROLLER(title_click));
-    auto* header_drag = gtk_gesture_drag_new();
-    g_signal_connect(header_drag, "drag-begin",
-                     G_CALLBACK(on_header_drag_begin), this);
-    g_signal_connect(header_drag, "drag-update",
-                     G_CALLBACK(on_header_drag_update), this);
-    gtk_widget_add_controller(header, GTK_EVENT_CONTROLLER(header_drag));
+    auto* header_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(header_click),
+                                  GDK_BUTTON_PRIMARY);
+    g_signal_connect(header_click, "pressed",
+                     G_CALLBACK(on_drag_pressed), this);
+    g_signal_connect(header_click, "released",
+                     G_CALLBACK(on_drag_released), this);
+    gtk_widget_add_controller(header, GTK_EVENT_CONTROLLER(header_click));
+    auto* header_motion = gtk_event_controller_motion_new();
+    g_signal_connect(header_motion, "motion", G_CALLBACK(on_drag_motion), this);
+    gtk_widget_add_controller(header, GTK_EVENT_CONTROLLER(header_motion));
     gtk_widget_set_cursor_from_name(header, "grab");
     gtk_box_append(GTK_BOX(outer), header);
 
@@ -938,13 +943,15 @@ void CompanionPanel::build_window() {
     gtk_box_append(GTK_BOX(dot_box_), dot_glyph);
     gtk_widget_set_visible(dot_box_, FALSE);
     gtk_widget_set_cursor_from_name(dot_box_, "grab");
-    auto* dot_drag = gtk_gesture_drag_new();
-    g_signal_connect(dot_drag, "drag-begin",
-                     G_CALLBACK(on_header_drag_begin), this);
-    g_signal_connect(dot_drag, "drag-update",
-                     G_CALLBACK(on_header_drag_update), this);
-    g_signal_connect(dot_drag, "drag-end", G_CALLBACK(on_dot_drag_end), this);
-    gtk_widget_add_controller(dot_box_, GTK_EVENT_CONTROLLER(dot_drag));
+    auto* dot_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(dot_click),
+                                  GDK_BUTTON_PRIMARY);
+    g_signal_connect(dot_click, "pressed", G_CALLBACK(on_drag_pressed), this);
+    g_signal_connect(dot_click, "released", G_CALLBACK(on_drag_released), this);
+    gtk_widget_add_controller(dot_box_, GTK_EVENT_CONTROLLER(dot_click));
+    auto* dot_motion = gtk_event_controller_motion_new();
+    g_signal_connect(dot_motion, "motion", G_CALLBACK(on_drag_motion), this);
+    gtk_widget_add_controller(dot_box_, GTK_EVENT_CONTROLLER(dot_motion));
     gtk_overlay_add_overlay(overlay, dot_box_);
     struct CornerSpec {
         int corner;
@@ -1687,7 +1694,52 @@ void CompanionPanel::render(const PanelDocument& document) {
 
 // (Link activation lives in panel_text_clicked gestures — see anon helpers.)
 
+void CompanionPanel::on_drag_pressed(GtkGestureClick* /*gesture*/,
+                                     gint /*n_press*/, double x, double y,
+                                     gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    panel->dragging_ = true;
+    panel->drag_last_x_ = x;
+    panel->drag_last_y_ = y;
+    panel->drag_travel_ = 0.0;
+}
+
+void CompanionPanel::on_drag_motion(GtkEventControllerMotion* /*controller*/,
+                                    double x, double y, gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    if (!panel->dragging_) {
+        return;
+    }
+    const double dx = x - panel->drag_last_x_;
+    const double dy = y - panel->drag_last_y_;
+    panel->drag_last_x_ = x;
+    panel->drag_last_y_ = y;
+    panel->drag_travel_ += std::hypot(dx, dy);
+    const int eff_w = panel->collapsed_ ? 44 : panel->panel_w_;
+    const int eff_h = panel->collapsed_ ? 44 : panel->panel_h_;
+    panel->panel_x_ =
+        std::clamp(panel->panel_x_ + static_cast<int>(std::lround(dx)), 0,
+                   std::max(0, panel->monitor_w_ - eff_w));
+    panel->panel_y_ =
+        std::clamp(panel->panel_y_ + static_cast<int>(std::lround(dy)), 0,
+                   std::max(0, panel->monitor_h_ - eff_h));
+    panel->apply_panel_geometry_now();
+}
+
+void CompanionPanel::on_drag_released(GtkGestureClick* /*gesture*/,
+                                      gint /*n_press*/, double /*x*/,
+                                      double /*y*/, gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    const bool was_click = panel->drag_travel_ < 8.0;
+    panel->dragging_ = false;
+    // Click (not drag) on the dot restores the panel.
+    if (was_click && panel->collapsed_) {
+        panel->toggle_collapsed();
+    }
+}
+
 void CompanionPanel::toggle_collapsed() {
+    dragging_ = false;
     collapsed_ = !collapsed_;
     if (column_ != nullptr) {
         gtk_widget_set_visible(column_, !collapsed_);
