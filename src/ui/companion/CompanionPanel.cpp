@@ -1176,13 +1176,62 @@ GtkWidget* CompanionPanel::make_card_widget(
 
 GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
     auto* grid = gtk_grid_new();
-    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
-    gtk_grid_set_column_spacing(GTK_GRID(grid), 16);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 28);
     gtk_widget_add_css_class(grid, "realmheart-companion-panel-table");
-    // TextView child anchors allocate the minimum by default: force a sane
-    // width so wrapped labels do not collapse to one character per line.
+    // Full-width row tracked like card rows (anchors allocate natural
+    // width otherwise, leaving tables stranded at the left edge).
     gtk_widget_set_hexpand(grid, TRUE);
-    gtk_widget_set_size_request(grid, 640, -1);
+    gtk_widget_set_size_request(grid, std::max(280, panel_w_ - 76), -1);
+    width_rows_.push_back(TrackedRow{grid, {}, false, nullptr, nullptr});
+    // Numeric columns right-align (owner 12-16 table round).
+    const std::size_t col_count =
+        block.rows.empty() ? 0 : block.rows[0].size();
+    std::vector<char> right_aligned(col_count, 0);
+    const auto cell_text = [](const std::vector<PanelRun>& runs) {
+        std::string text;
+        for (const auto& run : runs) {
+            text += run.text;
+        }
+        return text;
+    };
+    const auto trim_text = [](const std::string& raw) {
+        const std::size_t first = raw.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            return std::string{};
+        }
+        const std::size_t last = raw.find_last_not_of(" \t\r\n");
+        return raw.substr(first, last - first + 1);
+    };
+    const auto looks_numeric = [&trim_text](const std::string& raw) {
+        const std::string text = trim_text(raw);
+        if (text.empty()) {
+            return false;
+        }
+        char* end = nullptr;
+        (void)std::strtod(text.c_str(), &end);
+        if (end == text.c_str()) {
+            return false;
+        }
+        std::string rest = trim_text(std::string(end));
+        if (rest.empty() || rest == "%") {
+            return true;
+        }
+        return rest.size() <= 3 &&
+               std::all_of(rest.begin(), rest.end(), [](unsigned char ch) {
+                   return std::isalpha(ch) != 0;
+               });
+    };
+    for (std::size_t col = 0; col < col_count; ++col) {
+        bool numeric = block.rows.size() > 1;
+        for (std::size_t r = 1; r < block.rows.size() && numeric; ++r) {
+            if (col < block.rows[r].size() &&
+                !looks_numeric(cell_text(block.rows[r][col]))) {
+                numeric = false;
+            }
+        }
+        right_aligned[col] = numeric ? 1 : 0;
+    }
     int row_index = 0;
     for (const auto& row : block.rows) {
         int col_index = 0;
@@ -1202,6 +1251,12 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
             add_link_click_gesture(GTK_WIDGET(cell_view));
             if (row_index == 0) {
                 gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-head");
+            } else if (col_count == 2 && col_index == 0) {
+                gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-table-key");
+            }
+            if (col_index < static_cast<int>(right_aligned.size()) &&
+                right_aligned[static_cast<std::size_t>(col_index)] != 0) {
+                gtk_text_view_set_justification(cell_view, GTK_JUSTIFY_RIGHT);
             }
             gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(cell_view), col_index, row_index, 1, 1);
             ++col_index;

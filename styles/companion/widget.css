@@ -193,8 +193,9 @@
 
 .realmheart-companion-panel-table {
   background-color: alpha(@rh_surface_variant, 0.5);
-  border-radius: 8px;
-  padding: 6px;
+  border: 1px solid alpha(@rh_outline, 0.6);
+  border-radius: 10px;
+  padding: 12px 16px;
 }
 
 .realmheart-companion-panel-close:hover {
@@ -210,11 +211,17 @@
 .realmheart-companion-panel-table-head {
   color: @rh_taskbar_gold;
   font-weight: 700;
+  border-bottom: 2px solid alpha(@rh_taskbar_gold, 0.55);
+}
+
+.realmheart-companion-panel-table-key {
+  color: @rh_text_muted;
+  font-weight: 600;
 }
 
 .realmheart-companion-panel-table textview {
-  border-bottom: 1px solid alpha(@rh_outline, 0.4);
-  padding: 3px 6px;
+  border-bottom: 1px solid alpha(@rh_outline, 0.35);
+  padding: 6px 10px;
 }
 
 .realmheart-companion-panel-close {
