@@ -1134,6 +1134,9 @@ GtkWidget* CompanionPanel::make_card_widget(
                 .c_str());
         gtk_widget_add_css_class(title, "realmheart-companion-panel-card-title");
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_max_width_chars(GTK_LABEL(title), 500);
         gtk_box_append(GTK_BOX(box), title);
     }
     if (!block.runs.empty()) {
@@ -1145,6 +1148,10 @@ GtkWidget* CompanionPanel::make_card_widget(
         gtk_widget_add_css_class(label, "realmheart-companion-panel-card-body");
         gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
         gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+        // WORD_CHAR: an unbreakable monster word breaks mid-word
+        // instead of forcing the card past its slot (stress 12-16).
+        gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_max_width_chars(GTK_LABEL(label), 500);
         gtk_box_append(GTK_BOX(box), label);
     }
     return box;
@@ -1484,6 +1491,22 @@ void CompanionPanel::apply_panel_geometry() {
         this, nullptr);
 }
 
+namespace {
+
+// Cap card label preferred widths to the slot so a long-paragraph
+// label's natural width can never stretch its card past the slot.
+void cap_card_label_widths(GtkWidget* card, int slot) {
+    const int chars = std::max(8, (slot - 48) / 9);
+    for (GtkWidget* child = gtk_widget_get_first_child(card); child != nullptr;
+         child = gtk_widget_get_next_sibling(child)) {
+        if (GTK_IS_LABEL(child)) {
+            gtk_label_set_max_width_chars(GTK_LABEL(child), chars);
+        }
+    }
+}
+
+} // namespace
+
 void CompanionPanel::apply_panel_geometry_now() {
     if (window_ == nullptr) {
         return;
@@ -1538,6 +1561,7 @@ void CompanionPanel::apply_panel_geometry_now() {
                 for (GtkWidget* card : cards) {
                     gtk_widget_set_size_request(
                         card, std::max(160, slot), -1);
+                    cap_card_label_widths(card, slot);
                 }
                 const int group = static_cast<int>(cards.size()) * slot +
                                   12 * static_cast<int>(cards.size() - 1);
@@ -1555,11 +1579,13 @@ void CompanionPanel::apply_panel_geometry_now() {
                                  static_cast<int>(cards.size());
                 for (GtkWidget* card : cards) {
                     gtk_widget_set_size_request(card, std::max(160, slot), -1);
+                    cap_card_label_widths(card, slot);
                 }
             } else if (cards.size() == 1) {
-                gtk_widget_set_size_request(
-                    cards[0],
-                    std::min(640, std::max(280, panel_w_ - 48)), -1);
+                const int cap =
+                    std::min(640, std::max(280, panel_w_ - 48));
+                gtk_widget_set_size_request(cards[0], cap, -1);
+                cap_card_label_widths(cards[0], cap);
             }
         }
         if (text_view_ != nullptr) {
