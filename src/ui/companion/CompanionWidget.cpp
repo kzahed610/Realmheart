@@ -2494,7 +2494,31 @@ auto doc = parse_panel_markdown(source);
 
 Remote images, scripts, and event handlers never reach this surface.
 )MD";
-    show_panel_document(services::companion::parse_panel_markdown(kDemoMarkdown), "Companion panel demo");
+    // Card styling demo (owner 12-18): the markdown subset has no cards,
+    // so append a card row to the same document.
+    auto doc = services::companion::parse_panel_markdown(kDemoMarkdown);
+    const struct {
+        const char* title;
+        const char* body;
+    } demo_cards[] = {
+        {"Morning brief", "3 meetings before noon. First one in 20 minutes."},
+        {"Build status", "All targets green. Last build 4m ago."},
+        {"Disk watch", "Root filesystem at 92%."},
+        {"A longer one", "This body runs long enough to wrap across a couple of "
+                         "lines so the card grows vertically and the text, "
+                         "padding and baseline can be judged when it is not a "
+                         "one-liner."},
+    };
+    for (const auto& card : demo_cards) {
+        services::companion::PanelBlock block;
+        block.kind = services::companion::PanelBlockKind::Card;
+        block.card_title = card.title;
+        services::companion::PanelRun run;
+        run.text = card.body;
+        block.runs.push_back(run);
+        doc.blocks.push_back(std::move(block));
+    }
+    show_panel_document(doc, "Companion panel demo");
 }
 
 void CompanionController::present_demo_inbox_card() {

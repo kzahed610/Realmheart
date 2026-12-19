@@ -45,6 +45,33 @@ using services::companion::panel_diagram_layers;
 using services::companion::PanelRun;
 using services::companion::panel_link_url_allowed;
 
+// Panel <-> dot morph length. Short on purpose: the owner asked for
+// "quick and nice" (12-16) then "better and more aesthetic" (12-18).
+constexpr double kCollapseTransitionMs = 190.0;
+
+double morph_clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
+
+double morph_lerp(double a, double b, double t) { return a + (b - a) * t; }
+
+double morph_ease_in(double t) { return t * t * t; }
+
+double morph_ease_out(double t) {
+    const double u = 1.0 - t;
+    return 1.0 - u * u * u;
+}
+
+void morph_round_rect(cairo_t* cr, double x, double y, double w, double h,
+                      double r) {
+    const double radius = std::min(r, std::min(w, h) / 2.0);
+    constexpr double kPi = 3.14159265358979323846;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - radius, y + radius, radius, -kPi / 2.0, 0.0);
+    cairo_arc(cr, x + w - radius, y + h - radius, radius, 0.0, kPi / 2.0);
+    cairo_arc(cr, x + radius, y + h - radius, radius, kPi / 2.0, kPi);
+    cairo_arc(cr, x + radius, y + radius, radius, kPi, 3.0 * kPi / 2.0);
+    cairo_close_path(cr);
+}
+
 GtkTextTag* ensure_tag(GtkTextTagTable* table, const char* name) {
     if (GtkTextTag* tag = gtk_text_tag_table_lookup(table, name)) {
         return tag;
@@ -894,9 +921,9 @@ void CompanionPanel::build_window() {
     scrolled_ = scrolled;
     gtk_widget_add_css_class(scrolled, "realmheart-companion-panel-scroll");
     // Horizontal scrolling is banned in the panel (owner 12-16):
-    // wide content wraps or clips vertically instead.
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_AUTOMATIC,
-                                   GTK_POLICY_NEVER);
+    // wide content wraps or clips vertically instead. Vertical scrolls.
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_widget_set_vexpand(scrolled, TRUE);
     text_view_ = GTK_TEXT_VIEW(gtk_text_view_new());
     gtk_widget_add_css_class(GTK_WIDGET(text_view_), "realmheart-companion-panel-text");
@@ -947,6 +974,14 @@ void CompanionPanel::build_window() {
                      G_CALLBACK(on_header_drag_update), this);
     g_signal_connect(dot_drag, "drag-end", G_CALLBACK(on_dot_drag_end), this);
     gtk_widget_add_controller(dot_box_, GTK_EVENT_CONTROLLER(dot_drag));
+    // Morph outline sits above the column but below the dot so the dot's
+    // glyph lands on top of the shrinking frame.
+    morph_area_ = gtk_drawing_area_new();
+    gtk_widget_set_can_target(morph_area_, FALSE);
+    gtk_widget_set_visible(morph_area_, FALSE);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(morph_area_),
+                                  on_morph_draw, this, nullptr);
+    gtk_overlay_add_overlay(overlay, morph_area_);
     gtk_overlay_add_overlay(overlay, dot_box_);
     struct CornerSpec {
         int corner;
@@ -1198,6 +1233,10 @@ GtkWidget* CompanionPanel::make_card_row(
     std::vector<GtkWidget*> cards;
     for (std::size_t i = begin; i < end; ++i) {
         GtkWidget* card = make_card_widget(blocks[i]);
+        // Cards hug their own content instead of stretching to the
+        // tallest sibling: equal-height rows left dead space under
+        // short cards (owner 12-19 card pass).
+        gtk_widget_set_valign(card, GTK_ALIGN_START);
         cards.push_back(card);
         if (partial) {
             // Overflow row: same slot size as the full row, group
@@ -1248,9 +1287,14 @@ GtkWidget* CompanionPanel::make_code_widget(const PanelBlock& block) {
 
 GtkWidget* CompanionPanel::make_card_widget(
     const services::companion::PanelBlock& block) {
-    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(box, "realmheart-companion-panel-card");
     if (!block.card_title.empty()) {
+        auto* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        auto* mark = gtk_label_new("\u25c6");
+        gtk_widget_add_css_class(mark, "realmheart-companion-panel-card-mark");
+        gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(head), mark);
         auto* title = gtk_label_new(nullptr);
         gtk_label_set_markup(
             GTK_LABEL(title),
@@ -1261,7 +1305,17 @@ GtkWidget* CompanionPanel::make_card_widget(
         gtk_label_set_wrap(GTK_LABEL(title), TRUE);
         gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
         gtk_label_set_max_width_chars(GTK_LABEL(title), 500);
-        gtk_box_append(GTK_BOX(box), title);
+        gtk_widget_set_hexpand(title, TRUE);
+        gtk_box_append(GTK_BOX(head), title);
+        gtk_box_append(GTK_BOX(box), head);
+        if (!block.runs.empty()) {
+            // Engraved hairline under the title, fading to the right.
+            auto* rule = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk_widget_add_css_class(rule,
+                                     "realmheart-companion-panel-card-rule");
+            gtk_widget_set_size_request(rule, -1, 1);
+            gtk_box_append(GTK_BOX(box), rule);
+        }
     }
     if (!block.runs.empty()) {
         std::string body;
@@ -1756,54 +1810,204 @@ void CompanionPanel::on_drag_released(GtkGestureClick* /*gesture*/,
 
 void CompanionPanel::toggle_collapsed() {
     dragging_ = false;
+    if (collapse_phase_ != 0) {
+        settle_collapse(); // re-toggle mid-flight: finish, then reverse
+    }
     collapsed_ = !collapsed_;
     for (GtkWidget* handle : handles_) {
         gtk_widget_set_visible(handle, !collapsed_);
     }
-    // Two-phase: content swaps first (framed column hidden), the
-    // resize commits on the NEXT frame. A one-shot resize animates
-    // the gold frame border sweeping into the dot (owner 12-16);
-    // resizing a frameless surface trails nothing.
+    // One 200 ms morph either way (owner 12-16/18). The gold frame
+    // outline peels off the panel and shrinks into the dot ring while
+    // the content dissolves; the surface resize itself is invisible
+    // because the dot sits at the surface's top-left corner and does
+    // not move when the surface shrinks or grows underneath it (the
+    // shipped Hyprland config marks this layer no_anim). On expand the
+    // surface grows first so the morph has the real panel geometry; on
+    // collapse it shrinks after the morph has landed on the dot.
+    if (!collapsed_) {
+        apply_panel_geometry_now();
+    }
+    if (column_ != nullptr) {
+        if (!gtk_widget_get_visible(column_)) {
+            gtk_widget_set_opacity(column_, 0.0);
+        }
+        gtk_widget_set_visible(column_, TRUE);
+    }
+    if (dot_box_ != nullptr) {
+        if (!gtk_widget_get_visible(dot_box_)) {
+            gtk_widget_set_opacity(dot_box_, 0.0);
+        }
+        gtk_widget_set_visible(dot_box_, TRUE);
+    }
+    if (morph_area_ != nullptr) {
+        morph_to_dot_ = collapsed_;
+        morph_progress_ = 0.0;
+        gtk_widget_set_visible(morph_area_, TRUE);
+        gtk_widget_queue_draw(morph_area_);
+    }
+    fade_start_us_ = g_get_monotonic_time();
+    collapse_phase_ = 1;
+    if (window_ != nullptr && collapse_tick_id_ == 0) {
+        collapse_tick_id_ = gtk_widget_add_tick_callback(
+            window_, on_collapse_tick, this, nullptr);
+    }
+}
+
+// Jump an in-flight morph to its end state (used when a re-toggle lands
+// mid-transition).
+void CompanionPanel::settle_collapse() {
+    if (collapse_tick_id_ != 0 && window_ != nullptr) {
+        gtk_widget_remove_tick_callback(window_, collapse_tick_id_);
+        collapse_tick_id_ = 0;
+    }
+    collapse_phase_ = 0;
+    if (morph_area_ != nullptr) {
+        gtk_widget_set_visible(morph_area_, FALSE);
+    }
     if (collapsed_) {
         if (column_ != nullptr) {
             gtk_widget_set_visible(column_, FALSE);
+            gtk_widget_set_opacity(column_, 1.0);
         }
         if (dot_box_ != nullptr) {
             gtk_widget_set_visible(dot_box_, TRUE);
+            gtk_widget_set_opacity(dot_box_, 1.0);
         }
-        collapse_phase_ = 1;
-    } else {
         apply_panel_geometry_now();
-        collapse_phase_ = 2;
+    } else {
+        if (dot_box_ != nullptr) {
+            gtk_widget_set_visible(dot_box_, FALSE);
+            gtk_widget_set_opacity(dot_box_, 0.0);
+        }
+        if (column_ != nullptr) {
+            gtk_widget_set_visible(column_, TRUE);
+            gtk_widget_set_opacity(column_, 1.0);
+        }
     }
-    if (collapse_tick_id_ == 0 && window_ != nullptr) {
-        collapse_tick_id_ = gtk_widget_add_tick_callback(
-            window_,
-            +[](GtkWidget* /*widget*/, GdkFrameClock* /*clock*/,
-                gpointer data) {
-                auto* panel = static_cast<CompanionPanel*>(data);
-                if (panel->collapse_phase_ == 1) {
-                    panel->apply_panel_geometry_now();
-                    panel->collapse_phase_ = 0;
-                    panel->collapse_tick_id_ = 0;
-                    return G_SOURCE_REMOVE;
-                }
-                if (panel->collapse_phase_ == 2) {
-                    if (panel->column_ != nullptr) {
-                        gtk_widget_set_visible(panel->column_, TRUE);
-                    }
-                    if (panel->dot_box_ != nullptr) {
-                        gtk_widget_set_visible(panel->dot_box_, FALSE);
-                    }
-                    panel->collapse_phase_ = 0;
-                    panel->collapse_tick_id_ = 0;
-                    return G_SOURCE_REMOVE;
-                }
-                panel->collapse_tick_id_ = 0;
-                return G_SOURCE_REMOVE;
-            },
-            this, nullptr);
+}
+
+gboolean CompanionPanel::on_collapse_tick(GtkWidget* /*widget*/,
+                                          GdkFrameClock* /*clock*/,
+                                          gpointer data) {
+    auto* panel = static_cast<CompanionPanel*>(data);
+    const double elapsed_ms =
+        (g_get_monotonic_time() - panel->fade_start_us_) / 1000.0;
+    const double t = std::min(1.0, elapsed_ms / kCollapseTransitionMs);
+    // Quart-out: most of the travel in the first half, long soft
+    // landing. The dot is already where the outline arrives, so the
+    // final approach reads as the frame tightening around it.
+    const double inv = 1.0 - t;
+    panel->morph_progress_ = 1.0 - inv * inv * inv * inv;
+    // Collapse: content dissolves quickly, then the frame follows.
+    // Expand: frame unfolds first, content fades in behind it.
+    const double column_alpha =
+        panel->collapsed_
+            ? 1.0 - morph_ease_in(morph_clamp01(t / 0.35))
+            : morph_ease_out(morph_clamp01((t - 0.45) / 0.55));
+    const double dot_alpha =
+        panel->collapsed_ ? morph_clamp01((t - 0.5) / 0.35)
+                          : 1.0 - morph_clamp01(t / 0.15);
+    if (panel->column_ != nullptr) {
+        gtk_widget_set_opacity(panel->column_, column_alpha);
     }
+    if (panel->dot_box_ != nullptr) {
+        gtk_widget_set_opacity(panel->dot_box_, dot_alpha);
+    }
+    if (panel->morph_area_ != nullptr &&
+        gtk_widget_get_visible(panel->morph_area_)) {
+        gtk_widget_queue_draw(panel->morph_area_);
+    }
+    if (t < 1.0) {
+        return G_SOURCE_CONTINUE;
+    }
+    panel->collapse_phase_ = 0;
+    panel->collapse_tick_id_ = 0;
+    if (panel->morph_area_ != nullptr) {
+        gtk_widget_set_visible(panel->morph_area_, FALSE);
+    }
+    if (panel->collapsed_) {
+        if (panel->column_ != nullptr) {
+            gtk_widget_set_visible(panel->column_, FALSE);
+            gtk_widget_set_opacity(panel->column_, 1.0);
+        }
+        if (panel->dot_box_ != nullptr) {
+            gtk_widget_set_opacity(panel->dot_box_, 1.0);
+        }
+        panel->apply_panel_geometry_now();
+    } else {
+        if (panel->dot_box_ != nullptr) {
+            gtk_widget_set_visible(panel->dot_box_, FALSE);
+            gtk_widget_set_opacity(panel->dot_box_, 0.0);
+        }
+        if (panel->column_ != nullptr) {
+            gtk_widget_set_opacity(panel->column_, 1.0);
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionPanel::on_morph_draw(GtkDrawingArea* /*area*/, cairo_t* cr,
+                                   int width, int height, gpointer data) {
+    static_cast<CompanionPanel*>(data)->draw_morph(cr, width, height);
+}
+
+void CompanionPanel::draw_morph(cairo_t* cr, int width, int height) {
+    const double p = morph_progress_;
+    // Panel frame border centre line: 8 px outer margin + half of the
+    // 2 px border; radius 14 minus half the border.
+    const double pl = 9.0;
+    const double pt = 9.0;
+    const double pr = std::max(pl, width - 9.0);
+    const double pb = std::max(pt, height - 9.0);
+    const double panel_radius = 13.0;
+    // Dot ring centre line: 44 px box, 2 px border -> circle r 21 at (22,22).
+    const double dl = 1.0;
+    const double dt = 1.0;
+    const double dr = 43.0;
+    const double db = 43.0;
+    const double dot_radius = 21.0;
+    double l;
+    double t;
+    double r;
+    double b;
+    double radius;
+    double alpha;
+    if (morph_to_dot_) {
+        l = morph_lerp(pl, dl, p);
+        t = morph_lerp(pt, dt, p);
+        r = morph_lerp(pr, dr, p);
+        b = morph_lerp(pb, db, p);
+        alpha = std::min(1.0, p / 0.25); // crossfade off the real frame
+    } else {
+        l = morph_lerp(dl, pl, p);
+        t = morph_lerp(dt, pt, p);
+        r = morph_lerp(dr, pr, p);
+        b = morph_lerp(db, pb, p);
+        alpha = 1.0 - morph_clamp01((p - 0.85) / 0.15); // hand off to frame
+    }
+    // Round earlier than linear: the outline melts into the circle
+    // instead of staying boxy until the very end.
+    radius = morph_lerp(panel_radius, dot_radius, std::sqrt(std::max(0.0, p)));
+    if (alpha <= 0.0) {
+        return;
+    }
+    // @rh_taskbar_gold (#ffd66b) from styles/taskbar/bar.css.
+    const double rr = 1.0;
+    const double gg = 214.0 / 255.0;
+    const double bb = 107.0 / 255.0;
+    morph_round_rect(cr, l, t, r - l, b - t, radius);
+    // Soft bloom that peaks mid-flight and dies at both ends, so the
+    // handoff to the flat dot ring never pops.
+    const double glow = std::sin(3.14159265358979323846 * p);
+    if (glow > 0.01) {
+        cairo_set_source_rgba(cr, rr, gg, bb, alpha * 0.12 * glow);
+        cairo_set_line_width(cr, 8.0);
+        cairo_stroke_preserve(cr);
+    }
+    cairo_set_source_rgba(cr, rr, gg, bb, alpha);
+    cairo_set_line_width(cr, 2.0);
+    cairo_stroke(cr);
 }
 
 void CompanionPanel::on_collapse_clicked(GtkButton* /*button*/, gpointer data) {

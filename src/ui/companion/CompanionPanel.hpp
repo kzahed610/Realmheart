@@ -82,8 +82,20 @@ private:
     std::vector<GtkWidget*> handles_;
     bool collapsed_ = false;
     guint collapse_tick_id_ = 0;
-    int collapse_phase_ = 0; // 1 = resize next frame, 2 = reveal next frame
+    int collapse_phase_ = 0; // 1 = morphing panel <-> dot
+    gint64 fade_start_us_ = 0;
+    // Morph outline: the gold frame peels off the panel and shrinks into
+    // the dot (drawn in morph_area_, above the column, below the dot).
+    GtkWidget* morph_area_ = nullptr;
+    bool morph_to_dot_ = true;
+    double morph_progress_ = 0.0; // eased shape position, 0 = panel, 1 = dot
     void toggle_collapsed();
+    void settle_collapse();
+    void draw_morph(cairo_t* cr, int width, int height);
+    static gboolean on_collapse_tick(GtkWidget* widget, GdkFrameClock* clock,
+                                     gpointer data);
+    static void on_morph_draw(GtkDrawingArea* area, cairo_t* cr, int width,
+                              int height, gpointer data);
     static void on_dot_drag_end(GtkGestureDrag* gesture, double offset_x,
                                 double offset_y, gpointer data);
     // Incremental pointer-delta dragging (header + dot). GestureDrag

@@ -144,6 +144,10 @@ hl.layer_rule({ match = { namespace = "realmheart-.*" }, ignore_alpha = 0.79})
 -- override beats the generic realmheart-* rule above. Instant map/unmap:
 -- the seal's own GL art handles all motion (mana-core style, one animator).
 hl.layer_rule({ match = { namespace = "realmheart-broken_seal" }, blur = false, ignore_alpha = 0, no_anim = true})
+-- Companion panel: it resizes itself programmatically (collapse-to-dot).
+-- Hyprland animates layer-surface resizes by scaling the last texture,
+-- which sweeps the panel frame into the dot; no_anim keeps it instant.
+hl.layer_rule({ match = { namespace = "realmheart-companion-panel" }, no_anim = true})
 hl.layer_rule({ match = { namespace = "realmheart-bar" }, animation = "slide"})
 hl.layer_rule({ match = { namespace = "realmheart-right-sidebar" }, animation = "slide right"})
 hl.layer_rule({ match = { namespace = "realmheart-notes" }, animation = "popin 90%"})
