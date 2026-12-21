@@ -166,11 +166,12 @@
 }
 
 .realmheart-companion-panel-hairline {
-  background: linear-gradient(to right, transparent, @rh_taskbar_gold, transparent);
+  background: linear-gradient(to right, transparent, alpha(@rh_taskbar_gold, 0.22), transparent);
+  min-height: 1px;
 }
 
 .realmheart-companion-panel-ornament {
-  color: @rh_taskbar_gold;
+  color: alpha(@rh_taskbar_gold, 0.55);
   font-size: 9px;
 }
 
@@ -244,6 +245,25 @@
   color: @rh_text_muted;
   font-size: 12px;
   font-style: italic;
+}
+
+/* Structured image element: centred, framed and matted like a card. */
+.realmheart-companion-panel-image {
+  background-color: alpha(@rh_surface_variant, 0.35);
+  border: 1px solid alpha(@rh_taskbar_gold, 0.20);
+  border-radius: 10px;
+  padding: 8px;
+  box-shadow: 0 4px 12px alpha(@rh_background, 0.45);
+}
+.realmheart-companion-panel-image-caption {
+  color: alpha(@rh_text_muted, 0.92);
+  font-size: 11.5px;
+}
+.realmheart-companion-panel-image-status {
+  color: @rh_text_muted;
+  font-size: 12px;
+  font-style: italic;
+  padding: 24px 12px;
 }
 
 .realmheart-companion-panel-table .realmheart-companion-panel-table-head {

@@ -67,6 +67,7 @@ public:
     void hide_panel();
     void toggle_demo_panel();
     void show_demo_panel();
+    void show_realworld_panel();
     void present_demo_inbox_card();
 
 private:

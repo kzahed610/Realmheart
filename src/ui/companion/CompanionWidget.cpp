@@ -2470,6 +2470,13 @@ void CompanionController::toggle_demo_panel() {
 }
 
 void CompanionController::show_demo_panel() {
+    // Dev-only full-element demo: REALMHEART_COMPANION_REALWORLD=1 with the
+    // isolated demo panel renders a realistic daily brief through the same
+    // JSON document path the plugin uses.
+    if (g_strcmp0(g_getenv("REALMHEART_COMPANION_REALWORLD"), "1") == 0) {
+        show_realworld_panel();
+        return;
+    }
     static constexpr const char* kDemoMarkdown = R"MD(# Companion panel demo
 
 This panel renders **sanitised subset** content: *emphasis*, `code`, and
@@ -2518,7 +2525,155 @@ Remote images, scripts, and event handlers never reach this surface.
         block.runs.push_back(run);
         doc.blocks.push_back(std::move(block));
     }
+    // Chart + diagram styling demo.
+    {
+        services::companion::PanelBlock chart;
+        chart.kind = services::companion::PanelBlockKind::Chart;
+        chart.chart.chart_type = "bar";
+        chart.chart.title = "Focus this week";
+        chart.chart.categories = {"Mon", "Tue", "Wed", "Thu", "Fri"};
+        chart.chart.series = {
+            {"deep work", {2.5, 3.0, 1.5, 4.0, 3.5}},
+            {"meetings", {1.0, 2.0, 2.5, 1.0, 1.5}},
+        };
+        doc.blocks.push_back(std::move(chart));
+
+        services::companion::PanelBlock line;
+        line.kind = services::companion::PanelBlockKind::Chart;
+        line.chart.chart_type = "line";
+        line.chart.title = "Gateway latency (ms)";
+        line.chart.categories = {"1", "2", "3", "4", "5", "6", "7"};
+        line.chart.series = {{"p50", {120, 90, 140, 110, 180, 130, 100}},
+                             {"p95", {210, 180, 260, 230, 310, 240, 200}}};
+        doc.blocks.push_back(std::move(line));
+
+        services::companion::PanelBlock donut;
+        donut.kind = services::companion::PanelBlockKind::Chart;
+        donut.chart.chart_type = "pie";
+        donut.chart.title = "Wake budget";
+        donut.chart.categories = {"heartbeat", "escalate", "reminders", "mining"};
+        donut.chart.series = {{"wakes", {12, 6, 3, 2}}};
+        doc.blocks.push_back(std::move(donut));
+
+        services::companion::PanelBlock graph;
+        graph.kind = services::companion::PanelBlockKind::Diagram;
+        graph.diagram.title = "Companion data flow";
+        graph.diagram.direction = "LR";
+        graph.diagram.nodes = {
+            {"wake", "Wake word", "voice entry"}, {"stt", "STT", "transcript"},
+            {"gw", "Gateway", "gateway link"}, {"tts", "TTS", "spoken reply"},
+        };
+        graph.diagram.edges = {{"wake", "stt", "audio"},
+                               {"stt", "gw", "text"},
+                               {"gw", "tts", "reply"}};
+        doc.blocks.push_back(std::move(graph));
+
+        services::companion::PanelBlock gate;
+        gate.kind = services::companion::PanelBlockKind::Diagram;
+        gate.diagram.title = "Proactivity gate";
+        gate.diagram.direction = "TD";
+        gate.diagram.nodes = {{"ev", "Event", "triggered by Hermes"},
+                              {"rules", "Rules gate", "envelope filter"},
+                              {"dec", "Decider", "tier decision"},
+                              {"card", "Inbox card", "queued for later"},
+                              {"wake", "Agent wake", "needs attention"}};
+        gate.diagram.edges = {{"ev", "rules", "envelope"},
+                              {"rules", "dec", "PASS"},
+                              {"dec", "card", "INBOX"},
+                              {"dec", "wake", "ESCALATE"}};
+        doc.blocks.push_back(std::move(gate));
+    }
     show_panel_document(doc, "Companion panel demo");
+}
+
+void CompanionController::show_realworld_panel() {
+    // A realistic daily brief exercised through the actual JSON transport
+    // path, using every panel block kind. Dev-only, no repo data touched.
+    static constexpr const char* kRealWorldJson = R"DOC({
+  "title": "Daily brief · Sunday 20 Dec",
+  "blocks": [
+    {"kind":"heading","level":1,"text":"Good morning, owner"},
+    {"kind":"paragraph","text":"Here is your **day at a glance**. Gateway is **online**, voice is *paused*, and proactivity stays dormant by your order."},
+    {"kind":"hr"},
+    {"kind":"heading","level":2,"text":"Right now"},
+    {"kind":"card","title":"Next up","text":"10:30 — focus block. Diagram review, then wallpaper engine if time allows."},
+    {"kind":"card","title":"Build","text":"build-hybrid green · companion, panel and session-bridge tests 3/3."},
+    {"kind":"card","title":"Disk watch","text":"Root filesystem at 78%, down from 92% after the weekend cleanup."},
+    {"kind":"card","title":"Session","text":"HOME pinned · last reply 12 minutes ago · no pending cancellation."},
+    {"kind":"heading","level":2,"text":"Schedule"},
+    {"kind":"table","has_header":true,"rows":[
+      ["Time","Item","State"],
+      ["09:00","Morning brief","done"],
+      ["10:30","Companion diagram review","now"],
+      ["12:00","Lunch and walk","next"],
+      ["14:00","Wallpaper renderer spike","queued"]
+    ]},
+    {"kind":"list","ordered":true,"items":[
+      "Land the diagram design in the companion panel",
+      "Run realmheart-doctor after any host dependency change",
+      "Decide the icon set for the panel-wide icon pass"
+    ]},
+    {"kind":"heading","level":2,"text":"Signals this week"},
+    {"kind":"chart","chart_type":"bar","title":"Focus hours","categories":["Mon","Tue","Wed","Thu","Fri"],
+     "series":[{"label":"deep work","values":[2.5,3.5,1.5,4.0,3.0]},{"label":"meetings","values":[1.0,2.0,2.5,1.0,1.5]}]},
+    {"kind":"chart","chart_type":"line","title":"Gateway latency (ms)","categories":["1","2","3","4","5","6","7"],
+     "series":[{"label":"p50","values":[120,95,140,110,180,130,100]},{"label":"p95","values":[210,180,260,230,310,240,200]}]},
+    {"kind":"chart","chart_type":"pie","title":"Wake budget","categories":["heartbeat","escalate","reminders","mining"],
+     "series":[{"label":"wakes","values":[12,6,3,2]}]},
+    {"kind":"heading","level":2,"text":"Companion data flow"},
+    {"kind":"diagram","title":"Companion data flow","direction":"LR",
+     "nodes":[
+       {"id":"wake","label":"Wake word","subtitle":"voice entry"},
+       {"id":"stt","label":"STT","subtitle":"transcript"},
+       {"id":"gw","label":"Gateway","subtitle":"gateway link"},
+       {"id":"tts","label":"TTS","subtitle":"spoken reply"}
+     ],
+     "edges":[
+       {"from":"wake","to":"stt","label":"audio"},
+       {"from":"stt","to":"gw","label":"text"},
+       {"from":"gw","to":"tts","label":"reply"}
+     ]},
+    {"kind":"heading","level":2,"text":"Proactivity gate"},
+    {"kind":"diagram","title":"Proactivity gate","direction":"TD",
+     "nodes":[
+       {"id":"ev","label":"Event","subtitle":"triggered by Hermes"},
+       {"id":"rules","label":"Rules gate","subtitle":"envelope filter"},
+       {"id":"dec","label":"Decider","subtitle":"tier decision"},
+       {"id":"card","label":"Inbox card","subtitle":"queued for later"},
+       {"id":"wake","label":"Agent wake","subtitle":"needs attention"}
+     ],
+     "edges":[
+       {"from":"ev","to":"rules","label":"envelope"},
+       {"from":"rules","to":"dec","label":"PASS"},
+       {"from":"dec","to":"card","label":"INBOX"},
+       {"from":"dec","to":"wake","label":"ESCALATE"}
+     ]},
+    {"kind":"heading","level":2,"text":"Voice pipeline (mermaid)"},
+    {"kind":"mermaid","source":"graph TD\nWake[Wake word] --> STT[STT]\nSTT --> Gateway[Gateway]\nGateway --> TTS[TTS]"},
+    {"kind":"heading","level":2,"text":"Notes"},
+    {"kind":"markdown","text":"### House rules\n- **No commits or pushes** without owner's go\n- `docs/` stays local and unpublished\n- See [Hyprland docs](https://wiki.hyprland.org)"},
+    {"kind":"html","text":"<h3>Quick reference</h3><ul><li><b>Doctor</b>: run after dependency changes</li><li><i>Style reload</i> needs a shell restart</li></ul>"},
+    {"kind":"hr"},
+    {"kind":"code","text":"realmheart-doctor doctor --explain\nctest --test-dir build-hybrid -R companion --output-on-failure"},
+    {"kind":"hr"},
+    {"kind":"heading","level":2,"text":"Wallpaper snapshot"},
+    {"kind":"paragraph","text":"A local wallpaper thumbnail and a real photo fetched over **https** — both through the panel image element."},
+    {"kind":"image","src":"docs/diagram-prototypes/wallpaper-thumb.jpg","alt":"Local wallpaper thumbnail"},
+    {"kind":"image","src":"https://images.unsplash.com/photo-1500534623283-312aade485b7?w=800&q=80","alt":"Remote photo (Unsplash)"},
+    {"kind":"paragraph","text":"*Every block above came from one structured document over the plugin's JSON path.*"}
+  ]
+})DOC";
+    const auto parsed = services::companion::JsonValue::parse(kRealWorldJson);
+    if (!parsed.has_value()) {
+        g_warning("companion: real-world demo JSON did not parse");
+        return;
+    }
+    auto document = services::companion::panel_document_from_json(*parsed);
+    if (!document.has_value()) {
+        g_warning("companion: real-world demo document rejected");
+        return;
+    }
+    show_panel_document(std::move(*document), "Daily brief · Sunday 20 Dec");
 }
 
 void CompanionController::present_demo_inbox_card() {

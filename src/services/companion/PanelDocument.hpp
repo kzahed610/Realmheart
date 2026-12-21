@@ -70,6 +70,7 @@ struct PanelChart {
 struct PanelNode {
     std::string id;
     std::string label;
+    std::string subtitle; // optional second line in diagram nodes
 
     bool operator==(const PanelNode&) const = default;
 };

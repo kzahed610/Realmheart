@@ -118,7 +118,7 @@ GtkTextTag* make_link_tag(GtkTextTagTable* table, const std::string& url, bool& 
     }
     GtkTextTag* tag = gtk_text_tag_new(name.c_str());
     tag_int(tag, "underline", PANGO_UNDERLINE_SINGLE);
-    tag_string(tag, "foreground", "#8ab4f8");
+    tag_string(tag, "foreground", "#c4c0ff");
     gtk_text_tag_table_add(table, tag);
     g_object_unref(tag); // the table becomes the sole owner; callers borrow
     created = true;
@@ -274,10 +274,82 @@ constexpr std::size_t kMaxImageFileBytes = 16 * 1024 * 1024;
 
 // --- chart + diagram drawing (predefined layout; theming is a later pass) ---
 
+// Warm, gold-led palette that sits inside the Realmheart theme (the
+// generic pastel set read as AI-generated). First entry is the taskbar
+// gold used by the panel frame and dot.
 const double kChartPalette[8][4] = {
-    {0.45, 0.65, 0.95, 1.0}, {0.95, 0.65, 0.40, 1.0}, {0.55, 0.85, 0.55, 1.0}, {0.85, 0.55, 0.75, 1.0},
-    {0.95, 0.85, 0.45, 1.0}, {0.50, 0.80, 0.85, 1.0}, {0.90, 0.50, 0.50, 1.0}, {0.70, 0.70, 0.85, 1.0},
+    {1.00, 0.84, 0.42, 1.0}, // gold
+    {0.77, 0.75, 1.00, 1.0}, // periwinkle
+    {0.92, 0.73, 0.82, 1.0}, // rose
+    {0.71, 0.83, 0.73, 1.0}, // sage
+    {1.00, 0.72, 0.42, 1.0}, // amber
+    {0.56, 0.78, 0.91, 1.0}, // sky
+    {0.84, 0.66, 1.00, 1.0}, // violet
+    {1.00, 0.71, 0.67, 1.0}, // coral
 };
+
+constexpr double kGold[3] = {1.00, 0.84, 0.42};
+constexpr double kChartMuted[4] = {0.78, 0.77, 0.82, 0.85};
+constexpr double kTau = 6.283185307179586;
+constexpr double kHalfPi = 1.5707963267948966;
+constexpr double kPi = 3.1415926535897932;
+
+void rounded_rect_path(cairo_t* cr, double x, double y, double w, double h,
+                       double r) {
+    r = std::min(r, std::min(w, h) / 2.0);
+    cairo_new_path(cr);
+    cairo_move_to(cr, x + r, y);
+    cairo_line_to(cr, x + w - r, y);
+    cairo_arc(cr, x + w - r, y + r, r, -kHalfPi, 0.0);
+    cairo_line_to(cr, x + w, y + h - r);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, kHalfPi);
+    cairo_line_to(cr, x + r, y + h);
+    cairo_arc(cr, x + r, y + h - r, r, kHalfPi, kPi);
+    cairo_line_to(cr, x, y + r);
+    cairo_arc(cr, x + r, y + r, r, kPi, 3.0 * kHalfPi);
+    cairo_close_path(cr);
+}
+
+// Rounded corners on one side only (bar tops above the baseline,
+// bottoms for negative bars).
+void bar_path(cairo_t* cr, double x, double y, double w, double h,
+              double r, bool up) {
+    r = std::min({r, w / 2.0, h});
+    cairo_new_sub_path(cr);
+    if (up) {
+        cairo_arc(cr, x + w - r, y + r, r, -kHalfPi, 0.0);
+        cairo_line_to(cr, x + w, y + h);
+        cairo_line_to(cr, x, y + h);
+        cairo_line_to(cr, x, y + r);
+        cairo_arc(cr, x + r, y + r, r, kPi, 3.0 * kHalfPi);
+    } else {
+        cairo_line_to(cr, x + w, y);
+        cairo_arc(cr, x + w - r, y + h - r, r, 0.0, kHalfPi);
+        cairo_line_to(cr, x + r, y + h);
+        cairo_arc(cr, x + r, y + h - r, r, kHalfPi, kPi);
+        cairo_line_to(cr, x, y);
+    }
+    cairo_close_path(cr);
+}
+
+// Catmull-Rom through the points, emitted as cubic beziers.
+void smooth_path(cairo_t* cr, const std::vector<std::pair<double, double>>& p) {
+    if (p.empty()) {
+        return;
+    }
+    cairo_move_to(cr, p[0].first, p[0].second);
+    for (std::size_t i = 0; i + 1 < p.size(); ++i) {
+        const auto& p0 = p[i == 0 ? 0 : i - 1];
+        const auto& p1 = p[i];
+        const auto& p2 = p[i + 1];
+        const auto& p3 = p[i + 2 < p.size() ? i + 2 : p.size() - 1];
+        cairo_curve_to(cr, p1.first + (p2.first - p0.first) / 6.0,
+                       p1.second + (p2.second - p0.second) / 6.0,
+                       p2.first - (p3.first - p1.first) / 6.0,
+                       p2.second - (p3.second - p1.second) / 6.0, p2.first,
+                       p2.second);
+    }
+}
 
 std::string chart_format_value(double value) {
     char buffer[32];
@@ -290,174 +362,333 @@ std::string chart_format_value(double value) {
     return buffer;
 }
 
-void draw_chart_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data) {
-    const auto* block = static_cast<const PanelBlock*>(data);
-    const PanelChart& chart = block->chart;
-    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 11.0);
+// 1/2/2.5/5 x 10^k step so axis labels read as round numbers.
+double nice_step(double rough) {
+    if (!(rough > 0.0) || !std::isfinite(rough)) {
+        return 1.0;
+    }
+    const double mag = std::pow(10.0, std::floor(std::log10(rough)));
+    const double norm = rough / mag;
+    double nice = 10.0;
+    if (norm <= 1.0) {
+        nice = 1.0;
+    } else if (norm <= 2.0) {
+        nice = 2.0;
+    } else if (norm <= 2.5) {
+        nice = 2.5;
+    } else if (norm <= 5.0) {
+        nice = 5.0;
+    }
+    return nice * mag;
+}
 
-    if (!chart.series.empty() && chart.chart_type == "pie") {
-        const PanelChartSeries& series = chart.series.front();
-        double total = 0.0;
-        for (double v : series.values) {
-            total += std::abs(v);
-        }
-        const double cx = width / 2.0;
-        const double cy = height / 2.0;
-        const double radius = std::min(width, height) / 2.0 - 34.0;
-        if (radius <= 10.0 || total <= 0.0 || !std::isfinite(total)) {
-            return;
-        }
-        double angle = -1.57079632679;
-        for (std::size_t i = 0; i < series.values.size(); ++i) {
-            const double frac = std::abs(series.values[i]) / total;
-            const double sweep = frac * 6.28318530718;
-            const double* color = kChartPalette[i % 8];
-            cairo_set_source_rgba(cr, color[0], color[1], color[2], color[3]);
-            cairo_move_to(cr, cx, cy);
-            cairo_arc(cr, cx, cy, radius, angle, angle + sweep);
-            cairo_close_path(cr);
-            cairo_fill(cr);
-            const double mid = angle + sweep / 2.0;
-            const std::string label = (i < chart.categories.size() ? chart.categories[i] : series.label) +
-                                      " " + chart_format_value(series.values[i]);
-            cairo_text_extents_t ext{};
-            cairo_text_extents(cr, label.c_str(), &ext);
-            cairo_set_source_rgba(cr, 0.92, 0.92, 0.94, 1.0);
-            cairo_move_to(cr, cx + std::cos(mid) * radius * 0.62 - ext.width / 2.0,
-                          cy + std::sin(mid) * radius * 0.62 + ext.height / 2.0);
-            cairo_show_text(cr, label.c_str());
-            angle += sweep;
-        }
+void draw_pie_chart(cairo_t* cr, const PanelChart& chart, int width, int height) {
+    const PanelChartSeries& series = chart.series.front();
+    double total = 0.0;
+    for (double v : series.values) {
+        total += std::abs(v);
+    }
+    if (series.values.empty() || total <= 0.0 || !std::isfinite(total)) {
         return;
     }
+    // Donut with a legend column; the hole carries the total.
+    const double legend_w = width >= 360 ? 170.0 : 0.0;
+    const double cx = (width - legend_w) / 2.0;
+    const double cy = height / 2.0;
+    const double radius =
+        std::max(24.0, std::min((width - legend_w) / 2.0 - 20.0, height / 2.0 - 28.0));
+    const double inner = radius * 0.62;
+    double angle = -kHalfPi;
+    constexpr double kGap = 0.014;
+    for (std::size_t i = 0; i < series.values.size(); ++i) {
+        const double sweep = std::abs(series.values[i]) / total * kTau;
+        if (sweep > kGap * 2.0) {
+            const double* color = kChartPalette[i % 8];
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.95);
+            cairo_new_path(cr);
+            cairo_arc(cr, cx, cy, radius, angle + kGap / 2, angle + sweep - kGap / 2);
+            cairo_arc_negative(cr, cx, cy, inner, angle + sweep - kGap / 2,
+                               angle + kGap / 2);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+        }
+        angle += sweep;
+    }
 
-    const double margin_left = 52.0;
-    const double margin_right = 12.0;
-    const double margin_top = 14.0;
-    const double margin_bottom = 28.0;
+    cairo_text_extents_t ext{};
+    const std::string total_text = chart_format_value(total);
+    cairo_set_font_size(cr, 18.0);
+    cairo_text_extents(cr, total_text.c_str(), &ext);
+    cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 1.0);
+    cairo_move_to(cr, cx - ext.width / 2.0 - ext.x_bearing, cy - 2.0);
+    cairo_show_text(cr, total_text.c_str());
+    cairo_set_font_size(cr, 9.5);
+    cairo_text_extents(cr, "total", &ext);
+    cairo_set_source_rgba(cr, kChartMuted[0], kChartMuted[1], kChartMuted[2], 0.7);
+    cairo_move_to(cr, cx - ext.width / 2.0, cy + 14.0);
+    cairo_show_text(cr, "total");
+
+    if (legend_w <= 0.0) {
+        return;
+    }
+    const auto max_rows = static_cast<std::size_t>(
+        std::max(1.0, (height - 16.0) / 24.0));
+    const std::size_t rows = std::min(series.values.size(), max_rows);
+    double ly = cy - static_cast<double>(rows) * 24.0 / 2.0;
+    cairo_set_font_size(cr, 12.5);
+    for (std::size_t i = 0; i < rows; ++i) {
+        const double* color = kChartPalette[i % 8];
+        cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.95);
+        rounded_rect_path(cr, width - legend_w + 8.0, ly + 3.0, 10.0, 10.0, 3.0);
+        cairo_fill(cr);
+        const std::string label =
+            i < chart.categories.size() ? chart.categories[i] : series.label;
+        cairo_set_source_rgba(cr, kChartMuted[0], kChartMuted[1], kChartMuted[2],
+                             kChartMuted[3]);
+        cairo_move_to(cr, width - legend_w + 28.0, ly + 12.0);
+        cairo_show_text(cr, label.c_str());
+        const std::string value = chart_format_value(series.values[i]);
+        cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_BOLD);
+        cairo_text_extents(cr, value.c_str(), &ext);
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.95);
+        cairo_move_to(cr, width - 8.0 - ext.width, ly + 12.0);
+        cairo_show_text(cr, value.c_str());
+        cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
+        ly += 24.0;
+    }
+}
+
+void draw_axes_chart(cairo_t* cr, const PanelChart& chart, int width, int height) {
+    const bool is_line = chart.chart_type == "line";
+    const double margin_left = 44.0;
+    const double margin_right = 14.0;
+    const double margin_top = chart.series.size() > 1 ? 34.0 : 18.0;
+    const double margin_bottom = 30.0;
     const double plot_w = std::max(10.0, width - margin_left - margin_right);
     const double plot_h = std::max(10.0, height - margin_top - margin_bottom);
 
     double vmin = 0.0;
     double vmax = 0.0;
     std::size_t points = chart.categories.size();
+    bool any = false;
     for (const PanelChartSeries& series : chart.series) {
         points = std::max(points, series.values.size());
         for (double v : series.values) {
-            vmin = std::min(vmin, v);
-            vmax = std::max(vmax, v);
+            if (!std::isfinite(v)) {
+                continue;
+            }
+            vmin = any ? std::min(vmin, v) : v;
+            vmax = any ? std::max(vmax, v) : v;
+            any = true;
         }
     }
-    if (points == 0 || vmax == vmin) {
+    if (points == 0 || !any) {
         return;
     }
+    if (is_line) {
+        const double pad = (vmax - vmin) > 0 ? (vmax - vmin) * 0.12
+                                            : std::max(1.0, std::abs(vmax) * 0.12);
+        vmin -= pad;
+        vmax += pad;
+    } else {
+        // Bars are grounded at zero.
+        vmin = std::min(0.0, vmin);
+        vmax = std::max(0.0, vmax);
+    }
+    if (vmax == vmin) {
+        vmax = vmin + 1.0;
+    }
+    // Round the axis to nice tick values instead of raw padded extremes.
+    const double step = nice_step((vmax - vmin) / 4.0);
+    vmin = std::floor(vmin / step) * step;
+    vmax = std::ceil(vmax / step) * step;
+    if (vmax - vmin < step) {
+        vmax = vmin + step;
+    }
+    const int grid_lines =
+        std::clamp(static_cast<int>(std::lround((vmax - vmin) / step)), 1, 8);
     const double span = vmax - vmin;
-    if (!std::isfinite(span)) {
-        return;
-    }
     const auto y_for = [&](double v) {
         return margin_top + plot_h * (1.0 - (v - vmin) / span);
     };
     const double group_w = plot_w / static_cast<double>(points);
     const double baseline_y = y_for(0.0);
 
-    // Axes + extreme tick labels.
-    cairo_set_source_rgba(cr, 0.55, 0.55, 0.60, 0.9);
-    cairo_set_line_width(cr, 1.0);
-    cairo_move_to(cr, margin_left, margin_top);
-    cairo_line_to(cr, margin_left, margin_top + plot_h);
-    cairo_line_to(cr, margin_left + plot_w, margin_top + plot_h);
-    cairo_stroke(cr);
-    cairo_move_to(cr, margin_left, baseline_y);
-    cairo_line_to(cr, margin_left + plot_w, baseline_y);
-    cairo_stroke(cr);
-    cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
-    const std::string top_label = chart_format_value(vmax);
-    cairo_move_to(cr, margin_left - 6.0 - 0.0, margin_top + 4.0);
-    cairo_text_extents_t ext{};
-    cairo_text_extents(cr, top_label.c_str(), &ext);
-    cairo_move_to(cr, margin_left - ext.width - 6.0, margin_top + 4.0);
-    cairo_show_text(cr, top_label.c_str());
-    const std::string bottom_label = chart_format_value(vmin);
-    cairo_text_extents(cr, bottom_label.c_str(), &ext);
-    cairo_move_to(cr, margin_left - ext.width - 6.0, margin_top + plot_h + 4.0);
-    cairo_show_text(cr, bottom_label.c_str());
+    // Faint gold grid + right-aligned value labels.
+    cairo_set_font_size(cr, 10.0);
+    for (int i = 0; i <= grid_lines; ++i) {
+        const double v = vmin + step * i;
+        const double y = y_for(v);
+        const bool zero_line = std::abs(v) < step * 0.01;
+        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2],
+                             zero_line ? 0.22 : 0.07);
+        cairo_move_to(cr, margin_left, y);
+        cairo_line_to(cr, margin_left + plot_w, y);
+        cairo_stroke(cr);
+        const std::string label = chart_format_value(v);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, label.c_str(), &ext);
+        cairo_set_source_rgba(cr, kChartMuted[0], kChartMuted[1], kChartMuted[2],
+                             0.65);
+        cairo_move_to(cr, margin_left - ext.width - 8.0, y + ext.height / 2.0);
+        cairo_show_text(cr, label.c_str());
+    }
 
-    if (chart.chart_type == "line") {
+    // Legend for multi-series charts.
+    if (chart.series.size() > 1) {
+        cairo_set_font_size(cr, 10.0);
+        double lx = margin_left;
         for (std::size_t s = 0; s < chart.series.size(); ++s) {
-            const PanelChartSeries& series = chart.series[s];
             const double* color = kChartPalette[s % 8];
-            cairo_set_source_rgba(cr, color[0], color[1], color[2], color[3]);
-            cairo_set_line_width(cr, 2.0);
-            const std::size_t n = series.values.size();
-            for (std::size_t i = 0; i < n; ++i) {
-                const double x = n == 1 ? margin_left + plot_w / 2.0
-                                        : margin_left + plot_w * static_cast<double>(i) / (n - 1);
-                const double y = y_for(series.values[i]);
-                if (i == 0) {
-                    cairo_move_to(cr, x, y);
-                } else {
-                    cairo_line_to(cr, x, y);
-                }
-            }
-            cairo_stroke(cr);
-            cairo_set_line_width(cr, 1.0);
-            for (std::size_t i = 0; i < n; ++i) {
-                const double x = n == 1 ? margin_left + plot_w / 2.0
-                                        : margin_left + plot_w * static_cast<double>(i) / (n - 1);
-                cairo_arc(cr, x, y_for(series.values[i]), 3.0, 0.0, 6.28318530718);
-                cairo_fill(cr);
-            }
-        }
-    } else { // bar (default)
-        const double series_count = static_cast<double>(std::max<std::size_t>(chart.series.size(), 1));
-        const double bar_w = std::max(2.0, (group_w * 0.72) / series_count);
-        for (std::size_t s = 0; s < chart.series.size(); ++s) {
-            const PanelChartSeries& series = chart.series[s];
-            const double* color = kChartPalette[s % 8];
-            cairo_set_source_rgba(cr, color[0], color[1], color[2], color[3]);
-            for (std::size_t i = 0; i < series.values.size() && i < points; ++i) {
-                const double x = margin_left + group_w * static_cast<double>(i) +
-                                 (group_w * 0.72) * (1.0 - 1.0 / series_count) / 2.0 +
-                                 bar_w * static_cast<double>(s);
-                const double y = y_for(series.values[i]);
-                const double top = std::min(y, baseline_y);
-                const double hgt = std::max(1.0, std::abs(baseline_y - y));
-                cairo_rectangle(cr, x, top, bar_w, hgt);
-                cairo_fill(cr);
-            }
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.95);
+            cairo_arc(cr, lx + 4.0, 12.0, 4.0, 0.0, kTau);
+            cairo_fill(cr);
+            cairo_set_source_rgba(cr, kChartMuted[0], kChartMuted[1],
+                                 kChartMuted[2], 0.85);
+            cairo_move_to(cr, lx + 13.0, 16.0);
+            cairo_show_text(cr, chart.series[s].label.c_str());
+            cairo_text_extents_t ext{};
+            cairo_text_extents(cr, chart.series[s].label.c_str(), &ext);
+            lx += ext.width + 34.0;
         }
     }
 
-    // Category labels under groups.
-    cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
+    // Category labels under the plot (skipped when they cannot fit).
     for (std::size_t i = 0; i < points; ++i) {
-        std::string label = i < chart.categories.size() ? chart.categories[i] : std::to_string(i + 1);
+        std::string label =
+            i < chart.categories.size() ? chart.categories[i] : std::to_string(i + 1);
         if (label.size() > 14) {
-            label = label.substr(0, 13) + "…";
+            label = label.substr(0, 13) + "\u2026";
         }
-        cairo_text_extents_t label_ext{};
-        cairo_text_extents(cr, label.c_str(), &label_ext);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, label.c_str(), &ext);
+        if (ext.width > group_w - 6.0) {
+            continue;
+        }
         const double cx = margin_left + group_w * (static_cast<double>(i) + 0.5);
-        cairo_move_to(cr, cx - label_ext.width / 2.0, margin_top + plot_h + 16.0);
+        cairo_set_source_rgba(cr, kChartMuted[0], kChartMuted[1], kChartMuted[2],
+                             0.65);
+        cairo_move_to(cr, cx - ext.width / 2.0, margin_top + plot_h + 16.0);
         cairo_show_text(cr, label.c_str());
+    }
+
+    if (is_line) {
+        for (std::size_t s = 0; s < chart.series.size(); ++s) {
+            const PanelChartSeries& series = chart.series[s];
+            const double* color = kChartPalette[s % 8];
+            const std::size_t n = series.values.size();
+            if (n == 0) {
+                continue;
+            }
+            std::vector<std::pair<double, double>> pts;
+            pts.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const double x =
+                    n == 1 ? margin_left + plot_w / 2.0
+                           : margin_left + plot_w * static_cast<double>(i) /
+                                              static_cast<double>(n - 1);
+                pts.emplace_back(x, y_for(series.values[i]));
+            }
+            if (n > 1) {
+                // Soft area under the curve.
+                smooth_path(cr, pts);
+                cairo_line_to(cr, pts.back().first, margin_top + plot_h);
+                cairo_line_to(cr, pts.front().first, margin_top + plot_h);
+                cairo_close_path(cr);
+                cairo_pattern_t* grad = cairo_pattern_create_linear(
+                    0, margin_top, 0, margin_top + plot_h);
+                cairo_pattern_add_color_stop_rgba(grad, 0.0, color[0], color[1],
+                                                 color[2], 0.22);
+                cairo_pattern_add_color_stop_rgba(grad, 1.0, color[0], color[1],
+                                                 color[2], 0.0);
+                cairo_set_source(cr, grad);
+                cairo_fill(cr);
+                cairo_pattern_destroy(grad);
+            }
+            // Glow, then the core stroke.
+            smooth_path(cr, pts);
+            cairo_set_line_width(cr, 6.0);
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.14);
+            cairo_stroke(cr);
+            smooth_path(cr, pts);
+            cairo_set_line_width(cr, 2.0);
+            cairo_set_source_rgba(cr, color[0], color[1], color[2], 1.0);
+            cairo_stroke(cr);
+            // Ringed point markers.
+            for (const auto& pt : pts) {
+                cairo_arc(cr, pt.first, pt.second, 3.2, 0.0, kTau);
+                cairo_set_source_rgba(cr, color[0], color[1], color[2], 1.0);
+                cairo_fill(cr);
+                cairo_arc(cr, pt.first, pt.second, 1.5, 0.0, kTau);
+                cairo_set_source_rgba(cr, 0.07, 0.07, 0.09, 1.0);
+                cairo_fill(cr);
+            }
+        }
+        return;
+    }
+
+    // Bars: gradient fill, rounded top, thin glint.
+    const double series_count =
+        static_cast<double>(std::max<std::size_t>(chart.series.size(), 1));
+    const double group_inner = group_w * 0.68;
+    const double bar_gap = 2.0;
+    const double bar_w =
+        std::max(2.0, (group_inner - bar_gap * (series_count - 1)) / series_count);
+    for (std::size_t s = 0; s < chart.series.size(); ++s) {
+        const PanelChartSeries& series = chart.series[s];
+        const double* color = kChartPalette[s % 8];
+        for (std::size_t i = 0; i < series.values.size() && i < points; ++i) {
+            const double v = series.values[i];
+            if (!std::isfinite(v)) {
+                continue;
+            }
+            const double x = margin_left + group_w * static_cast<double>(i) +
+                             (group_w - group_inner) / 2.0 +
+                             static_cast<double>(s) * (bar_w + bar_gap);
+            const double y = y_for(v);
+            const double top = std::min(y, baseline_y);
+            const double h = std::max(1.5, std::abs(baseline_y - y));
+            cairo_pattern_t* grad =
+                cairo_pattern_create_linear(0, top, 0, top + h);
+            cairo_pattern_add_color_stop_rgba(grad, 0.0, color[0], color[1],
+                                             color[2], 0.98);
+            cairo_pattern_add_color_stop_rgba(grad, 1.0, color[0] * 0.45,
+                                             color[1] * 0.45, color[2] * 0.45,
+                                             0.92);
+            cairo_set_source(cr, grad);
+            bar_path(cr, x, top, bar_w, h, std::min(5.0, bar_w / 2.0), v >= 0.0);
+            cairo_fill(cr);
+            cairo_pattern_destroy(grad);
+            if (v >= 0.0 && h > 4.0) {
+                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.18);
+                cairo_set_line_width(cr, 1.0);
+                cairo_move_to(cr, x + 1.5, top + 1.0);
+                cairo_line_to(cr, x + bar_w - 1.5, top + 1.0);
+                cairo_stroke(cr);
+            }
+        }
     }
 }
 
-void rounded_rect_path(cairo_t* cr, double x, double y, double w, double h, double r) {
-    r = std::min(r, std::min(w, h) / 2.0);
-    cairo_new_path(cr);
-    cairo_move_to(cr, x + r, y);
-    cairo_line_to(cr, x + w - r, y);
-    cairo_arc(cr, x + w - r, y + r, r, -1.57079632679, 0.0);
-    cairo_line_to(cr, x + w, y + h - r);
-    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, 1.57079632679);
-    cairo_line_to(cr, x + r, y + h);
-    cairo_arc(cr, x + r, y + h - r, r, 1.57079632679, 3.14159265359);
-    cairo_line_to(cr, x, y + r);
-    cairo_arc(cr, x + r, y + r, r, 3.14159265359, 4.71238898038);
-    cairo_close_path(cr);
+void draw_chart_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width,
+                      int height, gpointer data) {
+    const auto* block = static_cast<const PanelBlock*>(data);
+    const PanelChart& chart = block->chart;
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
+    cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 11.0);
+    if (chart.series.empty()) {
+        return;
+    }
+    if (chart.chart_type == "pie") {
+        draw_pie_chart(cr, chart, width, height);
+    } else {
+        draw_axes_chart(cr, chart, width, height);
+    }
 }
 
 // Banded canvas height for horizontal diagrams: layers pack into
@@ -467,7 +698,9 @@ int diagram_height_for_width(const PanelBlock& block, int width) {
     const bool horizontal =
         block.diagram.direction == "LR" || block.diagram.direction == "RL";
     if (!horizontal) {
-        return std::clamp(layout.layer_count * 92 + 48, 180, 2400);
+        // Vertical chains get generous per-layer breathing room; the panel
+        // is fixed-size and scrolls, so a tall diagram does not grow it.
+        return std::clamp(layout.layer_count * 150 + 80, 260, 3200);
     }
     const int cols_per_band =
         std::clamp((width - 48) / 150, 1, std::max(1, layout.layer_count));
@@ -481,26 +714,57 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     const auto* block = static_cast<const PanelBlock*>(data);
     const PanelDiagram& diagram = block->diagram;
     const PanelDiagramLayout layout = panel_diagram_layers(diagram);
-    const bool horizontal = diagram.direction == "LR" || diagram.direction == "RL";
-    const bool flip_main = diagram.direction == "RL" || diagram.direction == "BT";
-    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 12.0);
+    const bool horizontal =
+        diagram.direction == "LR" || diagram.direction == "RL";
+    const bool flip_main =
+        diagram.direction == "RL" || diagram.direction == "BT";
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
+    cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 15.0);
 
+    // Approved direction E: gold family, role-based silhouettes (terminal
+    // pills, process rounded nodes, decision diamond), two-line labels,
+    // solid arrows with connector ports. No arrow glow, no chips.
+    constexpr double kInk[3] = {1.0, 0.96, 0.87};
+
+    struct EdgeLabel {
+        double x;
+        double y;
+        bool centered;
+        std::string text;
+    };
     std::map<std::string, std::pair<double, double>> center;
     std::map<std::string, std::pair<double, double>> box_size;
-    // Assign slots per layer deterministically in node order.
     std::map<int, int> next_slot;
+    std::map<std::string, int> out_degree;
+    // First and last nodes of the document order are the terminal pills;
+    // everything else is a process node (rounded rectangle). Decisions keep
+    // the diamond. All derived from document order — no schema flag needed.
+    std::map<std::string, bool> terminal;
+    std::vector<EdgeLabel> edge_labels;
+    // Shrink a label only as far as needed to stay inside its node.
+    const auto fit_text = [&](const std::string& text, double available,
+                              double base) {
+        cairo_set_font_size(cr, base);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, text.c_str(), &ext);
+        if (ext.width > available && ext.width > 0.0) {
+            cairo_set_font_size(
+                cr, std::max(8.0, base * available / ext.width));
+        }
+    };
+    for (const PanelEdge& edge : diagram.edges) {
+        ++out_degree[edge.from];
+    }
+
     const double row_step = layout.layer_count > 1
-                                ? std::clamp((height - 48.0) / layout.layer_count, 18.0, 92.0)
-                                : 92.0;
+                                ? std::clamp((height - 40.0) / layout.layer_count,
+                                             18.0, 200.0)
+                                : 110.0;
     const double col_step =
-        std::clamp((width - 48.0) / std::max(1, layout.layer_count), 18.0, 240.0);
-    // L-05: layers that fit at the 18px floor step inside the clamped
-    // allocation; deeper layers are counted and captioned below,
-    // never drawn off-canvas silently (256-layer chains used to
-    // vanish past ~130 layers).
-    // Horizontal diagrams wrap into bands (never skipped); vertical
-    // diagrams keep the L-05 fit floor + caption.
+        std::clamp((width - 48.0) / std::max(1, layout.layer_count), 18.0, 210.0);
+    // L-05: layers beyond the fit floor are counted, never drawn off-canvas.
     const int fit_main = horizontal
                              ? std::max(1, layout.layer_count)
                              : std::max(1, static_cast<int>((height - 48.0) / 18.0));
@@ -509,16 +773,22 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
                                 std::max(1, layout.layer_count))
                    : 1;
     const int band_count =
-        horizontal ? (layout.layer_count + cols_per_band - 1) / cols_per_band
-                   : 1;
+        horizontal ? (layout.layer_count + cols_per_band - 1) / cols_per_band : 1;
     const double band_h =
-        horizontal ? height / static_cast<double>(std::max(1, band_count))
-                   : height;
+        horizontal ? height / static_cast<double>(std::max(1, band_count)) : height;
     const double band_col_step =
-        horizontal ? std::clamp((width - 48.0) / cols_per_band, 18.0, 240.0)
+        horizontal ? std::clamp((width - 48.0) / cols_per_band, 18.0, 210.0)
                    : col_step;
+    const double band_offset =
+        horizontal ? (width - (cols_per_band - 1) * band_col_step) / 2.0 : 0.0;
+
     int skipped_nodes = 0;
+    std::size_t node_idx = 0;
     for (const PanelNode& node : diagram.nodes) {
+        const bool is_terminal =
+            node_idx == 0 || node_idx + 1 == diagram.nodes.size();
+        ++node_idx;
+        terminal[node.id] = is_terminal;
         const int layer = layout.layer_of.at(node.id);
         const int slot = next_slot[layer]++;
         const int eff_layer = flip_main ? (layout.layer_count - 1 - layer) : layer;
@@ -526,17 +796,25 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
             ++skipped_nodes;
             continue;
         }
+        const bool decision = out_degree[node.id] >= 2;
+
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, node.label.c_str(), &ext);
-        const double bw = ext.width + 24.0;
-        const double bh = 34.0;
-        box_size[node.id] = {bw, bh};
+        // Substantial nodes: icon slot + label with generous padding, capped
+        // to the column so long labels never collide with the next node.
+        const double max_w =
+            std::max(170.0, (horizontal ? band_col_step : col_step) - 20.0);
+        // Leave a real gap between columns: the arrow needs a visible shaft
+        // between its connector ports, not just a head at the node rim.
+        const double bw = std::clamp(ext.width + 88.0, 140.0,
+                                     std::min(max_w, 146.0));
+        const double bh = decision ? 80.0 : 64.0;
+
         double x = 0.0;
         double y = 0.0;
         if (!horizontal) {
-            const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
-                                                   ? layout.layer_sizes.at(layer)
-                                                   : 1);
+            const int layer_size = std::max(
+                1, layout.layer_sizes.count(layer) != 0 ? layout.layer_sizes.at(layer) : 1);
             x = width * (static_cast<double>(slot + 1) / (layer_size + 1)) - bw / 2.0;
             y = 24.0 + eff_layer * row_step;
         } else {
@@ -548,15 +826,15 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
                 ((band % 2) == 1) != (diagram.direction == "RL");
             const int visual_col =
                 reversed ? (cols_per_band - 1 - col_in_band) : col_in_band;
-            x = 24.0 + visual_col * band_col_step;
-            const int layer_size = std::max(1, layout.layer_sizes.count(layer) != 0
-                                                   ? layout.layer_sizes.at(layer)
-                                                   : 1);
+            // Column anchors are centres: subtract half the node width so
+            // the last node never runs off the canvas edge.
+            x = band_offset + visual_col * band_col_step - bw / 2.0;
+            const int layer_size = std::max(
+                1, layout.layer_sizes.count(layer) != 0 ? layout.layer_sizes.at(layer) : 1);
             const double band_top = band * band_h + 12.0;
-            const double band_usable = std::max(34.0, band_h - 24.0);
+            const double band_usable = std::max(40.0, band_h - 24.0);
             y = band_top +
-                band_usable * (static_cast<double>(slot + 1) /
-                               (layer_size + 1)) -
+                band_usable * (static_cast<double>(slot + 1) / (layer_size + 1)) -
                 bh / 2.0;
         }
         center[node.id] = {x + bw / 2.0, y + bh / 2.0};
@@ -566,75 +844,376 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     const auto corner = [&](const std::string& id) {
         const auto c = center[id];
         const auto sz = box_size[id];
-        return std::pair<double, double>{c.first - sz.first / 2.0, c.second - sz.second / 2.0};
+        return std::pair<double, double>{c.first - sz.first / 2.0,
+                                          c.second - sz.second / 2.0};
+    };
+    const auto diamond_path = [&](double cx, double cy, double w, double h) {
+        cairo_new_path(cr);
+        cairo_move_to(cr, cx, cy - h / 2.0);
+        cairo_line_to(cr, cx + w / 2.0, cy);
+        cairo_line_to(cr, cx, cy + h / 2.0);
+        cairo_line_to(cr, cx - w / 2.0, cy);
+        cairo_close_path(cr);
+    };
+    const auto node_path = [&](const std::string& id, double dx, double dy) {
+        const auto [cx, cy] = center[id];
+        const auto [bw, bh] = box_size[id];
+        if (out_degree[id] >= 2) {
+            diamond_path(cx + dx, cy + dy, bw, bh);
+        } else {
+            // Terminal nodes are stadiums; process nodes are rounded
+            // rectangles (prototype E's role-based silhouettes).
+            const double radius = terminal[id] ? bh / 2.0 : 18.0;
+            rounded_rect_path(cr, cx - bw / 2.0 + dx, cy - bh / 2.0 + dy,
+                              bw, bh, radius);
+        }
     };
 
-    // Edges first (under nodes).
-    cairo_set_line_width(cr, 1.5);
+    // Orthogonal routing with softly rounded corners; the final segment's
+    // direction is returned for the arrowhead so it always lands along it.
+    const auto path_to = [&](double x1, double y1, double x2, double y2,
+                             bool horiz_first) {
+        const double sx = x2 >= x1 ? 1.0 : -1.0;
+        const double sy = y2 >= y1 ? 1.0 : -1.0;
+        cairo_move_to(cr, x1, y1);
+        if (horiz_first) {
+            const double mx = (x1 + x2) / 2.0;
+            const double ry = std::min(10.0, std::abs(y2 - y1) / 2.0);
+            const double rx = std::min(
+                10.0, std::min(std::abs(mx - x1) / 2.0, std::abs(x2 - mx) / 2.0));
+            cairo_line_to(cr, mx - sx * rx, y1);
+            cairo_curve_to(cr, mx, y1, mx, y1 + sy * ry, mx, y1 + sy * ry);
+            cairo_line_to(cr, mx, y2 - sy * ry);
+            cairo_curve_to(cr, mx, y2, mx + sx * rx, y2, mx + sx * rx, y2);
+            cairo_line_to(cr, x2, y2);
+        } else {
+            const double my = (y1 + y2) / 2.0;
+            const double rx = std::min(10.0, std::abs(x2 - x1) / 2.0);
+            const double ry = std::min(
+                10.0, std::min(std::abs(my - y1) / 2.0, std::abs(y2 - my) / 2.0));
+            cairo_line_to(cr, x1, my - sy * ry);
+            cairo_curve_to(cr, x1, my, x1 + sx * rx, my, x1 + sx * rx, my);
+            cairo_line_to(cr, x2 - sx * rx, my);
+            cairo_curve_to(cr, x2, my, x2, my + sy * ry, x2, my + sy * ry);
+            cairo_line_to(cr, x2, y2);
+        }
+    };
+
+    // Grounding plate: flat and quiet (no gradient wash or corner light),
+    // just a hairline rim and tiny diamond sparkles for ornament.
+    {
+        cairo_set_source_rgba(cr, 0.11, 0.10, 0.14, 0.45);
+        rounded_rect_path(cr, 4, 4, width - 8, height - 8, 14);
+        cairo_fill(cr);
+
+        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.13);
+        rounded_rect_path(cr, 4.5, 4.5, width - 9, height - 9, 13.5);
+        cairo_stroke(cr);
+
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.26);
+        const double sparkle[4][2] = {
+            {18.0, 18.0}, {width - 18.0, 18.0},
+            {18.0, height - 18.0}, {width - 18.0, height - 18.0}};
+        for (const auto& s : sparkle) {
+            diamond_path(s[0], s[1], 7.0, 7.0);
+            cairo_fill(cr);
+        }
+    }
+
+    // Edges first (under nodes): soft chart-line glow under a solid gold
+    // stroke, filled triangular head, plain haloed text (no chips).
     for (const PanelEdge& edge : diagram.edges) {
         const auto from_it = center.find(edge.from);
         const auto to_it = center.find(edge.to);
         if (from_it == center.end() || to_it == center.end()) {
             continue;
         }
-        const double x1 = from_it->second.first;
-        const double y1 = from_it->second.second;
-        const double x2 = to_it->second.first;
-        const double y2 = to_it->second.second;
-        cairo_set_source_rgba(cr, 0.65, 0.65, 0.70, 0.9);
-        cairo_move_to(cr, x1, y1);
-        cairo_line_to(cr, x2, y2);
+        const double fx = from_it->second.first;
+        const double fy = from_it->second.second;
+        const double tx = to_it->second.first;
+        const double ty = to_it->second.second;
+        const double src_w = box_size[edge.from].first / 2.0 + 3.0;
+        const double src_h = box_size[edge.from].second / 2.0 + 3.0;
+        const double dst_w = box_size[edge.to].first / 2.0 + 5.0;
+        const double dst_h = box_size[edge.to].second / 2.0 + 5.0;
+        double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+        double dirx = 0.0, diry = 0.0;
+        bool horiz_first = false;
+        if (horizontal) {
+            const double s = tx >= fx ? 1.0 : -1.0;
+            x1 = fx + s * src_w;
+            y1 = fy;
+            x2 = tx - s * dst_w;
+            y2 = ty;
+            dirx = s;
+            horiz_first = true;
+        } else {
+            const double s = ty >= fy ? 1.0 : -1.0;
+            x1 = fx;
+            y1 = fy + s * src_h;
+            x2 = tx;
+            y2 = ty - s * dst_h;
+            diry = s;
+        }
+        // Keep a forward segment even when two layers are tightly packed;
+        // otherwise the elbow can double back through the source node.
+        if (horiz_first) {
+            if (dirx > 0.0) {
+                x2 = std::max(x2, x1 + 12.0);
+            } else {
+                x2 = std::min(x2, x1 - 12.0);
+            }
+        } else if (diry > 0.0) {
+            y2 = std::max(y2, y1 + 12.0);
+        } else {
+            y2 = std::min(y2, y1 - 12.0);
+        }
+        path_to(x1, y1, x2, y2, horiz_first);
+        cairo_set_line_width(cr, 3.0);
+        cairo_pattern_t* flow = cairo_pattern_create_linear(x1, y1, x2, y2);
+        cairo_pattern_add_color_stop_rgba(flow, 0.0, kGold[0], kGold[1],
+                                          kGold[2], 0.88);
+        cairo_pattern_add_color_stop_rgba(flow, 1.0, kGold[0], kGold[1],
+                                          kGold[2], 1.0);
+        cairo_set_source(cr, flow);
         cairo_stroke(cr);
-        const double dx = x2 - x1;
-        const double dy = y2 - y1;
-        const double len = std::max(1.0, std::sqrt(dx * dx + dy * dy));
-        const double ux = dx / len;
-        const double uy = dy / len;
-        const double px = -uy;
-        const double py = ux;
-        const double ah = 9.0;
-        const double tipx = x2 - ux * 20.0;
-        const double tipy = y2 - uy * 20.0;
-        cairo_move_to(cr, tipx, tipy);
-        cairo_line_to(cr, tipx - ux * ah + px * ah * 0.5, tipy - uy * ah + py * ah * 0.5);
-        cairo_line_to(cr, tipx - ux * ah - px * ah * 0.5, tipy - uy * ah - py * ah * 0.5);
+        cairo_pattern_destroy(flow);
+
+        const double ah = 11.0;
+        const double aw = 6.5;
+        const double px = -diry;
+        const double py = dirx;
+        cairo_move_to(cr, x2 + dirx * 1.5, y2 + diry * 1.5);
+        cairo_line_to(cr, x2 - dirx * ah + px * aw, y2 - diry * ah + py * aw);
+        cairo_line_to(cr, x2 - dirx * ah - px * aw, y2 - diry * ah - py * aw);
         cairo_close_path(cr);
-        cairo_set_source_rgba(cr, 0.75, 0.75, 0.80, 1.0);
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 1.0);
         cairo_fill(cr);
+        // Source-side connector port only; a dot at the target rim clashes
+        // with the filled arrowhead landing there.
+        cairo_new_path(cr);
+        cairo_arc(cr, x1, y1, 3.5, 0.0, kTau);
+        cairo_fill(cr);
+
         if (!edge.label.empty()) {
-            cairo_text_extents_t ext{};
-            cairo_text_extents(cr, edge.label.c_str(), &ext);
-            cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
-            cairo_move_to(cr, (x1 + x2) / 2.0 - ext.width / 2.0, (y1 + y2) / 2.0 - 6.0);
-            cairo_show_text(cr, edge.label.c_str());
+            double lx = 0.0, ly = 0.0;
+            bool centered = false;
+            if (horiz_first) {
+                if (std::abs(y2 - y1) > 4.0) {
+                    lx = (x1 + x2) / 2.0 + dirx * 14.0;
+                    ly = (y1 + y2) / 2.0 - 4.0;
+                } else {
+                    // Straight chain: lift the label clear of both node
+                    // tops, not just the line between their rims.
+                    lx = (x1 + x2) / 2.0;
+                    const double top =
+                        std::min(fy - box_size[edge.from].second / 2.0,
+                                 ty - box_size[edge.to].second / 2.0);
+                    ly = std::min(y1 - 9.0, top - 6.0);
+                    centered = true;
+                }
+            } else if (std::abs(x2 - x1) > 4.0) {
+                // Branch: centre the label above the elbow, off the line.
+                lx = (x1 + x2) / 2.0;
+                ly = (y1 + y2) / 2.0 - 11.0;
+                centered = true;
+            } else {
+                lx = x1 + 12.0;
+                ly = (y1 + y2) / 2.0 + 4.0;
+            }
+            edge_labels.push_back({lx, ly, centered, edge.label});
         }
     }
 
-    // Nodes.
+    // Prototype E: layered gold glass nodes, role-based silhouettes and a
+    // two-line label. The icon badge stays a temporary letter medallion —
+    // the real icon/SVG pass is a separate session.
     for (const PanelNode& node : diagram.nodes) {
         if (center.count(node.id) == 0) {
-            continue; // L-05: layer beyond fit — counted in the caption
+            continue; // beyond the fit floor — counted in the caption
         }
         const auto [bx, by] = corner(node.id);
         const auto [bw, bh] = box_size[node.id];
-        cairo_set_source_rgba(cr, 0.22, 0.23, 0.28, 0.97);
-        rounded_rect_path(cr, bx, by, bw, bh, 8.0);
+        const bool decision = out_degree[node.id] >= 2;
+        const bool is_terminal = terminal[node.id];
+
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.40);
+        node_path(node.id, 1.0, 3.0);
         cairo_fill(cr);
-        cairo_set_source_rgba(cr, 0.70, 0.70, 0.75, 1.0);
-        cairo_set_line_width(cr, 1.0);
-        rounded_rect_path(cr, bx, by, bw, bh, 8.0);
+
+        cairo_set_line_width(cr, 3.0);
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.10);
+        node_path(node.id, 0.0, 0.0);
         cairo_stroke(cr);
-        cairo_text_extents_t ext{};
-        cairo_text_extents(cr, node.label.c_str(), &ext);
-        cairo_set_source_rgba(cr, 0.92, 0.92, 0.94, 1.0);
-        cairo_move_to(cr, bx + (bw - ext.width) / 2.0, by + (bh + ext.height) / 2.0 - ext.y_bearing);
-        cairo_show_text(cr, node.label.c_str());
+
+        cairo_pattern_t* grad = cairo_pattern_create_linear(bx, by, bx, by + bh);
+        if (decision) {
+            cairo_pattern_add_color_stop_rgba(grad, 0.0, 0.24, 0.20, 0.26, 0.96);
+            cairo_pattern_add_color_stop_rgba(grad, 1.0, 0.13, 0.11, 0.16, 0.96);
+        } else if (is_terminal) {
+            cairo_pattern_add_color_stop_rgba(grad, 0.0, 0.23, 0.19, 0.13, 0.96);
+            cairo_pattern_add_color_stop_rgba(grad, 1.0, 0.12, 0.10, 0.08, 0.96);
+        } else {
+            cairo_pattern_add_color_stop_rgba(grad, 0.0, 0.19, 0.16, 0.22, 0.96);
+            cairo_pattern_add_color_stop_rgba(grad, 1.0, 0.10, 0.09, 0.12, 0.96);
+        }
+        cairo_set_source(cr, grad);
+        node_path(node.id, 0.0, 0.0);
+        cairo_fill(cr);
+        cairo_pattern_destroy(grad);
+
+        cairo_pattern_t* light = cairo_pattern_create_radial(
+            bx + bw * 0.12, by + 2.0, 2.0, bx + bw * 0.12, by + 2.0, bw * 0.85);
+        cairo_pattern_add_color_stop_rgba(light, 0.0, kGold[0], kGold[1],
+                                          kGold[2], decision ? 0.22 : 0.16);
+        cairo_pattern_add_color_stop_rgba(light, 1.0, kGold[0], kGold[1],
+                                          kGold[2], 0.0);
+        cairo_set_source(cr, light);
+        node_path(node.id, 0.0, 0.0);
+        cairo_fill(cr);
+        cairo_pattern_destroy(light);
+
+        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2],
+                              decision ? 0.62 : (is_terminal ? 0.75 : 0.50));
+        node_path(node.id, 0.0, 0.0);
+        cairo_stroke(cr);
+
+        if (!decision) {
+            cairo_set_line_width(cr, 1.0);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.10);
+            cairo_move_to(cr, bx + 34.0, by + 1.3);
+            cairo_line_to(cr, bx + bw - 34.0, by + 1.3);
+            cairo_stroke(cr);
+        }
+
+        cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 15.0);
+        if (decision) {
+            const double cx = bx + bw / 2.0;
+            const double cy = by + bh / 2.0;
+            cairo_text_extents_t dext{};
+            fit_text(node.label, bw - 30.0, 15.0);
+            cairo_text_extents(cr, node.label.c_str(), &dext);
+            cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.92);
+            cairo_new_path(cr);
+            cairo_arc(cr, cx, cy - 20.0, 12.0, 0.0, kTau);
+            cairo_fill(cr);
+            cairo_set_line_width(cr, 1.0);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30);
+            cairo_new_path(cr);
+            cairo_arc(cr, cx, cy - 20.0, 10.4, 0.0, kTau);
+            cairo_stroke(cr);
+            cairo_set_font_size(cr, 11.0);
+            cairo_set_source_rgba(cr, 0.13, 0.10, 0.04, 1.0);
+            cairo_text_extents_t qext{};
+            cairo_text_extents(cr, "?", &qext);
+            cairo_move_to(cr, cx - qext.width / 2.0 - qext.x_bearing,
+                          cy - 20.0 - qext.height / 2.0 - qext.y_bearing);
+            cairo_show_text(cr, "?");
+            fit_text(node.label, bw - 30.0, 15.0);
+            cairo_set_source_rgba(cr, kInk[0], kInk[1], kInk[2], 1.0);
+            cairo_move_to(cr, cx - dext.width / 2.0 - dext.x_bearing,
+                          cy + 4.0 - dext.height / 2.0 - dext.y_bearing);
+            cairo_show_text(cr, node.label.c_str());
+            if (!node.subtitle.empty()) {
+                cairo_select_font_face(cr, "Google Sans Flex",
+                                       CAIRO_FONT_SLANT_NORMAL,
+                                       CAIRO_FONT_WEIGHT_NORMAL);
+                fit_text(node.subtitle, bw - 30.0, 11.5);
+                cairo_text_extents_t sext{};
+                cairo_text_extents(cr, node.subtitle.c_str(), &sext);
+                cairo_set_source_rgba(cr, 0.74, 0.70, 0.63, 1.0);
+                cairo_move_to(cr, cx - sext.width / 2.0 - sext.x_bearing,
+                              cy + 19.0 - sext.height / 2.0 - sext.y_bearing);
+                cairo_show_text(cr, node.subtitle.c_str());
+            }
+        } else {
+            const double badge_cx = bx + 34.0;
+            const double badge_cy = by + bh / 2.0;
+            cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.92);
+            cairo_new_path(cr);
+            cairo_arc(cr, badge_cx, badge_cy, 16.0, 0.0, kTau);
+            cairo_fill(cr);
+            cairo_set_line_width(cr, 1.0);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.32);
+            cairo_new_path(cr);
+            cairo_arc(cr, badge_cx, badge_cy, 13.8, 0.0, kTau);
+            cairo_stroke(cr);
+            std::string initial = "?";
+            if (!node.label.empty()) {
+                unsigned char c = static_cast<unsigned char>(node.label[0]);
+                if (c >= 'a' && c <= 'z') {
+                    c = static_cast<unsigned char>(c - 'a' + 'A');
+                }
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                    initial = std::string(1, static_cast<char>(c));
+                }
+            }
+            cairo_set_font_size(cr, 12.5);
+            cairo_text_extents_t iext{};
+            cairo_text_extents(cr, initial.c_str(), &iext);
+            cairo_set_source_rgba(cr, 0.13, 0.10, 0.04, 1.0);
+            cairo_move_to(cr, badge_cx - iext.width / 2.0 - iext.x_bearing,
+                          badge_cy - iext.height / 2.0 - iext.y_bearing);
+            cairo_show_text(cr, initial.c_str());
+
+            fit_text(node.label, bw - 68.0, 15.0);
+            cairo_text_extents_t ext{};
+            cairo_text_extents(cr, node.label.c_str(), &ext);
+            cairo_set_source_rgba(cr, kInk[0], kInk[1], kInk[2], 1.0);
+            cairo_move_to(cr, bx + 60.0 - ext.x_bearing,
+                          by + bh / 2.0 - 5.0 - ext.height / 2.0 - ext.y_bearing);
+            cairo_show_text(cr, node.label.c_str());
+            if (!node.subtitle.empty()) {
+                cairo_select_font_face(cr, "Google Sans Flex",
+                                       CAIRO_FONT_SLANT_NORMAL,
+                                       CAIRO_FONT_WEIGHT_NORMAL);
+                fit_text(node.subtitle, bw - 68.0, 11.5);
+                cairo_text_extents_t sext{};
+                cairo_text_extents(cr, node.subtitle.c_str(), &sext);
+                cairo_set_source_rgba(cr, is_terminal ? 0.92 : 0.74,
+                                      is_terminal ? 0.87 : 0.70,
+                                      is_terminal ? 0.78 : 0.63, 1.0);
+                cairo_move_to(cr, bx + 60.0 - sext.x_bearing,
+                              by + bh / 2.0 + 16.0 - sext.height / 2.0 -
+                                  sext.y_bearing);
+                cairo_show_text(cr, node.subtitle.c_str());
+            }
+        }
+        cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
     }
+
+    // Plain haloed edge text: legible on the plate without a chip.
+    cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 12.0);
+    for (const auto& label : edge_labels) {
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, label.text.c_str(), &ext);
+        const double x = label.centered ? label.x - ext.width / 2.0 : label.x;
+        cairo_set_source_rgba(cr, 0.04, 0.04, 0.06, 0.95);
+        const double halo[4][2] = {{-1.0, 0.0}, {1.0, 0.0},
+                                   {0.0, -1.0}, {0.0, 1.0}};
+        for (const auto& h : halo) {
+            cairo_move_to(cr, x + h[0], label.y + h[1]);
+            cairo_show_text(cr, label.text.c_str());
+        }
+        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 1.0);
+        cairo_move_to(cr, x, label.y);
+        cairo_show_text(cr, label.text.c_str());
+    }
+    cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 13.0);
 
     if (skipped_nodes > 0) {
         // L-05: truncation is visible, never silent off-canvas loss.
         cairo_set_font_size(cr, 11.0);
-        cairo_set_source_rgba(cr, 0.80, 0.80, 0.84, 1.0);
+        cairo_set_source_rgba(cr, kInk[0], kInk[1], kInk[2], 0.80);
         const std::string caption = "+" + std::to_string(skipped_nodes) +
                                     " more node(s) — diagram truncated for display";
         cairo_move_to(cr, 24.0, height - 10.0);
@@ -642,7 +1221,6 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         cairo_set_font_size(cr, 12.0);
     }
 }
-
 
 // Decode with format allowlist + dimension gates BEFORE full rasterization:
 // the pixbuf loader is fed in chunks and format/size are rejected as soon
@@ -1057,12 +1635,22 @@ void CompanionPanel::insert_runs(GtkTextBuffer* buffer, GtkTextIter* iter,
 }
 
 GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
-    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_hexpand(box, TRUE);
-    gtk_widget_set_size_request(box, 320, -1);
+    // Outer row claims the full width; the framed image is centred inside
+    // it so local and remote images share one deterministic placement.
+    auto* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(outer, TRUE);
+    gtk_widget_set_size_request(outer, std::max(320, panel_w_ - 92), -1);
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(box, "realmheart-companion-panel-image");
+    gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
+    const int frame_w = std::min(680, std::max(360, panel_w_ - 200));
+    gtk_widget_set_size_request(box, frame_w, -1);
+    gtk_box_append(GTK_BOX(outer), box);
+    GtkWidget* status = nullptr;
     GtkPicture* picture = GTK_PICTURE(gtk_picture_new());
     gtk_picture_set_can_shrink(picture, TRUE);
     gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
+    gtk_widget_set_halign(GTK_WIDGET(picture), GTK_ALIGN_CENTER);
     bool loaded = false;
     std::string cache_key;
     if (!image.remote_url.empty()) {
@@ -1138,16 +1726,22 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
             }
         }
         if (texture == nullptr && !dest.empty()) {
+            status = gtk_label_new("Fetching image…");
+            gtk_widget_add_css_class(
+                status, "realmheart-companion-panel-image-status");
+            gtk_box_append(GTK_BOX(box), status);
             struct RemoteImageRequest {
                 std::string dest;
                 GtkPicture* picture = nullptr;
+                GtkWidget* status = nullptr;
                 CompanionPanel* panel = nullptr;
                 std::uint64_t generation = 0;
                 std::vector<std::uint8_t> bytes;
             };
             auto* request = new RemoteImageRequest{
-                dest, picture, this, render_generation_, {}};
+                dest, picture, status, this, render_generation_, {}};
             g_object_ref(picture);
+            g_object_ref(status);
             const std::string url = image.remote_url;
             std::thread([request, url]() {
                 std::error_code ec;
@@ -1164,6 +1758,7 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
                 g_idle_add(
                     +[](gpointer data) -> gboolean {
                         auto* req = static_cast<RemoteImageRequest*>(data);
+                        bool shown = false;
                         if (req->panel != nullptr &&
                             req->panel->render_generation_ == req->generation &&
                             !req->bytes.empty()) {
@@ -1174,7 +1769,18 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
                                 gtk_widget_set_visible(
                                     GTK_WIDGET(req->picture), TRUE);
                                 g_object_unref(tex);
+                                shown = true;
                             }
+                        }
+                        if (req->status != nullptr) {
+                            if (shown) {
+                                gtk_widget_set_visible(req->status, FALSE);
+                            } else {
+                                gtk_label_set_text(
+                                    GTK_LABEL(req->status),
+                                    "Image unavailable — showing alt text");
+                            }
+                            g_object_unref(req->status);
                         }
                         g_object_unref(req->picture);
                         delete req;
@@ -1188,18 +1794,28 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
         gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
         loaded = true;
     }
-    gtk_widget_set_size_request(GTK_WIDGET(picture), 320, 240);
+    gtk_widget_set_size_request(GTK_WIDGET(picture),
+                                std::max(320, frame_w - 16), 360);
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(picture));
     if (!image.alt.empty()) {
-        auto* caption = gtk_label_new(image.alt.c_str());
-        gtk_widget_add_css_class(caption, "realmheart-companion-panel-caption");
+        gchar* escaped = g_markup_escape_text(image.alt.c_str(), -1);
+        const std::string markup =
+            std::string("<span foreground=\"#ffd66b\">◆</span>  ") +
+            (escaped != nullptr ? escaped : "");
+        g_free(escaped);
+        auto* caption = gtk_label_new(nullptr);
+        gtk_label_set_markup(GTK_LABEL(caption), markup.c_str());
+        gtk_widget_add_css_class(caption,
+                                 "realmheart-companion-panel-image-caption");
+        gtk_widget_set_halign(caption, GTK_ALIGN_CENTER);
         gtk_label_set_wrap(GTK_LABEL(caption), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(caption), 72);
         gtk_box_append(GTK_BOX(box), caption);
     }
     if (!loaded) {
         gtk_widget_set_visible(GTK_WIDGET(picture), FALSE);
     }
-    return box;
+    return outer;
 }
 
 int CompanionPanel::cards_per_row() const {
@@ -1344,6 +1960,8 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
     // 3px seams: cells read as joined blocks over the container tint.
     gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 3);
+    gtk_grid_set_column_homogeneous(GTK_GRID(grid), FALSE);
+    const int table_width = std::max(280, panel_w_ - 92);
     gtk_widget_add_css_class(grid, "realmheart-companion-panel-table");
     // Full-width row tracked like card rows (anchors allocate natural
     // width otherwise, leaving tables stranded at the left edge).
@@ -1410,6 +2028,14 @@ GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
             gtk_text_view_set_wrap_mode(cell_view, GTK_WRAP_WORD_CHAR);
             gtk_widget_add_css_class(GTK_WIDGET(cell_view), "realmheart-companion-panel-text");
             gtk_widget_set_hexpand(GTK_WIDGET(cell_view), TRUE);
+            if (row_index == 0 && col_count == 3) {
+                // Item carries the meaning; give it half the row.
+                const int widths[3] = {table_width * 20 / 100,
+                                       table_width * 50 / 100,
+                                       table_width * 30 / 100};
+                gtk_widget_set_size_request(GTK_WIDGET(cell_view),
+                                            widths[col_index], -1);
+            }
             GtkTextBuffer* cell_buffer = gtk_text_view_get_buffer(cell_view);
             GtkTextTagTable* cell_table = gtk_text_buffer_get_tag_table(cell_buffer);
             GtkTextIter cell_iter;
@@ -1456,6 +2082,11 @@ GtkWidget* CompanionPanel::make_chart_widget(const PanelBlock& block) {
                            +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw_chart_block, owned, nullptr);
     gtk_box_append(GTK_BOX(box), area);
+    // Full-row width like tables/diagrams: untracked anchors allocate the
+    // minimum width and chop the plot (pie legend fell off, 12-19).
+    const int avail_w = std::max(280, panel_w_ - 92);
+    gtk_widget_set_size_request(box, avail_w, -1);
+    width_rows_.push_back(TrackedRow{box, {}, false, nullptr, nullptr});
     return box;
 }
 
@@ -1482,9 +2113,11 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
         horizontal ? std::min(std::clamp(layout.layer_count * 190 + 48, 320, 2400),
                               avail_w)
                    : std::min(320, avail_w);
+    // Vertical diagrams scroll inside the fixed panel, so allow their full
+    // requested height; horizontal bands stay capped to the viewport.
+    const int height_limit = horizontal ? std::max(180, panel_h_ - 60) : 1800;
     const int height_req =
-        std::min(diagram_height_for_width(block, width_req),
-                 std::max(180, panel_h_ - 120));
+        std::min(diagram_height_for_width(block, width_req), height_limit);
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
     gtk_widget_set_size_request(area, width_req, height_req);
@@ -1554,16 +2187,23 @@ void CompanionPanel::render(const PanelDocument& document) {
     GtkTextTag* gold_tag = ensure_tag(tag_table_, "panel-gold");
     tag_string(gold_tag, "foreground", "#ffd66b");
     GtkTextTag* body_tag = ensure_tag(tag_table_, "panel-body");
-    tag_double(body_tag, "line-height", 1.3);
-    tag_int(body_tag, "indent", 14);
+    tag_double(body_tag, "line-height", 1.5);
+    tag_int(body_tag, "indent", 0);
+    // Cap the reading measure (~680px inside the 860px text view) so
+    // paragraphs don't run edge-to-edge; images/tables keep full width.
+    tag_int(body_tag, "right-margin", 180);
+    tag_int(body_tag, "pixels-below-lines", 4);
     tag_int(h1, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h2 = ensure_tag(tag_table_, "panel-h2");
-    tag_double(h2, "scale", 1.35);
-    tag_string(h2, "foreground", "#e3bc5e");
+    tag_double(h2, "scale", 1.12);
+    tag_string(h2, "foreground", "#c4c0ff");
     tag_string(h2, "family", "Google Sans Flex");
     tag_int(h2, "weight", PANGO_WEIGHT_BOLD);
+    tag_int(h2, "pixels-above-lines", 10);
+    tag_int(h2, "pixels-below-lines", 4);
     GtkTextTag* h3 = ensure_tag(tag_table_, "panel-h3");
-    tag_double(h3, "scale", 1.18);
+    tag_double(h3, "scale", 1.05);
+    tag_string(h3, "foreground", "#e8d6b8");
     tag_int(h3, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* code_tag = ensure_tag(tag_table_, "panel-code");
     tag_string(code_tag, "font", "monospace");
@@ -1659,9 +2299,14 @@ void CompanionPanel::render(const PanelDocument& document) {
             GtkTextTag* tag = block.level <= 1 ? h1 : (block.level == 2 ? h2 : (block.level == 3 ? h3 : heading_tag));
             gtk_text_buffer_apply_tag(buffer, tag, &start, &iter);
             gtk_text_buffer_insert(buffer, &iter, "\n", -1);
-            GtkWidget* hairline = make_hairline_widget(false);
-            insert_child(hairline);
-            width_rows_.push_back(TrackedRow{hairline, {}, false, nullptr, nullptr});
+            // Only H1 gets a rule; H2/H3 rely on type and whitespace so
+            // the panel isn't striped with repeated gold lines.
+            if (block.level <= 1) {
+                GtkWidget* hairline = make_hairline_widget(false);
+                insert_child(hairline);
+                width_rows_.push_back(
+                    TrackedRow{hairline, {}, false, nullptr, nullptr});
+            }
             gtk_text_buffer_insert(buffer, &iter, "\n\n", -1);
             break;
         }
@@ -2133,9 +2778,13 @@ void CompanionPanel::apply_panel_geometry_now() {
             gtk_widget_set_size_request(tracked.row, row_width, -1);
             if (tracked.diagram_area != nullptr &&
                 tracked.diagram_data != nullptr) {
+                const auto& ddir = tracked.diagram_data->diagram.direction;
+                const bool dhorizontal = ddir == "LR" || ddir == "RL";
+                const int dh_limit =
+                    dhorizontal ? std::max(180, panel_h_ - 120) : 1800;
                 const int dh = std::min(
                     diagram_height_for_width(*tracked.diagram_data, row_width),
-                    std::max(180, panel_h_ - 120));
+                    dh_limit);
                 gtk_widget_set_size_request(tracked.diagram_area, row_width, dh);
                 gtk_widget_set_size_request(tracked.row, row_width, dh + 28);
             }

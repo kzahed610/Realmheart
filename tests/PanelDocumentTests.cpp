@@ -505,7 +505,7 @@ void test_json_document_builder() {
           {"kind":"paragraph","text":"Some **bold** text"},
           {"kind":"chart","chart_type":"bar","title":"Sales","categories":["Q1","Q2"],
            "series":[{"label":"2025","values":[3,7]},{"label":"bad","values":["x"]}]},
-          {"kind":"diagram","nodes":[{"id":"a","label":"Alpha"},{"id":"b"}],
+          {"kind":"diagram","nodes":[{"id":"a","label":"Alpha","subtitle":"alpha line"},{"id":"b"}],
            "edges":[{"from":"a","to":"b","label":"go"},{"from":"b","to":"c"}]},
           {"kind":"mermaid","source":"graph TD\nX --> Y"},
           {"kind":"bogus","text":"skip me"},
@@ -524,6 +524,8 @@ void test_json_document_builder() {
     require(doc->blocks[3].kind == PanelBlockKind::Diagram && doc->blocks[3].diagram.nodes.size() == 3 &&
                 doc->blocks[3].diagram.edges.size() == 2,
             "json: diagram implicit endpoint node");
+    require(doc->blocks[3].diagram.nodes[0].subtitle == "alpha line",
+            "json: diagram node subtitle parsed");
     require(doc->blocks[4].kind == PanelBlockKind::Diagram && doc->blocks[4].diagram.nodes.size() == 2,
             "json: mermaid block");
     require(doc->blocks[5].kind == PanelBlockKind::Image &&
@@ -687,7 +689,7 @@ void test_aggregate_budgets_and_layers() {
     // 64-layer chain layers exactly; cycle stays bounded.
     PanelDiagram chain;
     for (int i = 0; i < 64; ++i) {
-        chain.nodes.push_back(PanelNode{"n" + std::to_string(i), "n" + std::to_string(i)});
+        chain.nodes.push_back(PanelNode{"n" + std::to_string(i), "n" + std::to_string(i), ""});
     }
     for (int i = 0; i < 63; ++i) {
         chain.edges.push_back(
@@ -696,7 +698,7 @@ void test_aggregate_budgets_and_layers() {
     const auto chain_layout = panel_diagram_layers(chain);
     require(chain_layout.layer_count == 64, "layers: 64-chain");
     PanelDiagram cyclic;
-    cyclic.nodes = {PanelNode{"a", "a"}, PanelNode{"b", "b"}, PanelNode{"c", "c"}};
+    cyclic.nodes = {PanelNode{"a", "a", ""}, PanelNode{"b", "b", ""}, PanelNode{"c", "c", ""}};
     cyclic.edges = {PanelEdge{"a", "b", ""}, PanelEdge{"b", "a", ""}, PanelEdge{"b", "c", ""}};
     const auto cyclic_layout = panel_diagram_layers(cyclic);
     require(cyclic_layout.layer_count <= 3, "layers: cycle sinks bounded");

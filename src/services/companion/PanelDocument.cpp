@@ -2158,7 +2158,7 @@ PanelDiagram parse_mermaid_diagram(const std::string& source) {
         const auto it = node_index.find(node.id);
         if (it == node_index.end()) {
             node_index[node.id] = diagram.nodes.size();
-            diagram.nodes.push_back(PanelNode{node.id, node.label});
+            diagram.nodes.push_back(PanelNode{node.id, node.label, ""});
             label_explicit[node.id] = node.explicit_label;
         } else if (node.explicit_label && !label_explicit[node.id]) {
             diagram.nodes[it->second].label = node.label;
@@ -2536,19 +2536,22 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
             diagram.direction =
                 (direction == "LR" || direction == "RL" || direction == "BT") ? direction : "TD";
             std::map<std::string, std::size_t> index;
-            const auto ensure = [&](const std::string& id, const std::string& label) {
+            const auto ensure = [&](const std::string& id, const std::string& label,
+                                    const std::string& subtitle = "") {
                 if (id.empty() || index.count(id) != 0 || diagram.nodes.size() >= 256) {
                     return;
                 }
                 index[id] = diagram.nodes.size();
-                diagram.nodes.push_back(PanelNode{id, label.empty() ? id : label});
+                diagram.nodes.push_back(
+                    PanelNode{id, label.empty() ? id : label, subtitle});
             };
             if (const JsonValue* nodes = item.find("nodes"); nodes != nullptr && nodes->is_array()) {
                 for (const JsonValue& entry : *nodes->as_array()) {
                     if (!entry.is_object()) {
                         continue;
                     }
-                    ensure(field_str(entry, "id"), field_str(entry, "label"));
+                    ensure(field_str(entry, "id"), field_str(entry, "label"),
+                           field_str(entry, "subtitle"));
                 }
             }
             if (const JsonValue* edges = item.find("edges"); edges != nullptr && edges->is_array()) {
