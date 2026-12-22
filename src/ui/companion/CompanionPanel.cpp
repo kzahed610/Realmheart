@@ -1,6 +1,8 @@
 #include "ui/companion/CompanionPanel.hpp"
 
 #include "ui/LayerSurface.hpp"
+#include "ui/AssetResolver.hpp"
+#include "ui/bar/widgets/ThemedSvgIcon.hpp"
 
 #include "services/companion/VoiceSetup.hpp"
 
@@ -10,7 +12,9 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -310,6 +314,149 @@ void rounded_rect_path(cairo_t* cr, double x, double y, double w, double h,
     cairo_close_path(cr);
 }
 
+// Minimal panel icons: project SVGs rasterised once into premultiplied
+// cairo surfaces. Glyphs are drawn dark on the gold badge disc; block
+// title icons use ThemedSvgIcon and pick up the theme colour themselves.
+struct PanelIconCache {
+    std::map<std::string, cairo_surface_t*> surfaces;
+    ~PanelIconCache() {
+        for (auto& [key, surface] : surfaces) {
+            (void)key;
+            cairo_surface_destroy(surface);
+        }
+    }
+};
+
+cairo_surface_t* panel_icon_surface(const std::string& name, int pixels,
+                                    const char* ink) {
+    static PanelIconCache cache;
+    const std::string key =
+        name + ":" + std::to_string(pixels) + ":" + ink;
+    if (const auto found = cache.surfaces.find(key);
+        found != cache.surfaces.end()) {
+        return found->second;
+    }
+    auto asset =
+        realmheart::ui::open_project_asset("Realmheart-Icons/" + name);
+    if (!asset.has_value()) {
+        return nullptr;
+    }
+    auto source = asset->read_all(1U << 20U);
+    if (!source.has_value()) {
+        return nullptr;
+    }
+    std::string svg = std::move(*source);
+    const std::string token = "currentColor";
+    std::size_t at = 0;
+    while ((at = svg.find(token, at)) != std::string::npos) {
+        svg.replace(at, token.size(), ink);
+        at += std::strlen(ink);
+    }
+
+    GError* error = nullptr;
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new_with_type("svg", &error);
+    if (loader == nullptr) {
+        g_clear_error(&error);
+        return nullptr;
+    }
+    gdk_pixbuf_loader_set_size(loader, pixels, pixels);
+    gboolean ok = gdk_pixbuf_loader_write(
+        loader, reinterpret_cast<const guchar*>(svg.data()), svg.size(),
+        &error);
+    if (ok) {
+        ok = gdk_pixbuf_loader_close(loader, &error);
+    }
+    if (!ok) {
+        g_clear_error(&error);
+        g_object_unref(loader);
+        return nullptr;
+    }
+    GdkPixbuf* pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
+    if (pixbuf == nullptr) {
+        g_object_unref(loader);
+        return nullptr;
+    }
+    const int w = gdk_pixbuf_get_width(pixbuf);
+    const int h = gdk_pixbuf_get_height(pixbuf);
+    const int channels = gdk_pixbuf_get_n_channels(pixbuf);
+    const int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
+    const guchar* input = gdk_pixbuf_read_pixels(pixbuf);
+    cairo_surface_t* surface =
+        input != nullptr && w > 0 && h > 0 &&
+                (channels == 3 || channels == 4)
+            ? cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h)
+            : nullptr;
+    if (surface != nullptr) {
+        const int stride = cairo_image_surface_get_stride(surface);
+        std::uint32_t* out = reinterpret_cast<std::uint32_t*>(
+            cairo_image_surface_get_data(surface));
+        for (int y = 0; y < h; ++y) {
+            const guchar* row = input + static_cast<std::size_t>(y) * rowstride;
+            for (int x = 0; x < w; ++x) {
+                const guchar* p = row + static_cast<std::size_t>(x) * channels;
+                const std::uint32_t alpha = channels == 4 ? p[3] : 255U;
+                const auto mix = [alpha](guchar value) {
+                    return (static_cast<std::uint32_t>(value) * alpha + 127U) /
+                           255U;
+                };
+                out[static_cast<std::size_t>(y) * stride / 4U + x] =
+                    (alpha << 24U) | (mix(p[0]) << 16U) | (mix(p[1]) << 8U) |
+                    mix(p[2]);
+            }
+        }
+        cairo_surface_mark_dirty(surface);
+    }
+    g_object_unref(loader);
+    if (surface == nullptr) {
+        return nullptr;
+    }
+    cache.surfaces.emplace(key, surface);
+    return surface;
+}
+
+// Element icons are FIXED in code, keyed by the element itself — never
+// by the data inside it. Titles, labels and ids are arbitrary
+// agent-supplied text: deriving an icon from them can mismatch the
+// context (a card about a "disk watch" is not a CPU) and lets the
+// agent change the icon indirectly. To restyle an element's icon,
+// change this mapping; nothing in a document can. Kinds with no icon
+// place (heading, paragraph, list, table, HR) return nullptr.
+const char* panel_element_icon(PanelBlockKind kind) {
+    switch (kind) {
+        case PanelBlockKind::Card:
+            return "companion-card.svg";
+        case PanelBlockKind::Chart:
+            return "companion-chart.svg";
+        case PanelBlockKind::Diagram:
+            return "companion-diagram.svg";
+        case PanelBlockKind::CodeBlock:
+            return "run-command.svg";
+        case PanelBlockKind::Image:
+            return "companion-image.svg";
+        default:
+            return nullptr;
+    }
+}
+
+// GTK-side element icon for the fixed mapping above. Returns nullopt
+// for element kinds that carry no icon.
+std::optional<realmheart::ui::bar::widgets::ThemedSvgIcon>
+panel_element_icon_widget(PanelBlockKind kind, int pixels) {
+    const char* name = panel_element_icon(kind);
+    if (name == nullptr) {
+        return std::nullopt;
+    }
+    return std::optional<realmheart::ui::bar::widgets::ThemedSvgIcon>(
+        std::in_place, std::string("Realmheart-Icons/") + name, pixels);
+}
+
+// Diagram node badges are keyed by the node's structural role only
+// (decision diamond vs process/terminal node) — never by its label
+// or id, for the same reason as the element mapping above.
+const char* panel_node_icon(bool decision) {
+    return decision ? "companion-branch.svg" : "companion-node.svg";
+}
+
 // Rounded corners on one side only (bar tops above the baseline,
 // bottoms for negative bars).
 void bar_path(cairo_t* cr, double x, double y, double w, double h,
@@ -391,13 +538,44 @@ void draw_pie_chart(cairo_t* cr, const PanelChart& chart, int width, int height)
     if (series.values.empty() || total <= 0.0 || !std::isfinite(total)) {
         return;
     }
-    // Donut with a legend column; the hole carries the total.
-    const double legend_w = width >= 360 ? 170.0 : 0.0;
-    const double cx = (width - legend_w) / 2.0;
+    // Donut + legend as one centred group beside the ring, the
+    // legend measured to its content (owner review: the old legend
+    // was pinned to the far edge with a dead gap after the donut
+    // and its text was small). The hole carries the total.
+    const bool has_legend = width >= 360;
+    double legend_label_w = 0.0;
+    double legend_value_w = 0.0;
+    if (has_legend) {
+        cairo_text_extents_t lext{};
+        cairo_set_font_size(cr, 14.0);
+        for (std::size_t i = 0; i < series.values.size(); ++i) {
+            const std::string label =
+                i < chart.categories.size() ? chart.categories[i] : series.label;
+            cairo_text_extents(cr, label.c_str(), &lext);
+            legend_label_w = std::max(legend_label_w, lext.width);
+            const std::string value = chart_format_value(series.values[i]);
+            cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 14.0);
+            cairo_text_extents(cr, value.c_str(), &lext);
+            legend_value_w = std::max(legend_value_w, lext.width);
+            cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, 14.0);
+        }
+    }
+    const double legend_gap = 40.0;
+    const double legend_w =
+        has_legend ? 12.0 + 8.0 + legend_label_w + 14.0 + legend_value_w : 0.0;
+    const double radius = std::max(
+        24.0, std::min(height / 2.0 - 28.0,
+                       (width - legend_w - legend_gap) / 2.0 - 10.0));
+    const double group_w =
+        radius * 2.0 + (has_legend ? legend_gap + legend_w : 0.0);
+    const double cx = (width - group_w) / 2.0 + radius;
     const double cy = height / 2.0;
-    const double radius =
-        std::max(24.0, std::min((width - legend_w) / 2.0 - 20.0, height / 2.0 - 28.0));
     const double inner = radius * 0.62;
+    const double legend_x = cx + radius + legend_gap;
     double angle = -kHalfPi;
     constexpr double kGap = 0.014;
     for (std::size_t i = 0; i < series.values.size(); ++i) {
@@ -428,35 +606,39 @@ void draw_pie_chart(cairo_t* cr, const PanelChart& chart, int width, int height)
     cairo_move_to(cr, cx - ext.width / 2.0, cy + 14.0);
     cairo_show_text(cr, "total");
 
-    if (legend_w <= 0.0) {
+    if (!has_legend) {
         return;
     }
+    const double row_h = 28.0;
     const auto max_rows = static_cast<std::size_t>(
-        std::max(1.0, (height - 16.0) / 24.0));
+        std::max(1.0, (height - 16.0) / row_h));
     const std::size_t rows = std::min(series.values.size(), max_rows);
-    double ly = cy - static_cast<double>(rows) * 24.0 / 2.0;
-    cairo_set_font_size(cr, 12.5);
+    double ly = cy - static_cast<double>(rows) * row_h / 2.0;
+    cairo_set_font_size(cr, 14.0);
     for (std::size_t i = 0; i < rows; ++i) {
         const double* color = kChartPalette[i % 8];
         cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.95);
-        rounded_rect_path(cr, width - legend_w + 8.0, ly + 3.0, 10.0, 10.0, 3.0);
+        rounded_rect_path(cr, legend_x, ly + 4.0, 11.0, 11.0, 3.0);
         cairo_fill(cr);
         const std::string label =
             i < chart.categories.size() ? chart.categories[i] : series.label;
         cairo_set_source_rgba(cr, kChartMuted[0], kChartMuted[1], kChartMuted[2],
                              kChartMuted[3]);
-        cairo_move_to(cr, width - legend_w + 28.0, ly + 12.0);
+        cairo_move_to(cr, legend_x + 20.0, ly + 15.0);
         cairo_show_text(cr, label.c_str());
         const std::string value = chart_format_value(series.values[i]);
         cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
-        cairo_text_extents(cr, value.c_str(), &ext);
+        cairo_set_font_size(cr, 14.0);
         cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.95);
-        cairo_move_to(cr, width - 8.0 - ext.width, ly + 12.0);
+        // Values form one column right after the widest label, next
+        // to the ring — not pushed to the far edge of the chart.
+        cairo_move_to(cr, legend_x + 20.0 + legend_label_w + 14.0, ly + 15.0);
         cairo_show_text(cr, value.c_str());
         cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_NORMAL);
-        ly += 24.0;
+        cairo_set_font_size(cr, 14.0);
+        ly += row_h;
     }
 }
 
@@ -691,23 +873,60 @@ void draw_chart_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width,
     }
 }
 
+// Node heights shared by the canvas-height request and the painter, so
+// the plate the allocation promises is the plate the painter fills:
+// a decision diamond is tall, a two-line node is standard, and a bare
+// mermaid node (label only) is shorter and denser.
+double diagram_max_node_height(const PanelDiagram& diagram) {
+    std::map<std::string, int> out_degree;
+    for (const PanelEdge& edge : diagram.edges) {
+        ++out_degree[edge.from];
+    }
+    bool any_subtitle = false;
+    for (const PanelNode& node : diagram.nodes) {
+        if (out_degree[node.id] >= 2) {
+            return 112.0;
+        }
+        any_subtitle = any_subtitle || !node.subtitle.empty();
+    }
+    return any_subtitle ? 68.0 : 58.0;
+}
+
+// Minimum comfortable column width for horizontal bands (node plus
+// its arrow gap). Shared by the height request and the painter so
+// both agree on the band count. Fewer, wider columns means more
+// bands, and the plate height scales with the band count (owner
+// review: long chains were crammed into too many columns with
+// squashed inter-band gaps).
+constexpr int kDiagramBandColMinWidth = 200;
+
 // Banded canvas height for horizontal diagrams: layers pack into
-// bands of fitting width and stack (owner 12-16 wrap flow).
+// bands of fitting width and stack (owner 12-16 wrap flow). Heights
+// derive from the real node height + arrow gap, so a band is exactly
+// as tall as its packed rows instead of a guess that left the plate
+// half empty (vertical) or overlapped rows (horizontal). Each band
+// also carries 56px of vertical breathing room (28px pads), which
+// is the space the snake-turn arrow and its label travel through
+// between bands.
 int diagram_height_for_width(const PanelBlock& block, int width) {
     const PanelDiagramLayout layout = panel_diagram_layers(block.diagram);
     const bool horizontal =
         block.diagram.direction == "LR" || block.diagram.direction == "RL";
+    const double max_h = diagram_max_node_height(block.diagram);
     if (!horizontal) {
-        // Vertical chains get generous per-layer breathing room; the panel
-        // is fixed-size and scrolls, so a tall diagram does not grow it.
-        return std::clamp(layout.layer_count * 150 + 80, 260, 3200);
+        const double step = max_h + 58.0; // arrow shaft between layers
+        const double h = 48.0 + max_h +
+                         std::max(0, layout.layer_count - 1) * step;
+        return static_cast<int>(std::clamp(h, 200.0, 3200.0));
     }
-    const int cols_per_band =
-        std::clamp((width - 48) / 150, 1, std::max(1, layout.layer_count));
+    const int cols_per_band = std::clamp(
+        (width - 48) / kDiagramBandColMinWidth, 1, std::max(1, layout.layer_count));
     const int bands =
         (layout.layer_count + cols_per_band - 1) / cols_per_band;
-    return std::clamp(bands * (layout.max_layer_size * 48 + 24) + 24, 180,
-                      4000);
+    const double band_h = 56.0 + max_h +
+                          std::max(0, layout.max_layer_size - 1) * (max_h + 20.0);
+    return static_cast<int>(
+        std::clamp(bands * band_h, 140.0, 4000.0));
 }
 
 void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height, gpointer data) {
@@ -743,25 +962,52 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     // the diamond. All derived from document order — no schema flag needed.
     std::map<std::string, bool> terminal;
     std::vector<EdgeLabel> edge_labels;
-    // Shrink a label only as far as needed to stay inside its node.
+    // Shrink text to fit its node; if it still doesn't fit at the
+    // floor size, ellipsise it. The old floor-only behaviour let
+    // long subtitles/labels spill past the node rim under density
+    // (owner review: "text doesn't fit inside the nodes"). Returns
+    // the string to actually draw.
     const auto fit_text = [&](const std::string& text, double available,
-                              double base) {
+                              double base) -> std::string {
         cairo_set_font_size(cr, base);
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, text.c_str(), &ext);
-        if (ext.width > available && ext.width > 0.0) {
-            cairo_set_font_size(
-                cr, std::max(8.0, base * available / ext.width));
+        if (ext.width <= available || ext.width <= 0.0) {
+            return text;
         }
+        cairo_set_font_size(
+            cr, std::max(7.5, base * available / ext.width));
+        cairo_text_extents(cr, text.c_str(), &ext);
+        if (ext.width <= available) {
+            return text;
+        }
+        cairo_set_font_size(cr, 7.5);
+        const auto fits = [&](const std::string& candidate) {
+            cairo_text_extents_t e{};
+            cairo_text_extents(cr, candidate.c_str(), &e);
+            return e.width <= available;
+        };
+        std::string out = text;
+        while (!out.empty() && !fits(out + "…")) {
+            while (!out.empty() &&
+                   (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) {
+                out.pop_back();
+            }
+            if (!out.empty()) {
+                out.pop_back();
+            }
+        }
+        return out.empty() ? text : out + "…";
     };
     for (const PanelEdge& edge : diagram.edges) {
         ++out_degree[edge.from];
     }
 
-    const double row_step = layout.layer_count > 1
-                                ? std::clamp((height - 40.0) / layout.layer_count,
-                                             18.0, 200.0)
-                                : 110.0;
+    // Vertical layer pitch comes from the geometry contract above
+    // (tallest node + a 58px arrow shaft), not from stretching the
+    // allocation: the plate height request already accounted for it.
+    const double max_node_h = diagram_max_node_height(diagram);
+    const double row_step = max_node_h + 58.0;
     const double col_step =
         std::clamp((width - 48.0) / std::max(1, layout.layer_count), 18.0, 210.0);
     // L-05: layers beyond the fit floor are counted, never drawn off-canvas.
@@ -769,7 +1015,7 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
                              ? std::max(1, layout.layer_count)
                              : std::max(1, static_cast<int>((height - 48.0) / 18.0));
     const int cols_per_band =
-        horizontal ? std::clamp((width - 48) / 150, 1,
+        horizontal ? std::clamp((width - 48) / kDiagramBandColMinWidth, 1,
                                 std::max(1, layout.layer_count))
                    : 1;
     const int band_count =
@@ -798,23 +1044,65 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         }
         const bool decision = out_degree[node.id] >= 2;
 
+        // Size the node from its measured text (bold label + subtitle),
+        // not from a fixed cap: short labels stopped shrinking to fit
+        // 146px, and long subtitles no longer spill. The column slot
+        // caps the width so nodes never collide across a layer, and a
+        // centred single column (mermaid chains) gets a substantial
+        // minimum width instead of a lost little pill.
+        const int layer_size = std::max(
+            1, layout.layer_sizes.count(layer) != 0
+                   ? layout.layer_sizes.at(layer)
+                   : 1);
+        cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 15.0);
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, node.label.c_str(), &ext);
-        // Substantial nodes: icon slot + label with generous padding, capped
-        // to the column so long labels never collide with the next node.
+        cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 11.5);
+        cairo_text_extents_t sext{};
+        if (!node.subtitle.empty()) {
+            cairo_text_extents(cr, node.subtitle.c_str(), &sext);
+        }
+        cairo_set_font_size(cr, 15.0);
+        const double slot_w = horizontal
+                                  ? band_col_step
+                                  : width / static_cast<double>(layer_size + 1);
+        // Horizontal chains reserve more of the column for the arrow
+        // shaft: at the old 30px reserve the wider nodes nearly
+        // touched and the arrowhead swallowed the shaft entirely.
+        const double gap_reserve = horizontal ? 52.0 : 30.0;
         const double max_w =
-            std::max(170.0, (horizontal ? band_col_step : col_step) - 20.0);
-        // Leave a real gap between columns: the arrow needs a visible shaft
-        // between its connector ports, not just a head at the node rim.
-        const double bw = std::clamp(ext.width + 88.0, 140.0,
-                                     std::min(max_w, 146.0));
-        const double bh = decision ? 80.0 : 64.0;
+            std::max(120.0, std::min(340.0, slot_w - gap_reserve));
+        const auto clamp_bw = [max_w](double desired, double lo) {
+            return std::clamp(desired, std::min(lo, max_w), max_w);
+        };
+        double bw = 0.0;
+        double bh = 0.0;
+        if (decision) {
+            // The diamond tapers: reserve extra width so the label near
+            // the centre and the subtitle below it stay inside the
+            // outline instead of spilling past the slanted edges.
+            bh = 112.0;
+            const double need =
+                std::max(ext.width * 1.30, sext.width * 1.75) + 44.0;
+            bw = clamp_bw(need, 218.0);
+        } else {
+            bh = node.subtitle.empty() ? 58.0 : 68.0;
+            const double group_w =
+                28.0 + 12.0 + std::max(ext.width, sext.width);
+            double desired = group_w + 36.0;
+            if (!horizontal && layer_size == 1) {
+                desired = std::max(desired, 232.0);
+            }
+            bw = clamp_bw(desired, 176.0);
+        }
 
         double x = 0.0;
         double y = 0.0;
         if (!horizontal) {
-            const int layer_size = std::max(
-                1, layout.layer_sizes.count(layer) != 0 ? layout.layer_sizes.at(layer) : 1);
             x = width * (static_cast<double>(slot + 1) / (layer_size + 1)) - bw / 2.0;
             y = 24.0 + eff_layer * row_step;
         } else {
@@ -829,13 +1117,14 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
             // Column anchors are centres: subtract half the node width so
             // the last node never runs off the canvas edge.
             x = band_offset + visual_col * band_col_step - bw / 2.0;
-            const int layer_size = std::max(
-                1, layout.layer_sizes.count(layer) != 0 ? layout.layer_sizes.at(layer) : 1);
-            const double band_top = band * band_h + 12.0;
-            const double band_usable = std::max(40.0, band_h - 24.0);
-            y = band_top +
-                band_usable * (static_cast<double>(slot + 1) / (layer_size + 1)) -
-                bh / 2.0;
+            // Pack a layer's rows tightly and centre the stack in its
+            // band: fraction-of-band spacing could overlap tall nodes
+            // and stranded single rows against the top edge.
+            const double step_y = max_node_h + 20.0;
+            const double span = (layer_size - 1) * step_y;
+            const double first_cy =
+                band * band_h + band_h / 2.0 - span / 2.0;
+            y = first_cy + slot * step_y - bh / 2.0;
         }
         center[node.id] = {x + bw / 2.0, y + bh / 2.0};
         box_size[node.id] = {bw, bh};
@@ -910,15 +1199,8 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.13);
         rounded_rect_path(cr, 4.5, 4.5, width - 9, height - 9, 13.5);
         cairo_stroke(cr);
-
-        cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.26);
-        const double sparkle[4][2] = {
-            {18.0, 18.0}, {width - 18.0, 18.0},
-            {18.0, height - 18.0}, {width - 18.0, height - 18.0}};
-        for (const auto& s : sparkle) {
-            diamond_path(s[0], s[1], 7.0, 7.0);
-            cairo_fill(cr);
-        }
+        // No corner sparkles: in a tall vertical plate they read as
+        // stray specks in empty space. The hairline rim is enough.
     }
 
     // Edges first (under nodes): soft chart-line glow under a solid gold
@@ -940,7 +1222,30 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
         double dirx = 0.0, diry = 0.0;
         bool horiz_first = false;
-        if (horizontal) {
+        // Snake turns (band-to-band in horizontal diagrams): source
+        // and target share a column centre (tx == fx) in different
+        // bands. The generic s=+1 default exits the wrong rim on
+        // left-side turns, sending the arrow across the inter-node
+        // gap with a backwards head over the next edge (owner
+        // review). Route turns down the side margin instead: exit
+        // facing the margin, travel in the gutter, enter the target
+        // from the margin side heading back toward the centre.
+        bool is_turn = false;
+        double turn_x = 0.0;
+        double turn_side = 0.0;
+        if (horizontal && std::abs(tx - fx) < 0.5 && std::abs(ty - fy) > 0.5) {
+            is_turn = true;
+            turn_side = fx < width / 2.0 ? -1.0 : 1.0;
+            x1 = fx + turn_side * src_w;
+            y1 = fy;
+            dirx = -turn_side;
+            x2 = tx - dirx * dst_w;
+            y2 = ty;
+            const double turn_span = std::max(src_w, dst_w) + 20.0;
+            turn_x = std::clamp(fx + turn_side * turn_span, 14.0,
+                                width - 14.0);
+            horiz_first = true;
+        } else if (horizontal) {
             const double s = tx >= fx ? 1.0 : -1.0;
             x1 = fx + s * src_w;
             y1 = fy;
@@ -958,18 +1263,39 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         }
         // Keep a forward segment even when two layers are tightly packed;
         // otherwise the elbow can double back through the source node.
-        if (horiz_first) {
+        // Turns skip this entirely: their endpoints are already sane,
+        // and the diry==0 else-branch would clamp y2 to y1-12,
+        // collapsing the gutter drop into an upward hook at the source.
+        if (!is_turn && horiz_first) {
             if (dirx > 0.0) {
                 x2 = std::max(x2, x1 + 12.0);
             } else {
                 x2 = std::min(x2, x1 - 12.0);
             }
-        } else if (diry > 0.0) {
+        } else if (!is_turn && diry > 0.0) {
             y2 = std::max(y2, y1 + 12.0);
-        } else {
+        } else if (!is_turn) {
             y2 = std::min(y2, y1 - 12.0);
         }
-        path_to(x1, y1, x2, y2, horiz_first);
+        if (is_turn) {
+            // Rounded gutter path: out to the margin, down, back in.
+            const double seg_x1 = std::abs(turn_x - x1);
+            const double seg_y = std::abs(y2 - y1);
+            const double seg_x2 = std::abs(x2 - turn_x);
+            const double r =
+                std::min({10.0, seg_x1 / 2.0, seg_y / 2.0, seg_x2 / 2.0});
+            const double sy = y2 >= y1 ? 1.0 : -1.0;
+            cairo_move_to(cr, x1, y1);
+            cairo_line_to(cr, turn_x - turn_side * r, y1);
+            cairo_curve_to(cr, turn_x, y1, turn_x, y1 + sy * r, turn_x,
+                           y1 + sy * r);
+            cairo_line_to(cr, turn_x, y2 - sy * r);
+            cairo_curve_to(cr, turn_x, y2, turn_x + dirx * r, y2,
+                           turn_x + dirx * r, y2);
+            cairo_line_to(cr, x2, y2);
+        } else {
+            path_to(x1, y1, x2, y2, horiz_first);
+        }
         cairo_set_line_width(cr, 3.0);
         cairo_pattern_t* flow = cairo_pattern_create_linear(x1, y1, x2, y2);
         cairo_pattern_add_color_stop_rgba(flow, 0.0, kGold[0], kGold[1],
@@ -980,8 +1306,8 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         cairo_stroke(cr);
         cairo_pattern_destroy(flow);
 
-        const double ah = 11.0;
-        const double aw = 6.5;
+        const double ah = 12.5;
+        const double aw = 7.5;
         const double px = -diry;
         const double py = dirx;
         cairo_move_to(cr, x2 + dirx * 1.5, y2 + diry * 1.5);
@@ -1000,7 +1326,22 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
             double lx = 0.0, ly = 0.0;
             bool centered = false;
             if (horiz_first) {
-                if (std::abs(y2 - y1) > 4.0) {
+                if (is_turn) {
+                    // Beside the gutter line, clear of both nodes.
+                    cairo_select_font_face(cr, "Google Sans Flex",
+                                           CAIRO_FONT_SLANT_NORMAL,
+                                           CAIRO_FONT_WEIGHT_BOLD);
+                    cairo_set_font_size(cr, 12.0);
+                    cairo_text_extents_t te{};
+                    cairo_text_extents(cr, edge.label.c_str(), &te);
+                    cairo_select_font_face(cr, "Google Sans Flex",
+                                           CAIRO_FONT_SLANT_NORMAL,
+                                           CAIRO_FONT_WEIGHT_NORMAL);
+                    cairo_set_font_size(cr, 15.0);
+                    lx = turn_side < 0.0 ? turn_x + 8.0
+                                          : turn_x - 8.0 - te.width;
+                    ly = (y1 + y2) / 2.0 + 4.0;
+                } else if (std::abs(y2 - y1) > 4.0) {
                     lx = (x1 + x2) / 2.0 + dirx * 14.0;
                     ly = (y1 + y2) / 2.0 - 4.0;
                 } else {
@@ -1027,8 +1368,9 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     }
 
     // Prototype E: layered gold glass nodes, role-based silhouettes and a
-    // two-line label. The icon badge stays a temporary letter medallion —
-    // the real icon/SVG pass is a separate session.
+    // two-line label. The badge glyph is fixed by structural role
+    // (panel_node_icon); the letter medallion is only the missing-asset
+    // fallback.
     for (const PanelNode& node : diagram.nodes) {
         if (center.count(node.id) == 0) {
             continue; // beyond the fit floor — counted in the caption
@@ -1094,93 +1436,129 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
         if (decision) {
             const double cx = bx + bw / 2.0;
             const double cy = by + bh / 2.0;
+            // Stack inside the taper: small badge near the top vertex,
+            // label across the wide centre, subtitle below where the
+            // diamond narrows again (hence its tighter fit width).
+            const std::string shown_label =
+                fit_text(node.label, bw * 0.78, 15.0);
             cairo_text_extents_t dext{};
-            fit_text(node.label, bw - 30.0, 15.0);
-            cairo_text_extents(cr, node.label.c_str(), &dext);
+            cairo_text_extents(cr, shown_label.c_str(), &dext);
             cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.92);
             cairo_new_path(cr);
-            cairo_arc(cr, cx, cy - 20.0, 12.0, 0.0, kTau);
+            cairo_arc(cr, cx, cy - 30.0, 11.5, 0.0, kTau);
             cairo_fill(cr);
-            cairo_set_line_width(cr, 1.0);
-            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30);
-            cairo_new_path(cr);
-            cairo_arc(cr, cx, cy - 20.0, 10.4, 0.0, kTau);
-            cairo_stroke(cr);
-            cairo_set_font_size(cr, 11.0);
-            cairo_set_source_rgba(cr, 0.13, 0.10, 0.04, 1.0);
-            cairo_text_extents_t qext{};
-            cairo_text_extents(cr, "?", &qext);
-            cairo_move_to(cr, cx - qext.width / 2.0 - qext.x_bearing,
-                          cy - 20.0 - qext.height / 2.0 - qext.y_bearing);
-            cairo_show_text(cr, "?");
-            fit_text(node.label, bw - 30.0, 15.0);
+            cairo_surface_t* glyph =
+                panel_icon_surface(panel_node_icon(decision), 18, "#241a08");
+            if (glyph != nullptr) {
+                cairo_set_source_surface(cr, glyph, cx - 9.0, cy - 39.0);
+                cairo_paint(cr);
+            } else {
+                cairo_set_font_size(cr, 11.0);
+                cairo_set_source_rgba(cr, 0.13, 0.10, 0.04, 1.0);
+                cairo_text_extents_t qext{};
+                cairo_text_extents(cr, "?", &qext);
+                cairo_move_to(cr, cx - qext.width / 2.0 - qext.x_bearing,
+                              cy - 30.0 - qext.height / 2.0 - qext.y_bearing);
+                cairo_show_text(cr, "?");
+            }
+            const std::string shown_label2 =
+                fit_text(node.label, bw * 0.78, 15.0);
+            cairo_text_extents(cr, shown_label2.c_str(), &dext);
             cairo_set_source_rgba(cr, kInk[0], kInk[1], kInk[2], 1.0);
             cairo_move_to(cr, cx - dext.width / 2.0 - dext.x_bearing,
-                          cy + 4.0 - dext.height / 2.0 - dext.y_bearing);
-            cairo_show_text(cr, node.label.c_str());
+                          cy + 8.0 - dext.height / 2.0 - dext.y_bearing);
+            cairo_show_text(cr, shown_label2.c_str());
             if (!node.subtitle.empty()) {
                 cairo_select_font_face(cr, "Google Sans Flex",
                                        CAIRO_FONT_SLANT_NORMAL,
                                        CAIRO_FONT_WEIGHT_NORMAL);
-                fit_text(node.subtitle, bw - 30.0, 11.5);
+                const std::string shown_sub =
+                    fit_text(node.subtitle, bw * 0.58, 11.5);
                 cairo_text_extents_t sext{};
-                cairo_text_extents(cr, node.subtitle.c_str(), &sext);
+                cairo_text_extents(cr, shown_sub.c_str(), &sext);
                 cairo_set_source_rgba(cr, 0.74, 0.70, 0.63, 1.0);
                 cairo_move_to(cr, cx - sext.width / 2.0 - sext.x_bearing,
-                              cy + 19.0 - sext.height / 2.0 - sext.y_bearing);
-                cairo_show_text(cr, node.subtitle.c_str());
+                              cy + 26.0 - sext.height / 2.0 - sext.y_bearing);
+                cairo_show_text(cr, shown_sub.c_str());
             }
         } else {
-            const double badge_cx = bx + 34.0;
-            const double badge_cy = by + bh / 2.0;
-            cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.92);
-            cairo_new_path(cr);
-            cairo_arc(cr, badge_cx, badge_cy, 16.0, 0.0, kTau);
-            cairo_fill(cr);
-            cairo_set_line_width(cr, 1.0);
-            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.32);
-            cairo_new_path(cr);
-            cairo_arc(cr, badge_cx, badge_cy, 13.8, 0.0, kTau);
-            cairo_stroke(cr);
-            std::string initial = "?";
-            if (!node.label.empty()) {
-                unsigned char c = static_cast<unsigned char>(node.label[0]);
-                if (c >= 'a' && c <= 'z') {
-                    c = static_cast<unsigned char>(c - 'a' + 'A');
-                }
-                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-                    initial = std::string(1, static_cast<char>(c));
-                }
-            }
-            cairo_set_font_size(cr, 12.5);
-            cairo_text_extents_t iext{};
-            cairo_text_extents(cr, initial.c_str(), &iext);
-            cairo_set_source_rgba(cr, 0.13, 0.10, 0.04, 1.0);
-            cairo_move_to(cr, badge_cx - iext.width / 2.0 - iext.x_bearing,
-                          badge_cy - iext.height / 2.0 - iext.y_bearing);
-            cairo_show_text(cr, initial.c_str());
-
-            fit_text(node.label, bw - 68.0, 15.0);
+            // Centre the icon+text group as one unit. The old fixed
+            // left badge (bx+34) with text at bx+60 left a long empty
+            // tail after short labels and crowded long ones; now the
+            // group is centred and padding falls equally on both sides.
+            const double text_avail = std::max(40.0, bw - 76.0);
+            std::string shown_label = fit_text(node.label, text_avail, 15.0);
             cairo_text_extents_t ext{};
-            cairo_text_extents(cr, node.label.c_str(), &ext);
-            cairo_set_source_rgba(cr, kInk[0], kInk[1], kInk[2], 1.0);
-            cairo_move_to(cr, bx + 60.0 - ext.x_bearing,
-                          by + bh / 2.0 - 5.0 - ext.height / 2.0 - ext.y_bearing);
-            cairo_show_text(cr, node.label.c_str());
+            cairo_text_extents(cr, shown_label.c_str(), &ext);
+            cairo_text_extents_t sext{};
+            std::string shown_sub;
             if (!node.subtitle.empty()) {
                 cairo_select_font_face(cr, "Google Sans Flex",
                                        CAIRO_FONT_SLANT_NORMAL,
                                        CAIRO_FONT_WEIGHT_NORMAL);
-                fit_text(node.subtitle, bw - 68.0, 11.5);
-                cairo_text_extents_t sext{};
-                cairo_text_extents(cr, node.subtitle.c_str(), &sext);
+                shown_sub = fit_text(node.subtitle, text_avail, 11.5);
+                cairo_text_extents(cr, shown_sub.c_str(), &sext);
+                cairo_select_font_face(cr, "Google Sans Flex",
+                                       CAIRO_FONT_SLANT_NORMAL,
+                                       CAIRO_FONT_WEIGHT_BOLD);
+                cairo_set_font_size(cr, 15.0);
+                shown_label = fit_text(node.label, text_avail, 15.0);
+                cairo_text_extents(cr, shown_label.c_str(), &ext);
+            }
+            const double text_w = std::max(ext.width, sext.width);
+            const double group_w = 28.0 + 12.0 + text_w;
+            const double start_x = bx + std::max(0.0, (bw - group_w) / 2.0);
+            const double badge_cx = start_x + 14.0;
+            const double badge_cy = by + bh / 2.0;
+            const double text_x = start_x + 40.0;
+            cairo_set_source_rgba(cr, kGold[0], kGold[1], kGold[2], 0.92);
+            cairo_new_path(cr);
+            cairo_arc(cr, badge_cx, badge_cy, 14.0, 0.0, kTau);
+            cairo_fill(cr);
+            cairo_surface_t* glyph =
+                panel_icon_surface(panel_node_icon(decision), 20, "#241a08");
+            if (glyph != nullptr) {
+                cairo_set_source_surface(cr, glyph, badge_cx - 10.0,
+                                         badge_cy - 10.0);
+                cairo_paint(cr);
+            } else {
+                std::string initial = "?";
+                if (!node.label.empty()) {
+                    unsigned char c = static_cast<unsigned char>(node.label[0]);
+                    if (c >= 'a' && c <= 'z') {
+                        c = static_cast<unsigned char>(c - 'a' + 'A');
+                    }
+                    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                        initial = std::string(1, static_cast<char>(c));
+                    }
+                }
+                cairo_set_font_size(cr, 12.0);
+                cairo_text_extents_t iext{};
+                cairo_text_extents(cr, initial.c_str(), &iext);
+                cairo_set_source_rgba(cr, 0.13, 0.10, 0.04, 1.0);
+                cairo_move_to(cr, badge_cx - iext.width / 2.0 - iext.x_bearing,
+                              badge_cy - iext.height / 2.0 - iext.y_bearing);
+                cairo_show_text(cr, initial.c_str());
+            }
+
+            const double label_cy =
+                node.subtitle.empty() ? badge_cy : badge_cy - 8.0;
+            cairo_set_source_rgba(cr, kInk[0], kInk[1], kInk[2], 1.0);
+            cairo_move_to(cr, text_x - ext.x_bearing,
+                          label_cy - ext.height / 2.0 - ext.y_bearing);
+            cairo_show_text(cr, shown_label.c_str());
+            if (!node.subtitle.empty()) {
+                cairo_select_font_face(cr, "Google Sans Flex",
+                                       CAIRO_FONT_SLANT_NORMAL,
+                                       CAIRO_FONT_WEIGHT_NORMAL);
+                shown_sub = fit_text(node.subtitle, text_avail, 11.5);
                 cairo_set_source_rgba(cr, is_terminal ? 0.92 : 0.74,
                                       is_terminal ? 0.87 : 0.70,
                                       is_terminal ? 0.78 : 0.63, 1.0);
-                cairo_move_to(cr, bx + 60.0 - sext.x_bearing,
-                              by + bh / 2.0 + 16.0 - sext.height / 2.0 -
+                cairo_move_to(cr, text_x - sext.x_bearing,
+                              badge_cy + 14.0 - sext.height / 2.0 -
                                   sext.y_bearing);
-                cairo_show_text(cr, node.subtitle.c_str());
+                cairo_show_text(cr, shown_sub.c_str());
             }
         }
         cairo_select_font_face(cr, "Google Sans Flex", CAIRO_FONT_SLANT_NORMAL,
@@ -1194,7 +1572,12 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     for (const auto& label : edge_labels) {
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, label.text.c_str(), &ext);
-        const double x = label.centered ? label.x - ext.width / 2.0 : label.x;
+        double x = label.centered ? label.x - ext.width / 2.0 : label.x;
+        // Keep the label inside the plate: band-turn labels sit at
+        // the canvas edge and were clipped mid-word under density.
+        if (ext.width <= width - 12.0) {
+            x = std::clamp(x, 6.0, width - 6.0 - ext.width);
+        }
         cairo_set_source_rgba(cr, 0.04, 0.04, 0.06, 0.95);
         const double halo[4][2] = {{-1.0, 0.0}, {1.0, 0.0},
                                    {0.0, -1.0}, {0.0, 1.0}};
@@ -1798,19 +2181,20 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
                                 std::max(320, frame_w - 16), 360);
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(picture));
     if (!image.alt.empty()) {
-        gchar* escaped = g_markup_escape_text(image.alt.c_str(), -1);
-        const std::string markup =
-            std::string("<span foreground=\"#ffd66b\">◆</span>  ") +
-            (escaped != nullptr ? escaped : "");
-        g_free(escaped);
-        auto* caption = gtk_label_new(nullptr);
-        gtk_label_set_markup(GTK_LABEL(caption), markup.c_str());
+        auto* caption_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+        gtk_widget_set_halign(caption_row, GTK_ALIGN_CENTER);
+        auto icon = panel_element_icon_widget(PanelBlockKind::Image, 13);
+        if (icon.has_value()) {
+            gtk_widget_set_valign(icon->widget(), GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(caption_row), icon->widget());
+        }
+        auto* caption = gtk_label_new(image.alt.c_str());
         gtk_widget_add_css_class(caption,
                                  "realmheart-companion-panel-image-caption");
-        gtk_widget_set_halign(caption, GTK_ALIGN_CENTER);
         gtk_label_set_wrap(GTK_LABEL(caption), TRUE);
         gtk_label_set_max_width_chars(GTK_LABEL(caption), 72);
-        gtk_box_append(GTK_BOX(box), caption);
+        gtk_box_append(GTK_BOX(caption_row), caption);
+        gtk_box_append(GTK_BOX(box), caption_row);
     }
     if (!loaded) {
         gtk_widget_set_visible(GTK_WIDGET(picture), FALSE);
@@ -1887,14 +2271,72 @@ GtkWidget* CompanionPanel::make_card_solo_row(const PanelBlock& block) {
 }
 
 GtkWidget* CompanionPanel::make_code_widget(const PanelBlock& block) {
-    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    // Icon inline with the first code line (top-aligned), not on its
+    // own row: a lone glyph above the text read as a stray mark and
+    // cost a full line of height.
+    auto* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_add_css_class(box, "realmheart-companion-panel-code");
+    auto icon = panel_element_icon_widget(PanelBlockKind::CodeBlock, 15);
+    if (icon.has_value()) {
+        gtk_widget_set_valign(icon->widget(), GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(box), icon->widget());
+    }
     auto* label = gtk_label_new(block.code.c_str());
     gtk_widget_add_css_class(label, "realmheart-companion-panel-code-text");
     gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+    gtk_widget_set_hexpand(label, TRUE);
     gtk_box_append(GTK_BOX(box), label);
+    // Tiny icon-only copy button, top-right of the block (owner
+    // review): copies the verbatim code text to the clipboard and
+    // swaps to a checkmark as the only feedback. The code block is
+    // immutable per render, so the checkmark staying is honest.
+    auto* copy_button = gtk_button_new();
+    gtk_widget_add_css_class(copy_button,
+                             "realmheart-companion-panel-code-copy");
+    gtk_widget_set_valign(copy_button, GTK_ALIGN_START);
+    gtk_widget_set_tooltip_text(copy_button, "Copy");
+    auto* copy_icon =
+        new realmheart::ui::bar::widgets::ThemedSvgIcon(
+            "Realmheart-Icons/companion-copy.svg", 13);
+    gtk_button_set_child(GTK_BUTTON(copy_button), copy_icon->widget());
+    g_object_set_data_full(
+        G_OBJECT(copy_button), "realmheart-panel-code-copy-icon", copy_icon,
+        +[](gpointer value) {
+            delete static_cast<realmheart::ui::bar::widgets::ThemedSvgIcon*>(
+                value);
+        });
+    auto* code_text = new std::string(block.code);
+    g_object_set_data_full(
+        G_OBJECT(copy_button), "realmheart-panel-code-text", code_text,
+        +[](gpointer value) {
+            delete static_cast<std::string*>(value);
+        });
+    g_signal_connect(
+        copy_button, "clicked",
+        G_CALLBACK(+[](GtkButton* button, gpointer /*data*/) {
+            const auto* text = static_cast<const std::string*>(
+                g_object_get_data(G_OBJECT(button),
+                                  "realmheart-panel-code-text"));
+            auto* icon =
+                static_cast<realmheart::ui::bar::widgets::ThemedSvgIcon*>(
+                    g_object_get_data(G_OBJECT(button),
+                                      "realmheart-panel-code-copy-icon"));
+            GdkDisplay* display = gdk_display_get_default();
+            if (display != nullptr && text != nullptr) {
+                GdkClipboard* clipboard = gdk_display_get_clipboard(display);
+                if (clipboard != nullptr) {
+                    gdk_clipboard_set_text(clipboard, text->c_str());
+                }
+            }
+            if (icon != nullptr) {
+                icon->set_icon("Realmheart-Icons/checkmark.svg");
+            }
+            gtk_widget_set_tooltip_text(GTK_WIDGET(button), "Copied");
+        }),
+        nullptr);
+    gtk_box_append(GTK_BOX(box), copy_button);
     gtk_widget_set_hexpand(box, TRUE);
     gtk_widget_set_size_request(box, std::max(280, panel_w_ - 92), -1);
     width_rows_.push_back(TrackedRow{box, {}, false, nullptr, nullptr});
@@ -1906,11 +2348,14 @@ GtkWidget* CompanionPanel::make_card_widget(
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(box, "realmheart-companion-panel-card");
     if (!block.card_title.empty()) {
-        auto* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        auto* mark = gtk_label_new("\u25c6");
-        gtk_widget_add_css_class(mark, "realmheart-companion-panel-card-mark");
-        gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
-        gtk_box_append(GTK_BOX(head), mark);
+        auto* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
+        // Fixed card-element icon (panel_element_icon): the card title
+        // is arbitrary data and must not select the glyph.
+        auto mark = panel_element_icon_widget(PanelBlockKind::Card, 16);
+        if (mark.has_value()) {
+            gtk_widget_set_valign(mark->widget(), GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(head), mark->widget());
+        }
         auto* title = gtk_label_new(nullptr);
         gtk_label_set_markup(
             GTK_LABEL(title),
@@ -1956,6 +2401,9 @@ GtkWidget* CompanionPanel::make_card_widget(
 }
 
 GtkWidget* CompanionPanel::make_table_widget(const PanelBlock& block) {
+    // No lone icon row above the grid: a table carries no title text,
+    // so a single small glyph floating over the header cell read as a
+    // stray mark (owner review). The header row speaks for itself.
     auto* grid = gtk_grid_new();
     // 3px seams: cells read as joined blocks over the container tint.
     gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
@@ -2064,6 +2512,12 @@ GtkWidget* CompanionPanel::make_chart_widget(const PanelBlock& block) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_hexpand(box, TRUE);
     if (!block.chart.title.empty()) {
+        auto* title_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        auto icon = panel_element_icon_widget(PanelBlockKind::Chart, 17);
+        if (icon.has_value()) {
+            gtk_widget_set_valign(icon->widget(), GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(title_row), icon->widget());
+        }
         auto* title = gtk_label_new(nullptr);
         gtk_label_set_markup(
             GTK_LABEL(title),
@@ -2071,7 +2525,8 @@ GtkWidget* CompanionPanel::make_chart_widget(const PanelBlock& block) {
                 .c_str());
         gtk_widget_add_css_class(title, "realmheart-companion-panel-title");
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-        gtk_box_append(GTK_BOX(box), title);
+        gtk_box_append(GTK_BOX(title_row), title);
+        gtk_box_append(GTK_BOX(box), title_row);
     }
     auto* area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
@@ -2094,6 +2549,12 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_hexpand(box, TRUE);
     if (!block.diagram.title.empty()) {
+        auto* title_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        auto icon = panel_element_icon_widget(PanelBlockKind::Diagram, 17);
+        if (icon.has_value()) {
+            gtk_widget_set_valign(icon->widget(), GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(title_row), icon->widget());
+        }
         auto* title = gtk_label_new(nullptr);
         gtk_label_set_markup(
             GTK_LABEL(title),
@@ -2101,7 +2562,8 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
                 .c_str());
         gtk_widget_add_css_class(title, "realmheart-companion-panel-title");
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-        gtk_box_append(GTK_BOX(box), title);
+        gtk_box_append(GTK_BOX(title_row), title);
+        gtk_box_append(GTK_BOX(box), title_row);
     }
     const PanelDiagramLayout layout = panel_diagram_layers(block.diagram);
     const bool horizontal =
@@ -2112,10 +2574,14 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
     const int width_req =
         horizontal ? std::min(std::clamp(layout.layer_count * 190 + 48, 320, 2400),
                               avail_w)
-                   : std::min(320, avail_w);
-    // Vertical diagrams scroll inside the fixed panel, so allow their full
-    // requested height; horizontal bands stay capped to the viewport.
-    const int height_limit = horizontal ? std::max(180, panel_h_ - 60) : 1800;
+                   : avail_w;
+    // Diagrams scroll inside the fixed panel, so allow their full
+    // requested height in both directions: the plate height scales
+    // with the node count (owner review — capping horizontal bands
+    // to the viewport squashed long chains together instead of
+    // letting them grow and scroll like vertical ones). The height
+    // request itself clamps to its own maxima.
+    const int height_limit = 4000;
     const int height_req =
         std::min(diagram_height_for_width(block, width_req), height_limit);
     auto* area = gtk_drawing_area_new();
@@ -2126,7 +2592,9 @@ GtkWidget* CompanionPanel::make_diagram_widget(const PanelBlock& block) {
                            +[](gpointer value) { delete static_cast<PanelBlock*>(value); });
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw_diagram_block, owned, nullptr);
     gtk_box_append(GTK_BOX(box), area);
-    gtk_widget_set_size_request(box, avail_w, height_req + 28);
+    gtk_widget_set_size_request(
+        box, avail_w,
+        height_req + (block.diagram.title.empty() ? 0 : 28));
     width_rows_.push_back(
         TrackedRow{box, {}, false, nullptr, nullptr, false, area, owned});
     return box;
@@ -2189,9 +2657,10 @@ void CompanionPanel::render(const PanelDocument& document) {
     GtkTextTag* body_tag = ensure_tag(tag_table_, "panel-body");
     tag_double(body_tag, "line-height", 1.5);
     tag_int(body_tag, "indent", 0);
-    // Cap the reading measure (~680px inside the 860px text view) so
-    // paragraphs don't run edge-to-edge; images/tables keep full width.
-    tag_int(body_tag, "right-margin", 180);
+    // No right-margin cap (owner review): body text runs the full
+    // text-view width like headings already did. The old 180px cap
+    // wrapped lines early and left dead space at the right edge,
+    // inconsistent with every other text element in the panel.
     tag_int(body_tag, "pixels-below-lines", 4);
     tag_int(h1, "weight", PANGO_WEIGHT_BOLD);
     GtkTextTag* h2 = ensure_tag(tag_table_, "panel-h2");
@@ -2780,13 +3249,15 @@ void CompanionPanel::apply_panel_geometry_now() {
                 tracked.diagram_data != nullptr) {
                 const auto& ddir = tracked.diagram_data->diagram.direction;
                 const bool dhorizontal = ddir == "LR" || ddir == "RL";
-                const int dh_limit =
-                    dhorizontal ? std::max(180, panel_h_ - 120) : 1800;
+                (void)dhorizontal;
+                const int dh_limit = 4000;
                 const int dh = std::min(
                     diagram_height_for_width(*tracked.diagram_data, row_width),
                     dh_limit);
                 gtk_widget_set_size_request(tracked.diagram_area, row_width, dh);
-                gtk_widget_set_size_request(tracked.row, row_width, dh + 28);
+                gtk_widget_set_size_request(
+                    tracked.row, row_width,
+                    dh + (tracked.diagram_data->diagram.title.empty() ? 0 : 28));
             }
             const auto& cards = tracked.cards;
             if (tracked.solo) {

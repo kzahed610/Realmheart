@@ -68,6 +68,8 @@ public:
     void toggle_demo_panel();
     void show_demo_panel();
     void show_realworld_panel();
+    void show_stress_panel();
+    void show_flowtest_panel();
     void present_demo_inbox_card();
 
 private:

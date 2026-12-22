@@ -2473,6 +2473,14 @@ void CompanionController::show_demo_panel() {
     // Dev-only full-element demo: REALMHEART_COMPANION_REALWORLD=1 with the
     // isolated demo panel renders a realistic daily brief through the same
     // JSON document path the plugin uses.
+    if (g_strcmp0(g_getenv("REALMHEART_COMPANION_FLOWTEST_PANEL"), "1") == 0) {
+        show_flowtest_panel();
+        return;
+    }
+    if (g_strcmp0(g_getenv("REALMHEART_COMPANION_STRESS_PANEL"), "1") == 0) {
+        show_stress_panel();
+        return;
+    }
     if (g_strcmp0(g_getenv("REALMHEART_COMPANION_REALWORLD"), "1") == 0) {
         show_realworld_panel();
         return;
@@ -2572,7 +2580,7 @@ Remote images, scripts, and event handlers never reach this surface.
         gate.kind = services::companion::PanelBlockKind::Diagram;
         gate.diagram.title = "Proactivity gate";
         gate.diagram.direction = "TD";
-        gate.diagram.nodes = {{"ev", "Event", "triggered by Hermes"},
+        gate.diagram.nodes = {{"ev", "Event", "Hermes trigger"},
                               {"rules", "Rules gate", "envelope filter"},
                               {"dec", "Decider", "tier decision"},
                               {"card", "Inbox card", "queued for later"},
@@ -2636,7 +2644,7 @@ void CompanionController::show_realworld_panel() {
     {"kind":"heading","level":2,"text":"Proactivity gate"},
     {"kind":"diagram","title":"Proactivity gate","direction":"TD",
      "nodes":[
-       {"id":"ev","label":"Event","subtitle":"triggered by Hermes"},
+       {"id":"ev","label":"Event","subtitle":"Hermes trigger"},
        {"id":"rules","label":"Rules gate","subtitle":"envelope filter"},
        {"id":"dec","label":"Decider","subtitle":"tier decision"},
        {"id":"card","label":"Inbox card","subtitle":"queued for later"},
@@ -2674,6 +2682,477 @@ void CompanionController::show_realworld_panel() {
         return;
     }
     show_panel_document(std::move(*document), "Daily brief · Sunday 20 Dec");
+}
+
+void CompanionController::show_stress_panel() {
+    // Dev-only dense-content stress demo (owner review): every panel
+    // element stuffed with far more content than usual, then a short
+    // sparse section. The text is deliberately nonsense — the point
+    // is renderer behaviour under load: wrapping, card graduation,
+    // table cells, chart legends, diagram bands/fit-shrink, mermaid
+    // parsing, code overflow, image states. Built programmatically
+    // (bypasses the JSON parser caps; the renderer must cope).
+    using services::companion::PanelBlock;
+    using services::companion::PanelBlockKind;
+    using services::companion::PanelChartSeries;
+    using services::companion::PanelDiagram;
+    using services::companion::PanelDocument;
+    using services::companion::PanelEdge;
+    using services::companion::PanelNode;
+    using services::companion::PanelRun;
+
+    PanelDocument doc;
+    doc.title = "Stress panel — dense content";
+
+    const auto run = [](std::string text) {
+        PanelRun r;
+        r.text = std::move(text);
+        return r;
+    };
+    const auto heading = [&](int level, const std::string& text) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Heading;
+        block.level = level;
+        block.runs.push_back(run(text));
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto paragraph = [&](const std::string& text) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Paragraph;
+        block.runs.push_back(run(text));
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto hr = [&]() {
+        PanelBlock block;
+        block.kind = PanelBlockKind::HorizontalRule;
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto code = [&](const std::string& text) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::CodeBlock;
+        block.code = text;
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto list = [&](bool ordered, const std::vector<std::string>& items) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::List;
+        block.ordered = ordered;
+        for (const std::string& item : items) {
+            block.items.push_back({run(item)});
+        }
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto card = [&](const std::string& title, const std::string& body) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Card;
+        block.card_title = title;
+        if (!body.empty()) {
+            block.runs.push_back(run(body));
+        }
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto table = [&](bool has_header,
+                           std::vector<std::vector<std::string>> cells) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Table;
+        block.has_header = has_header;
+        for (auto& row : cells) {
+            // rows -> cells -> runs: one PanelRun per cell text.
+            std::vector<std::vector<PanelRun>> row_runs;
+            for (auto& cell : row) {
+                row_runs.push_back({run(std::move(cell))});
+            }
+            block.rows.push_back(std::move(row_runs));
+        }
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto chart = [&](const std::string& type, const std::string& title,
+                           std::vector<std::string> categories,
+                           std::vector<PanelChartSeries> series) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Chart;
+        block.chart.chart_type = type;
+        block.chart.title = title;
+        block.chart.categories = std::move(categories);
+        block.chart.series = std::move(series);
+        doc.blocks.push_back(std::move(block));
+    };
+    const auto diagram = [&](const std::string& title, const std::string& dir,
+                             std::vector<PanelNode> nodes,
+                             std::vector<PanelEdge> edges) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Diagram;
+        block.diagram.title = title;
+        block.diagram.direction = dir;
+        block.diagram.nodes = std::move(nodes);
+        block.diagram.edges = std::move(edges);
+        doc.blocks.push_back(std::move(block));
+    };
+
+    heading(1, "Stress title — dense content everywhere");
+    {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Paragraph;
+        const std::string sentence =
+            "The quick brown fox jumps over the lazy dog repeatedly ";
+        for (int i = 0; i < 6; ++i) {
+            block.runs.push_back(run(sentence));
+        }
+        PanelRun bold;
+        bold.text = " and a bold stretch that keeps going ";
+        bold.bold = true;
+        block.runs.push_back(bold);
+        PanelRun italic;
+        italic.text = "plus an italic stretch ";
+        italic.italic = true;
+        block.runs.push_back(italic);
+        PanelRun mono;
+        mono.text = "inline_code()";
+        mono.code = true;
+        block.runs.push_back(mono);
+        PanelRun link;
+        link.text = " and a link that opens externally ";
+        link.link_url = "https://example.com/stress";
+        block.runs.push_back(link);
+        for (int i = 0; i < 4; ++i) {
+            block.runs.push_back(run(sentence));
+        }
+        doc.blocks.push_back(std::move(block));
+    }
+    heading(2, "Wrapping extremes");
+    paragraph("Before the monster token there is ordinary text that "
+              "fills lines normally, then the token itself: " +
+              std::string(110, 'x') +
+              " and ordinary text resumes after it as if nothing "
+              "happened, filling the remaining lines of the paragraph.");
+    heading(3, "A short third-level heading");
+    paragraph("Short.");
+    hr();
+
+    // Cards: varied titles/bodies incl. empty body and graduation bait.
+    card("Alpha", "One line.");
+    card("Beta title with quite a lot of words in it so it has to wrap "
+                   "inside the card head area",
+         "Beta body keeps going with several sentences so this card grows "
+         "taller than its neighbours in the row and the graduation and "
+         "baseline behaviour can be judged properly at this width.");
+    card("Gamma", "");
+    card("Delta", "First line\nSecond line\nThird line\nFourth line");
+    for (int i = 5; i <= 9; ++i) {
+        std::string body;
+        for (int j = 0; j < i; ++j) {
+            body += "Sentence number " + std::to_string(j + 1) + " walks in. ";
+        }
+        card("Generated card " + std::to_string(i), body);
+    }
+    hr();
+
+    // Dense table: 6 columns x 13 rows, numeric column, long cell, gap.
+    {
+        std::vector<std::vector<std::string>> cells = {
+            {"Item", "Category", "Count", "Score", "State", "Notes"}};
+        for (int i = 1; i <= 12; ++i) {
+            cells.push_back({"Row item number " + std::to_string(i),
+                             "cat-" + std::to_string(i % 3),
+                             std::to_string(i * 137),
+                             std::to_string((i * 29) % 100) + ".5",
+                             i % 4 == 0 ? "done" : (i % 4 == 1 ? "now" : "queued"),
+                             i == 4 ? "A very long cell that must wrap across "
+                                      "multiple lines inside its narrow column "
+                                      "without pushing the grid wider."
+                                    : (i == 7 ? "" : "note " +
+                                                          std::to_string(i))});
+        }
+        table(true, std::move(cells));
+    }
+    // Key/value table: 2 columns, no header, 8 rows.
+    {
+        std::vector<std::vector<std::string>> cells;
+        for (int i = 1; i <= 8; ++i) {
+            cells.push_back({"Key number " + std::to_string(i),
+                             "Value text for key " + std::to_string(i) +
+                                 " that may wrap onto a second line if the "
+                                 "column proves narrow at this panel width"});
+        }
+        table(false, std::move(cells));
+    }
+    hr();
+
+    {
+        std::vector<std::string> items;
+        for (int i = 1; i <= 10; ++i) {
+            items.push_back(i % 3 == 0
+                                ? "Unordered item " + std::to_string(i) +
+                                      " with a great deal of extra text "
+                                      "appended so that this single list item "
+                                      "wraps across at least two full lines "
+                                      "of the panel text view."
+                                : "Unordered item " + std::to_string(i));
+        }
+        list(false, items);
+        std::vector<std::string> ordered;
+        for (int i = 1; i <= 8; ++i) {
+            ordered.push_back("Ordered step " + std::to_string(i));
+        }
+        list(true, ordered);
+    }
+
+    {
+        std::vector<std::string> cats;
+        std::vector<double> a;
+        std::vector<double> b;
+        std::vector<double> c;
+        for (int i = 0; i < 10; ++i) {
+            cats.push_back("C" + std::to_string(i + 1));
+            a.push_back(1.0 + (i * 7 % 9));
+            b.push_back(0.5 + (i * 3 % 7));
+            c.push_back(2.0 + (i * 11 % 5));
+        }
+        chart("bar", "Dense bar chart — ten categories, three series", cats,
+              {{"alpha series", a}, {"beta series", b}, {"gamma series", c}});
+
+        std::vector<std::string> lcats;
+        std::vector<double> p50;
+        std::vector<double> p95;
+        for (int i = 0; i < 14; ++i) {
+            lcats.push_back(std::to_string(i + 1));
+            p50.push_back(80.0 + (i * 37 % 160));
+            p95.push_back(180.0 + (i * 53 % 220));
+        }
+        chart("line", "Dense line chart — fourteen points", lcats,
+              {{"p50", p50}, {"p95", p95}});
+
+        chart("pie", "Dense donut — eight slices with long legend names",
+              {"heartbeat prime", "escalation path", "reminder queue",
+               "session mining", "boot briefing", "circuit breaker",
+               "agenda writes", "other"},
+              {{"wakes", {40, 25, 15, 9, 5, 3, 2, 1}}});
+    }
+    hr();
+
+    diagram("Dense LR chain — seven nodes, long labels", "LR",
+            {{"n1", "Ingress microphone capture", "raw pcm frames"},
+             {"n2", "Voice activity detection", "energy gate"},
+             {"n3", "Speech to text engine", "sentence batcher"},
+             {"n4", "Gateway session bridge", "pinned home session"},
+             {"n5", "Model reply stream", "token deltas"},
+             {"n6", "Speech synthesis chunker", "synth ahead buffer"},
+             {"n7", "Audio playback sink", "spoken reply out"}},
+            {{"n1", "n2", "raw audio stream"}, {"n2", "n3", "utterance"},
+             {"n3", "n4", "final transcript"}, {"n4", "n5", "prompt submit"},
+             {"n5", "n6", "reply text"}, {"n6", "n7", "audio chunks"}});
+
+    diagram("Dense TD gate — deep chain, three-way diamond", "TD",
+            {{"a", "Event arrives", "from the collector"},
+             {"b", "Rules envelope check", "drop patterns applied"},
+             {"c", "Decider verdict", "tier choice here"},
+             {"d", "Inbox card path", "queued quietly"},
+             {"e", "Approval request path", "waiting on owner"},
+             {"f", "Escalation wake path", "needs attention now"},
+             {"g", "Report recorded", "audit trail closed"}},
+            {{"a", "b", "envelope"}, {"b", "c", "PASS"},
+             {"c", "d", "INBOX"}, {"c", "e", "APPROVAL"},
+             {"c", "f", "ESCALATE"}, {"d", "g", "recorded"},
+             {"e", "g", "recorded"}, {"f", "g", "recorded"}});
+
+    {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Diagram;
+        block.diagram.title = "Mermaid stress";
+        block.diagram = services::companion::parse_mermaid_diagram(
+            "graph TD\n"
+            "A[Start the checks] --> B{All green?}\n"
+            "B -->|yes| C[Proceed to the next rendering stage]\n"
+            "B -->|no| D[Log the failure and stop]\n"
+            "C --> E[Render output]\n"
+            "D --> E");
+        doc.blocks.push_back(std::move(block));
+    }
+    hr();
+
+    {
+        std::string text;
+        for (int i = 1; i <= 24; ++i) {
+            text += "line " + std::string(i < 10 ? "0" : "") +
+                    std::to_string(i) +
+                    ": const stress_value_" + std::to_string(i) +
+                    " = compute_something(input_" + std::to_string(i) +
+                    ", flags);\n";
+        }
+        text += "\n// one deliberately unwrapped monster line follows\n";
+        text += "const monster = \"" + std::string(180, 'y') + "\";\n";
+        text += "\ttab_indented_line();\n";
+        code(text);
+    }
+
+    {
+        auto md = services::companion::parse_panel_markdown(
+            "## Markdown block heading\n\n"
+            "Paragraph with **bold**, *italic*, `code` and a "
+            "[link](https://example.com/md) inside.\n\n"
+            "- first markdown bullet\n"
+            "- second bullet with enough trailing text to wrap onto "
+            "another line inside the panel text view width\n\n"
+            "```\nmunched code fence line\n```\n");
+        for (auto& block : md.blocks) {
+            doc.blocks.push_back(std::move(block));
+        }
+        auto html = services::companion::parse_panel_html(
+            "<h3>HTML block heading</h3>"
+            "<p>A paragraph from the <b>html subset</b> with <i>emphasis</i> "
+            "and enough trailing words to keep the line going for a while.</p>"
+            "<ul><li>html item one</li><li>html item two</li></ul>");
+        for (auto& block : html.blocks) {
+            doc.blocks.push_back(std::move(block));
+        }
+    }
+    hr();
+
+    {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Image;
+        block.image.path = "docs/diagram-prototypes/"
+                           "wallpaper-thumb.jpg";
+        block.image.alt =
+            "Local image with a deliberately long caption that should wrap "
+            "across the caption row under the frame instead of stretching "
+            "the panel or overflowing its mounting.";
+        doc.blocks.push_back(std::move(block));
+        PanelBlock remote;
+        remote.kind = PanelBlockKind::Image;
+        remote.image.remote_url =
+            "https://images.unsplash.com/photo-1500534623283-312aade485b7?w=800&q=80";
+        remote.image.alt = "Remote image, long caption number two, also "
+                           "expected to wrap gracefully under its frame.";
+        doc.blocks.push_back(std::move(remote));
+    }
+    paragraph("End of the dense section. Everything above was deliberately "
+              "overstuffed; the sparse section below is the opposite "
+              "extreme for comparison.");
+
+    // Sparse section: minimal content in every element.
+    heading(2, "Sparse section");
+    paragraph("Tiny.");
+    card("Solo", "");
+    table(true, {{"Only"}});
+    chart("bar", "One bar", {"x"}, {{"only series", {3.0}}});
+    chart("pie", "One slice", {"all"}, {{"everything", {5.0}}});
+    diagram("Two nodes", "LR", {{"a", "A", ""}, {"b", "B", ""}},
+            {{"a", "b", ""}});
+    diagram("Small branch", "TD",
+            {{"a", "A", ""}, {"b", "B", ""}, {"c", "C", ""}},
+            {{"a", "b", ""}, {"a", "c", ""}});
+    code("x");
+    list(false, {"one"});
+
+    show_panel_document(std::move(doc), "Stress panel — dense content");
+}
+
+void CompanionController::show_flowtest_panel() {
+    // Dev-only diagram scaling test (owner review): nothing but
+    // diagrams, 15 nodes each — a TD flowchart with diamonds and
+    // merges, a long LR snake (the height-scaling case), and a
+    // 15-node mermaid flowchart. The point is purely whether plate
+    // height and node spacing scale with node count without
+    // jostling nodes together.
+    using services::companion::PanelBlock;
+    using services::companion::PanelBlockKind;
+    using services::companion::PanelDocument;
+    using services::companion::PanelEdge;
+    using services::companion::PanelNode;
+
+    PanelDocument doc;
+    doc.title = "Flowchart test — 15 nodes each";
+
+    const auto diagram = [&](const std::string& title, const std::string& dir,
+                             std::vector<PanelNode> nodes,
+                             std::vector<PanelEdge> edges) {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Diagram;
+        block.diagram.title = title;
+        block.diagram.direction = dir;
+        block.diagram.nodes = std::move(nodes);
+        block.diagram.edges = std::move(edges);
+        doc.blocks.push_back(std::move(block));
+    };
+
+    // TD flowchart, 15 nodes: chain, three-way diamond, merge, chain,
+    // diamond, merge, done.
+    diagram("Flowchart TD — 15 nodes, two diamonds, merges", "TD",
+            {{"n01", "Start", "begin"},
+             {"n02", "Collect inputs", "from user"},
+             {"n03", "Validate schema", "shape check"},
+             {"n04", "Normalize data", "canonical form"},
+             {"n05", "Route by type?", "decision"},
+             {"n06", "JSON handler", "parse objects"},
+             {"n07", "CSV handler", "parse rows"},
+             {"n08", "Binary handler", "parse frames"},
+             {"n09", "Merged stream", "one flow again"},
+             {"n10", "Enrich records", "add context"},
+             {"n11", "Score quality", "0 to 100"},
+             {"n12", "Ship or hold?", "decision"},
+             {"n13", "Dispatch now", "send it"},
+             {"n14", "Queue for review", "later"},
+             {"n15", "Done", "end"}},
+            {{"n01", "n02", ""}, {"n02", "n03", ""}, {"n03", "n04", ""},
+             {"n04", "n05", ""}, {"n05", "n06", "json"}, {"n05", "n07", "csv"},
+             {"n05", "n08", "bin"}, {"n06", "n09", ""}, {"n07", "n09", ""},
+             {"n08", "n09", ""}, {"n09", "n10", ""}, {"n10", "n11", ""},
+             {"n11", "n12", ""}, {"n12", "n13", "ship"}, {"n12", "n14", "hold"},
+             {"n13", "n15", ""}, {"n14", "n15", ""}});
+
+    // LR chain, 15 nodes: pure snake across bands; subtitles alternate
+    // long/short to stress fit-shrink inside band columns.
+    {
+        std::vector<PanelNode> nodes;
+        std::vector<PanelEdge> edges;
+        for (int i = 1; i <= 15; ++i) {
+            const std::string id = "s" + std::string(i < 10 ? "0" : "") +
+                                   std::to_string(i);
+            nodes.push_back({id,
+                             "Step " + std::to_string(i),
+                             i % 3 == 0 ? "a considerably longer subtitle "
+                                        "that must shrink to fit"
+                                        : "sub " + std::to_string(i)});
+            if (i > 1) {
+                const std::string prev =
+                    "s" + std::string(i - 1 < 10 ? "0" : "") +
+                    std::to_string(i - 1);
+                edges.push_back({prev, id, "edge " + std::to_string(i - 1)});
+            }
+        }
+        diagram("Flowchart LR — 15-node snake, height must scale", "LR",
+                std::move(nodes), std::move(edges));
+    }
+
+    // Mermaid flowchart, 15 nodes (A..O): chain, diamond, three-way
+    // branch, merge, chain to the end.
+    {
+        PanelBlock block;
+        block.kind = PanelBlockKind::Diagram;
+        block.diagram.title = "Mermaid — 15 nodes";
+        block.diagram = services::companion::parse_mermaid_diagram(
+            "graph TD\n"
+            "A[Start] --> B[Collect]\n"
+            "B --> C[Validate]\n"
+            "C --> D{Type ok?}\n"
+            "D -->|json| E[JSON handler]\n"
+            "D -->|csv| F[CSV handler]\n"
+            "D -->|bin| G[Binary handler]\n"
+            "E --> H[Merged stream]\n"
+            "F --> H\n"
+            "G --> H\n"
+            "H --> I[Enrich]\n"
+            "I --> J[Score]\n"
+            "J --> K[Ship it]\n"
+            "K --> L[Notify]\n"
+            "L --> M[Archive]\n"
+            "M --> N[Report]\n"
+            "N --> O[End]");
+        doc.blocks.push_back(std::move(block));
+    }
+
+    show_panel_document(std::move(doc), "Flowchart test — 15 nodes each");
 }
 
 void CompanionController::present_demo_inbox_card() {

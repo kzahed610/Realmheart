@@ -213,6 +213,19 @@
   font-size: 14px;
 }
 
+.realmheart-companion-panel-code-copy {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 3px;
+  border-radius: 6px;
+  color: alpha(@rh_text_muted, 0.85);
+}
+.realmheart-companion-panel-code-copy:hover {
+  color: @rh_taskbar_gold;
+  background-color: alpha(@rh_surface_variant, 0.7);
+}
+
 .realmheart-companion-panel-card-title {
   color: @rh_taskbar_gold;
   font-weight: 700;
