@@ -1206,7 +1206,11 @@ void CompanionController::build_window() {
     gtk_window_set_child(GTK_WINDOW(window_), centering);
 
     g_signal_connect(backdrop_fill_, "resize", G_CALLBACK(on_backdrop_resize), this);
-    gtk_window_present(GTK_WINDOW(window_));
+    // Deliberately NOT presented here: the window stays unmapped
+    // until the first reveal (set_revealed presents it). Mapping at
+    // build time flashed the unstyled default window background for
+    // a frame on every shell restart before the clip/CSS settled
+    // (owner bug: dark silhouette flash on SUPER+R).
 }
 
 void CompanionController::build_hotspot() {
@@ -1313,6 +1317,12 @@ void CompanionController::build_hotspot() {
                          static_cast<CompanionController*>(data)->apply_hotspot_input_region();
                      }),
                      this);
+    // No opacity games here: with ThemeStyles guaranteed to exist
+    // before this window maps (ensure_core_initialized in
+    // ensure_companion), the first frame is already styled
+    // transparent. (Opacity 0 was tried and breaks mapping
+    // outright: no frame commits, the surface never appears, and
+    // the hotspot goes dead.)
     gtk_window_present(GTK_WINDOW(hotspot_window_));
 }
 

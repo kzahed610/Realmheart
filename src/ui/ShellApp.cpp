@@ -747,8 +747,12 @@ public:
         }
         monitor_model_ = nullptr;
 
-        // Event Surface owns GTK widgets and a subscriber callback bridge; tear it
+        // Event Surface and the companion own GTK widgets; tear them
         // down before the display-wide stylesheet provider disappears.
+        // (Companion was missing here: its window outlived the provider
+        // and re-rendered unstyled — a white silhouette flash — for the
+        // whole worker-join duration of its destructor on restart.)
+        companion_.reset();
         event_surface_.reset();
 
         // Unsubscribe/remove the display-wide CSS provider while GTK is alive.
@@ -815,6 +819,12 @@ public:
     }
 
     void ensure_companion() {
+        // ThemeStyles (and the other core services) must exist before
+        // any companion window maps: otherwise the first frames paint
+        // with the host gtk.css window background — the restart flash.
+        // Every sibling ensure_* follows this pattern; companion was
+        // the one exception.
+        ensure_core_initialized();
         const int monitor_index = invocation_monitor_index();
         if (companion_ && companion_monitor_index_ != monitor_index) {
             companion_.reset();
