@@ -1655,11 +1655,17 @@ GdkTexture* LauncherOverlay::launcher_icon_texture(
     const auto cached = launcher_icon_textures_.find(cache_key);
     if (cached != launcher_icon_textures_.end()) return cached->second;
 
-    const char* fallbacks[] = {"application-x-executable", nullptr};
+    // No explicit fallback list: passing one makes GTK return the
+    // fallback for every icon missing from the PRIMARY theme,
+    // skipping inherited-theme search entirely (verified: with
+    // fallbacks set, even hicolor-only icons like discord/kitty
+    // resolve to application-x-executable). Without it, inherited
+    // themes resolve normally and unknown names come back as the
+    // theme's image-missing paintable, filtered out below.
     GtkIconPaintable* paintable = gtk_icon_theme_lookup_icon(
         icon_theme,
         icon_name.c_str(),
-        fallbacks,
+        nullptr,
         size,
         scale,
         GTK_TEXT_DIR_NONE,
@@ -1672,6 +1678,20 @@ GdkTexture* LauncherOverlay::launcher_icon_texture(
     GFile* icon_file = gtk_icon_paintable_get_file(paintable);
     g_object_unref(paintable);
     if (icon_file == nullptr) return nullptr;
+
+    if (icon_name != "application-x-executable") {
+        gchar* path = g_file_get_path(icon_file);
+        if (path != nullptr) {
+            const std::string path_str(path);
+            const auto base = path_str.substr(path_str.find_last_of('/') + 1);
+            g_free(path);
+            if (base.starts_with("image-missing.") ||
+                base.starts_with("application-x-executable.")) {
+                g_object_unref(icon_file);
+                return nullptr; // caller shows the Realmheart placeholder
+            }
+        }
+    }
 
     GError* error = nullptr;
     GFileInputStream* file_stream = g_file_read(icon_file, nullptr, &error);

@@ -377,9 +377,30 @@
   background-image: linear-gradient(90deg, transparent, @rh_taskbar_gold, transparent);
   min-height: 1px;
 }
-.realmheart-companion-rail-btn {
+/* Rail buttons are icon-only: no background in any resting state.
+   Adwaita paints buttons via background-image + box-shadow (not just
+   background-color), so every layer must be stripped, including the
+   :active/:focus/:checked states. Hover is the ONLY state with a
+   background, and it is a very faint translucent gray. */
+.realmheart-companion-rail-btn,
+.realmheart-companion-rail-btn:hover,
+.realmheart-companion-rail-btn:active,
+.realmheart-companion-rail-btn:checked,
+.realmheart-companion-rail-btn:focus,
+.realmheart-companion-rail-btn:focus-visible,
+.realmheart-companion-rail-new,
+.realmheart-companion-rail-new:hover,
+.realmheart-companion-rail-new:active,
+.realmheart-companion-rail-new:focus,
+.realmheart-companion-rail-new:focus-visible {
   background-color: transparent;
+  background-image: none;
+  box-shadow: none;
   border: none;
+  outline: none;
+  text-shadow: none;
+}
+.realmheart-companion-rail-btn {
   color: @rh_text_muted;
   font-size: 22px;
   padding: 7px 0;
@@ -396,9 +417,7 @@
   border: none;
 }
 .realmheart-companion-rail-new {
-  background-color: transparent;
   color: @rh_taskbar_gold;
-  border: none;
   font-size: 22px;
   padding: 8px 0;
   margin-bottom: 8px;

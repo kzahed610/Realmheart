@@ -30,6 +30,17 @@ namespace {
 constexpr double kQuarterEllipseKappa = 0.5522847498307936;
 constexpr double kFreeCornerRadius = 26.0;
 constexpr double kDockedInset = 44.0;
+// Surface widths: reverted to the accepted 875/815 after the thinner
+// attempts (800, 760) read worse (owner review).
+constexpr int kWidgetWidth = 875;
+constexpr int kWidgetHeight = 504;
+constexpr int kStripWidth = 815;
+constexpr int kStripHeight = 96;
+// Inner pill max for the voice strip.
+constexpr int kStripPillMaxWidth = 710;
+// Shell margins must clear the docked silhouette inset (44) plus the
+// 2.5px contour.
+constexpr int kShellMarginX = 52;
 // BarBackdrop cap hooks, rotated (owner review 12-13c): tall narrow
 // sweep, strengthened at owner request — drops 52px from the edge
 // travelling 44px along it; lands higher per owner review 12-13d
@@ -121,12 +132,34 @@ void append_silhouette_path(cairo_t* cr, int width, int height, double docked) {
     const SilhouetteParams p = silhouette_params(docked);
     const double k = kQuarterEllipseKappa;
 
+    if (docked <= 0.001) {
+        // Mark mode / evaded free placement: plain rectangle with a
+        // corner radius on ALL sides, at the SAME body width as the
+        // docked silhouette (sides inset kDockedInset). Filling the
+        // window here made the widget visibly WIDER the moment mark
+        // started (owner review: "mode width" jumps by ~88px).
+        // The flare path below anchors its top arcs at the window
+        // corners (0,0)/(w,0), which still reads as an outward curve
+        // even at fraction 0 — this branch replaces that entirely.
+        const double side = kDockedInset;
+        cairo_move_to(cr, side + r, 0.0);
+        cairo_line_to(cr, w - side - r, 0.0);
+        cairo_arc(cr, w - side - r, r, r, -G_PI_2, 0.0);
+        cairo_line_to(cr, w - side, h - r);
+        cairo_arc(cr, w - side - r, h - r, r, 0.0, G_PI_2);
+        cairo_line_to(cr, side + r, h);
+        cairo_arc(cr, side + r, h - r, r, G_PI_2, G_PI);
+        cairo_line_to(cr, side, r);
+        cairo_arc(cr, side + r, r, r, G_PI, 3.0 * G_PI_2);
+        cairo_close_path(cr);
+        return;
+    }
+
     // BarBackdrop cap language, rotated (owner review 12-13): the
     // shoulder leaves the screen-edge corner TANGENTIALLY along the
     // edge (horizontal tangent at the corner) and lands vertically
     // on the body side — quarter ellipse centred on the edge line,
-    // exactly like the taskbar stat-pill caps. At docked=0
-    // inset=depth=r so this degenerates to a plain border radius.
+    // exactly like the taskbar stat-pill caps.
     cairo_move_to(cr, 0.0, 0.0);
     cairo_line_to(cr, w, 0.0);
     cairo_curve_to(cr, w - k * p.inset, 0.0, w - p.inset,
@@ -147,6 +180,24 @@ void append_contour_path(cairo_t* cr, int width, int height, double docked) {
     const double r = kFreeCornerRadius;
     const SilhouetteParams p = silhouette_params(docked);
     const double k = kQuarterEllipseKappa;
+
+    if (docked <= 0.001) {
+        // Rounded rect at the docked body width, mirroring
+        // append_silhouette_path (open path: the top edge is left to
+        // the fill's straight line, same as the docked contour).
+        const double side = kDockedInset;
+        cairo_move_to(cr, side + r, 0.0);
+        cairo_line_to(cr, w - side - r, 0.0);
+        cairo_arc(cr, w - side - r, r, r, -G_PI_2, 0.0);
+        cairo_line_to(cr, w - side, h - r);
+        cairo_arc(cr, w - side - r, h - r, r, 0.0, G_PI_2);
+        cairo_line_to(cr, side + r, h);
+        cairo_arc(cr, side + r, h - r, r, G_PI_2, G_PI);
+        cairo_line_to(cr, side, r);
+        cairo_arc(cr, side + r, r, r, G_PI, 3.0 * G_PI_2);
+        cairo_close_path(cr);
+        return;
+    }
 
     cairo_move_to(cr, 0.0, 0.0);
     cairo_curve_to(cr, k * p.inset, 0.0, p.inset, p.depth - k * p.depth,
@@ -704,12 +755,12 @@ void CompanionController::build_window() {
     spec.exclusive_zone = 0;
     spec.monitor_index = monitor_index_;
     apply_layer_surface(GTK_WINDOW(window_), spec);
-    gtk_window_set_default_size(GTK_WINDOW(window_), 875, 504);
+    gtk_window_set_default_size(GTK_WINDOW(window_), kWidgetWidth, kWidgetHeight);
     // Minimum size enforcement: content natural height dropped below
     // 360 once scrolled propagate-natural went off (hybrid stack);
     // without this the layer surface shrinks to content and the
     // chat chrome collapses out of the frame.
-    gtk_widget_set_size_request(window_, 875, 504);
+    gtk_widget_set_size_request(window_, kWidgetWidth, kWidgetHeight);
     // Centre the fixed-width surface: double-anchoring would stretch it, and
     // a size-requested window sits at the left margin — so compute the
     // margin from the resolved monitor once realized.
@@ -718,7 +769,7 @@ void CompanionController::build_window() {
                          if (GdkMonitor* monitor = resolve_layer_surface_monitor(widget, self->monitor_index_)) {
                              GdkRectangle geometry{};
                              gdk_monitor_get_geometry(monitor, &geometry);
-                             const int width_term = self->voice_strip_ ? 815 : 875;
+                             const int width_term = self->voice_strip_ ? kStripWidth : kWidgetWidth;
                              const int margin = std::max(0, (geometry.width - width_term) / 2);
                              gtk_layer_set_margin(GTK_WINDOW(widget), GTK_LAYER_SHELL_EDGE_LEFT,
                                                   static_cast<guint>(margin));
@@ -728,7 +779,7 @@ void CompanionController::build_window() {
 
     auto* overlay = gtk_overlay_new();
     overlay_ = overlay;
-    gtk_widget_set_size_request(overlay, 875, 504);
+    gtk_widget_set_size_request(overlay, kWidgetWidth, kWidgetHeight);
     gtk_widget_set_halign(overlay, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(overlay, GTK_ALIGN_START);
 
@@ -752,8 +803,8 @@ void CompanionController::build_window() {
     // Shell content sits inside the silhouette body: docked body
     // sides are inset kDockedInset (44) from the window edges, so
     // margins must clear that or the rail/entry overflow the fill.
-    gtk_widget_set_margin_start(shell, 52);
-    gtk_widget_set_margin_end(shell, 52);
+    gtk_widget_set_margin_start(shell, kShellMarginX);
+    gtk_widget_set_margin_end(shell, kShellMarginX);
     gtk_widget_set_margin_top(shell, 10);
     gtk_widget_set_margin_bottom(shell, 10);
 
@@ -771,13 +822,20 @@ void CompanionController::build_window() {
     gtk_widget_set_cursor_from_name(rail_new, "pointer");
     g_signal_connect(rail_new, "clicked", G_CALLBACK(on_new_session_clicked), this);
     gtk_box_append(GTK_BOX(rail), rail_new);
-    const auto rail_button = [&](const char* glyph, const char* view,
+    // Rail views use symbolic theme icons instead of text glyphs: a
+    // proper drawn house/calendar/alarm/gear set at a consistent
+    // optical size, and symbolic icons recolor from CSS `color`, so
+    // the resting/hover/active styling keeps working unchanged.
+    const auto rail_button = [&](const char* icon_name, const char* view,
                                  const char* tip, GtkWidget** badge_out) {
         auto* wrap = gtk_overlay_new();
         gtk_widget_set_size_request(wrap, 40, 40);
         gtk_widget_set_halign(wrap, GTK_ALIGN_CENTER);
         gtk_widget_set_hexpand(wrap, FALSE);
-        auto* btn = gtk_button_new_with_label(glyph);
+        auto* btn = gtk_button_new();
+        auto* icon = gtk_image_new_from_icon_name(icon_name);
+        gtk_image_set_pixel_size(GTK_IMAGE(icon), 20);
+        gtk_button_set_child(GTK_BUTTON(btn), icon);
         gtk_widget_set_size_request(btn, 38, 38);
         gtk_widget_add_css_class(btn, "realmheart-companion-rail-btn");
         gtk_widget_set_tooltip_text(btn, tip);
@@ -802,11 +860,12 @@ void CompanionController::build_window() {
     auto* rail_top_spacer = gtk_label_new("");
     gtk_widget_set_vexpand(rail_top_spacer, TRUE);
     gtk_box_append(GTK_BOX(rail), rail_top_spacer);
-    rail_chat_btn_ = rail_button("⌂", "chat", "Chat", nullptr);
+    rail_chat_btn_ = rail_button("go-home-symbolic", "chat", "Chat", nullptr);
     gtk_widget_add_css_class(rail_chat_btn_, "rail-active");
-    rail_cards_btn_ = rail_button("▤", "cards", "Cards — scheduled job output",
-                                  &cards_badge_);
-    rail_reminders_btn_ = rail_button("◷", "reminders", "Reminders", &reminders_dot_);
+    rail_cards_btn_ = rail_button("appointment-new-symbolic", "cards",
+                                  "Cards — scheduled job output", &cards_badge_);
+    rail_reminders_btn_ = rail_button("alarm-symbolic", "reminders",
+                                      "Reminders", &reminders_dot_);
     if (reminders_dot_ != nullptr) {
         gtk_widget_remove_css_class(reminders_dot_, "realmheart-companion-rail-badge");
         gtk_widget_add_css_class(reminders_dot_, "realmheart-companion-rail-dot");
@@ -815,7 +874,8 @@ void CompanionController::build_window() {
     auto* rail_spacer = gtk_label_new("");
     gtk_widget_set_vexpand(rail_spacer, TRUE);
     gtk_box_append(GTK_BOX(rail), rail_spacer);
-    rail_settings_btn_ = rail_button("⚙", "settings", "Settings", nullptr);
+    rail_settings_btn_ =
+        rail_button("preferences-system-symbolic", "settings", "Settings", nullptr);
     gtk_box_append(GTK_BOX(shell), rail);
 
     auto* rail_sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
@@ -1198,7 +1258,7 @@ void CompanionController::build_window() {
     reveal_ = realmheart_vertical_reveal_clip_new(overlay, 480, 340, 18);
     // The reveal clip allocates its child at full allocation, ignoring the
     // child's halign/size-request — centre the clip itself in a plain box so
-    // the widget gets its natural 875px width in the middle of the surface.
+    // the widget gets its natural width in the middle of the surface.
     gtk_widget_set_halign(reveal_, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(reveal_, FALSE);
     auto* centering = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -1869,7 +1929,22 @@ void CompanionController::update_input_region(int width, int height) {
         for (int y = 0; y < height; y += band) {
             const int band_height = std::min(band, height - y);
             double inset = 0.0;
-            if (y < params.depth) {
+            if (docked_fraction_ <= 0.001) {
+                // Mark mode: body stays at the docked side inset
+                // (same apparent width) with r-radius corner arcs at
+                // top and bottom, mirroring append_silhouette_path.
+                const double r = kFreeCornerRadius;
+                double extra = 0.0;
+                if (y < static_cast<int>(r)) {
+                    const double dy = r - static_cast<double>(y);
+                    extra = r - std::sqrt(std::max(0.0, r * r - dy * dy));
+                } else if (y > height - static_cast<int>(r)) {
+                    const double dy = static_cast<double>(y + band_height - (height - r));
+                    const double frac = std::clamp(dy / r, 0.0, 1.0);
+                    extra = r * (1.0 - std::sqrt(std::max(0.0, 1.0 - (1.0 - frac) * (1.0 - frac))));
+                }
+                inset = kDockedInset + extra;
+            } else if (y < params.depth) {
                 // Ellipse centred on the edge line (BarBackdrop cap):
                 // boundary x(y) = inset - inset*sqrt(1-(y/depth)^2).
                 const double t = static_cast<double>(y) / params.depth;
@@ -1909,7 +1984,7 @@ void CompanionController::set_subtitle(const std::string& text) {
             int nat_nat = 0;
             gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
                                &nat_min, &nat_nat, nullptr, nullptr);
-            const int desired = std::clamp(nat_nat, 150, 710);
+            const int desired = std::clamp(nat_nat, 150, kStripPillMaxWidth);
             const int cur = strip_clip_overlay_ != nullptr
                                   ? gtk_widget_get_width(strip_clip_overlay_)
                                   : 0;
@@ -3353,12 +3428,18 @@ void CompanionController::begin_manual_capture() {
     // CursorEvader. Tracking exists only while selecting.
     {
         const auto [mon_w, mon_h] = monitor_geometry_size();
-        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : 875;
+        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : kWidgetWidth;
         const int widget_h = gtk_widget_get_height(window_) > 0 ? gtk_widget_get_height(window_) : 360;
         evade_screen_width_ = mon_w;
         evade_screen_height_ = mon_h;
         evader_.reset(mon_w, mon_h, widget_w, widget_h);
     }
+    // The silhouette morphs with POSITION, not with mark mode itself
+    // (owner preference): while the widget sits at home it keeps the
+    // docked flare, and it turns into the rounded rectangle only once
+    // evasion actually moves it away. apply_evade_rect drives that
+    // (fraction 0 when the rect differs from home), and the selection
+    // completion callback returns home, restoring the flare.
     ensure_annotation().set_motion_callback([this](int cx, int cy) {
         const auto rect = evader_.update(cx, cy, g_get_monotonic_time() / 1000);
         if (evader_.should_hide()) {
@@ -4448,7 +4529,7 @@ void CompanionController::refresh_strip_speaker() {
 void CompanionController::begin_strip_width_anim(int from_w, int to_w, bool to_strip,
                                                  gint64 dur_us) {
     // Pill-internal width anim (owner review 12-13p): the WINDOW
-    // never resizes during strip transitions (fixed 815x96 at home
+    // never resizes during strip transitions (fixed strip size at home
     // centre) — only strip_box_'s own width animates, centred by
     // its container. Surface size+margin animation desynced per
     // compositor frame and read as left/right translation.
@@ -4533,7 +4614,7 @@ gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
     // actually reached the strip width. A fixed delay raced the
     // compositor ack and the old 875-wide surface leaked into the
     // first slide-down frames as a brief artefact (owner-hit).
-    const bool settled = gtk_widget_get_width(self->window_) == 815 ||
+    const bool settled = gtk_widget_get_width(self->window_) == kStripWidth ||
                          g_get_monotonic_time() - self->strip_settle_start_us_ > 320000;
     if (!settled) {
         return G_SOURCE_CONTINUE;
@@ -4564,7 +4645,7 @@ gboolean CompanionController::on_strip_enter_phase3(gpointer data) {
         gtk_widget_measure(self->strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
                            &nat_min, &nat_nat, nullptr, nullptr);
     }
-    const int to_w = std::clamp(nat_nat, 150, 710);
+    const int to_w = std::clamp(nat_nat, 150, kStripPillMaxWidth);
     self->begin_strip_width_anim(150, to_w, true);
     return G_SOURCE_REMOVE;
 }
@@ -4582,7 +4663,7 @@ gboolean CompanionController::on_strip_exit_phase2(gpointer data) {
         self->strip_settle_start_us_ = g_get_monotonic_time();
         self->apply_voice_strip_mode(false);
     }
-    const bool settled = gtk_widget_get_width(self->window_) == 875 ||
+    const bool settled = gtk_widget_get_width(self->window_) == kWidgetWidth ||
                          g_get_monotonic_time() - self->strip_settle_start_us_ > 320000;
     if (!settled) {
         return G_SOURCE_CONTINUE;
@@ -4641,7 +4722,7 @@ void CompanionController::set_voice_strip(bool strip) {
         const int cur_pill_w = strip_clip_overlay_ != nullptr
                                    ? gtk_widget_get_width(strip_clip_overlay_)
                                    : 0;
-        begin_strip_width_anim(cur_pill_w > 0 ? cur_pill_w : 710, 150, false);
+        begin_strip_width_anim(cur_pill_w > 0 ? cur_pill_w : kStripPillMaxWidth, 150, false);
     }
 }
 
@@ -4661,7 +4742,7 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
             gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
                                &nat_min, &nat_nat, nullptr, nullptr);
             gtk_widget_set_size_request(
-                strip_clip_spacer_, std::clamp(nat_nat, 150, 710), 54);
+                strip_clip_spacer_, std::clamp(nat_nat, 150, kStripPillMaxWidth), 54);
         }
     }
     if (strip) {
@@ -4695,11 +4776,14 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         gtk_widget_set_visible(footer_row_, !strip);
     }
     if (overlay_ != nullptr) {
-        gtk_widget_set_size_request(overlay_, strip ? 815 : 875, strip ? 96 : 504);
+        gtk_widget_set_size_request(overlay_, strip ? kStripWidth : kWidgetWidth,
+                                    strip ? kStripHeight : kWidgetHeight);
     }
     if (window_ != nullptr) {
-        gtk_window_set_default_size(GTK_WINDOW(window_), strip ? 815 : 875, strip ? 96 : 504);
-        gtk_widget_set_size_request(window_, strip ? 815 : 875, strip ? 96 : 504);
+        gtk_window_set_default_size(GTK_WINDOW(window_), strip ? kStripWidth : kWidgetWidth,
+                                    strip ? kStripHeight : kWidgetHeight);
+        gtk_widget_set_size_request(window_, strip ? kStripWidth : kWidgetWidth,
+                                    strip ? kStripHeight : kWidgetHeight);
     }
     if (reveal_ != nullptr) {
         gtk_widget_queue_resize(reveal_);
@@ -4718,20 +4802,20 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
             if (mon_w_s > 0) {
                 gtk_layer_set_margin(
                     GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
-                    static_cast<guint>(std::max(0, (mon_w_s - 815) / 2)));
+                    static_cast<guint>(std::max(0, (mon_w_s - kStripWidth) / 2)));
             }
         }
         if (!strip) {
             // Chat restore must also undo the width-animation's left
-            // margin (shrunk pill centre ≈885px otherwise strands
-            // the 875px chat window on the right edge — owner-hit
+            // margin (shrunk pill centre otherwise strands
+            // the chat window on the right edge — owner-hit
             // bug 12-13n). Same formula as the realize handler.
             const auto [mon_w, mon_h] = monitor_geometry_size();
             (void)mon_h;
             if (mon_w > 0) {
                 gtk_layer_set_margin(
                     GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT,
-                    static_cast<guint>(std::max(0, (mon_w - 875) / 2)));
+                    static_cast<guint>(std::max(0, (mon_w - kWidgetWidth) / 2)));
             }
         }
     }
@@ -5792,7 +5876,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             const auto [mon_w, mon_h] = monitor_geometry_size();
             const int win_w = gtk_widget_get_width(window_) > 0
                                   ? gtk_widget_get_width(window_)
-                                  : 875;
+                                  : kWidgetWidth;
             const int win_h = gtk_widget_get_height(window_) > 0
                                   ? gtk_widget_get_height(window_)
                                   : 600;
