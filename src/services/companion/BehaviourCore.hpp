@@ -130,6 +130,7 @@ struct CompanionEvent {
         VoiceCaptureFailed,      // L-12: widget mic capture died mid-exchange
         UserRequestedNewSession, // UI button: cancel current turn state, start fresh
         ProactivityPaused,       // global pause sentinel appeared (widget-side detection)
+        PanelPresented,          // a detached panel was shown: it takes focus, the widget slides back
     };
 
     Kind kind = Kind::ComponentEnabled;
@@ -155,6 +156,7 @@ struct CompanionEvent {
     static CompanionEvent user_opened_widget();
     static CompanionEvent user_closed_widget();
     static CompanionEvent proactivity_paused();
+    static CompanionEvent panel_presented();
     static CompanionEvent prompt_submit_requested(std::string text);
     static CompanionEvent reply_delta(std::string text, std::string token);
     static CompanionEvent reply_completed(std::string text, std::string token, bool failed = false,

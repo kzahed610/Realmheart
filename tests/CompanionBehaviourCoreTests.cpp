@@ -745,6 +745,46 @@ void test_proactivity_paused_event() {
     require(noop.empty(), "pause while hidden emits nothing");
 }
 
+void test_panel_presented_event() {
+    // A detached panel taking focus slides the widget back to
+    // IdleHidden from any visible state, and the edge hotspot can
+    // reopen it afterwards (no desync/brick).
+    BehaviourCore visible = visible_core();
+    const auto effects = visible.handle(CompanionEvent::panel_presented());
+    require_state(visible, CompanionState::IdleHidden, "panel from visible hides core");
+    require(has(effects, EffectKind::HideWidget), "panel from visible emits hide");
+    const auto reopened = visible.handle(CompanionEvent::user_opened_widget());
+    require_state(visible, CompanionState::IdleVisible, "open works again after panel");
+    require(has(reopened, EffectKind::ShowWidget), "open after panel shows widget");
+
+    // Panel during voice listening exits voice and hides.
+    BehaviourCore listening = listening_core();
+    const auto presented = listening.handle(CompanionEvent::panel_presented());
+    require_state(listening, CompanionState::IdleHidden, "panel during listening hides");
+    require(!listening.voice_active(), "panel during listening exits voice");
+    require(has(presented, EffectKind::StopListening), "panel during listening stops mic");
+
+    // Panel during an outstanding turn must NOT cancel it: the agent
+    // keeps working in the background and its completion lands in
+    // IdleHidden, reopening per the normal reply path.
+    std::string token;
+    BehaviourCore thinking = thinking_core(&token);
+    const auto presented_thinking = thinking.handle(CompanionEvent::panel_presented());
+    require_state(thinking, CompanionState::IdleHidden, "panel during thinking hides core");
+    require(has(presented_thinking, EffectKind::HideWidget), "panel during thinking emits hide");
+    require(!has(presented_thinking, EffectKind::CancelPrompt),
+            "panel during thinking must not cancel the turn");
+    const auto completed = thinking.handle(CompanionEvent::reply_completed("the answer", token));
+    require_state(thinking, CompanionState::IdleVisible, "completion after panel reopens widget");
+    require(has(completed, EffectKind::ShowWidget), "completion after panel shows widget");
+
+    // Panel while already hidden is a no-op (no effects, no state change).
+    BehaviourCore hidden = landed();
+    const auto noop = hidden.handle(CompanionEvent::panel_presented());
+    require_state(hidden, CompanionState::IdleHidden, "panel while hidden stays hidden");
+    require(noop.empty(), "panel while hidden emits nothing");
+}
+
 void test_token_routing_drops_stale_and_duplicates() {
     // Duplicate original completion during AwaitingHiddenReply must not be
     // consumed as the hidden reply (internal audit finding 1).
@@ -1380,6 +1420,7 @@ int main() {
     test_voice_capture_failed_exits_voice();
     test_wake_and_close_interpretations();
     test_proactivity_paused_event();
+    test_panel_presented_event();
     test_token_routing_drops_stale_and_duplicates();
     test_quiet_exit_before_no_reply_not_parked();
     test_quiet_during_voice_turn();

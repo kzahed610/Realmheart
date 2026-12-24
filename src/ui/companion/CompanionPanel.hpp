@@ -89,6 +89,16 @@ private:
     GtkWidget* morph_area_ = nullptr;
     bool morph_to_dot_ = true;
     double morph_progress_ = 0.0; // eased shape position, 0 = panel, 1 = dot
+    // Show/hide animation: the column sits inside a
+    // VerticalRevealClip (pill -> strip -> unfurl, the home widget's
+    // reveal language); closing hides the window when the clip
+    // reports concealed. Independent of the collapse morph above.
+    GtkWidget* reveal_clip_ = nullptr;
+    bool hide_pending_ = false;
+    void begin_show_animation();
+    void begin_hide_animation();
+    void cancel_show_animation();
+    void on_reveal_concealed();
     void toggle_collapsed();
     void settle_collapse();
     void draw_morph(cairo_t* cr, int width, int height);

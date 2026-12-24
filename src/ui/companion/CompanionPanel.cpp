@@ -1,6 +1,7 @@
 #include "ui/companion/CompanionPanel.hpp"
 
 #include "ui/LayerSurface.hpp"
+#include "ui/sidebar/VerticalRevealClip.hpp"
 #include "ui/AssetResolver.hpp"
 #include "ui/bar/widgets/ThemedSvgIcon.hpp"
 
@@ -1912,7 +1913,19 @@ void CompanionPanel::build_window() {
     column_ = column;
     auto* overlay = GTK_OVERLAY(gtk_overlay_new());
     panel_root_ = GTK_WIDGET(overlay);
-    gtk_overlay_set_child(overlay, column);
+    // Show/hide animation lives here: the column unfolds from the top
+    // edge (pill -> strip -> panel, the home widget's reveal grammar)
+    // instead of popping in. The clip keeps the column at final
+    // geometry throughout (progress never participates in layout).
+    reveal_clip_ = realmheart_vertical_reveal_clip_new(column, 380, 280, 26);
+    // NOTE: signal handlers receive (instance, user_data) — the
+    // instance must be skipped, or `this` ends up being the clip.
+    g_signal_connect(reveal_clip_, "concealed",
+                     G_CALLBACK(+[](GtkWidget* /*instance*/, gpointer data) {
+                         static_cast<CompanionPanel*>(data)->on_reveal_concealed();
+                     }),
+                     this);
+    gtk_overlay_set_child(overlay, reveal_clip_);
     // Collapsed dot: gold-ringed circle, draggable, click/drag-end restores.
     dot_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(dot_box_, "realmheart-companion-panel-dot-box");
@@ -1991,9 +2004,19 @@ bool CompanionPanel::visible() const {
 }
 
 void CompanionPanel::hide() {
-    if (window_ != nullptr) {
-        gtk_widget_set_visible(window_, FALSE);
+    if (window_ == nullptr) {
+        return;
     }
+    if (collapsed_ || collapse_phase_ != 0) {
+        // Dot state (or mid-morph): settle instantly, no fade.
+        cancel_show_animation();
+        if (collapse_phase_ != 0) {
+            settle_collapse();
+        }
+        gtk_widget_set_visible(window_, FALSE);
+        return;
+    }
+    begin_hide_animation();
 }
 
 void CompanionPanel::show_document(const PanelDocument& document, const std::string& title) {
@@ -2006,7 +2029,73 @@ void CompanionPanel::show_document(const PanelDocument& document, const std::str
         GTK_LABEL(title_label_),
         services::companion::panel_md_to_pango_markup(effective_title).c_str());
     render(document);
+    if (collapsed_) {
+        // Dot state: present as-is; expanding is the collapse morph's
+        // job, not the show animation's.
+        cancel_show_animation();
+        gtk_window_present(GTK_WINDOW(window_));
+        return;
+    }
+    // Fade + settle in (opacity/margin are set BEFORE the present so
+    // the first frame can't pop in fully formed).
+    begin_show_animation();
     gtk_window_present(GTK_WINDOW(window_));
+}
+
+void CompanionPanel::cancel_show_animation() {
+    hide_pending_ = false;
+    if (reveal_clip_ != nullptr) {
+        realmheart_vertical_reveal_clip_set_revealed_immediately(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_clip_), TRUE);
+    }
+    if (morph_area_ != nullptr) {
+        gtk_widget_set_visible(morph_area_, FALSE);
+    }
+    if (column_ != nullptr) {
+        gtk_widget_set_opacity(column_, 1.0);
+    }
+    if (window_ != nullptr) {
+        gtk_widget_set_opacity(window_, 1.0);
+    }
+}
+
+void CompanionPanel::begin_show_animation() {
+    if (window_ == nullptr) {
+        return;
+    }
+    hide_pending_ = false;
+    if (column_ != nullptr) {
+        gtk_widget_set_opacity(column_, 1.0);
+    }
+    gtk_widget_set_opacity(window_, 1.0);
+    if (reveal_clip_ != nullptr) {
+        realmheart_vertical_reveal_clip_set_revealed(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_clip_), TRUE);
+    }
+}
+
+void CompanionPanel::begin_hide_animation() {
+    if (window_ == nullptr) {
+        return;
+    }
+    if (reveal_clip_ == nullptr) {
+        gtk_widget_set_visible(window_, FALSE);
+        return;
+    }
+    hide_pending_ = true;
+    realmheart_vertical_reveal_clip_set_revealed(
+        REALMHEART_VERTICAL_REVEAL_CLIP(reveal_clip_), FALSE);
+    // If the clip was already concealed, set_revealed emitted
+    // "concealed" synchronously and on_reveal_concealed already hid
+    // the window; nothing left to do here.
+}
+
+void CompanionPanel::on_reveal_concealed() {
+    if (!hide_pending_ || window_ == nullptr) {
+        return;
+    }
+    hide_pending_ = false;
+    gtk_widget_set_visible(window_, FALSE);
 }
 
 void CompanionPanel::insert_runs(GtkTextBuffer* buffer, GtkTextIter* iter,
@@ -2923,6 +3012,7 @@ void CompanionPanel::on_drag_released(GtkGestureClick* /*gesture*/,
 }
 
 void CompanionPanel::toggle_collapsed() {
+    cancel_show_animation(); // morph owns the surface from here
     dragging_ = false;
     if (collapse_phase_ != 0) {
         settle_collapse(); // re-toggle mid-flight: finish, then reverse
@@ -3320,6 +3410,7 @@ void CompanionPanel::on_header_drag_begin(GtkGestureDrag* gesture,
                                           double start_x,
                                           double start_y, gpointer data) {
     auto* panel = static_cast<CompanionPanel*>(data);
+    panel->cancel_show_animation(); // drag owns geometry now; snap in
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;
     // Grab point in widget-local coords, FIXED for the whole drag.
@@ -3360,6 +3451,7 @@ void CompanionPanel::on_corner_drag_begin(GtkGestureDrag* /*gesture*/,
                                           double /*start_x*/,
                                           double /*start_y*/, gpointer data) {
     auto* panel = static_cast<CompanionPanel*>(data);
+    panel->cancel_show_animation(); // drag owns geometry now; snap in
     panel->drag_panel_x_ = panel->panel_x_;
     panel->drag_panel_y_ = panel->panel_y_;
     panel->drag_panel_w_ = panel->panel_w_;

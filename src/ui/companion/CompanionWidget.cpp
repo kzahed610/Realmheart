@@ -2534,6 +2534,21 @@ void CompanionController::on_inbox_never_again_clicked(GtkButton* button, gpoint
 }
 
 void CompanionController::show_panel_document(services::companion::PanelDocument document, std::string title) {
+    // The panel is the focus when it appears: slide the home widget
+    // back through the core (same return-to-IdleHidden path as the
+    // proactivity pause) instead of letting the two windows overlap.
+    // The edge hotspot reopens the widget whenever the user wants it.
+    fire_core(services::companion::CompanionEvent::panel_presented());
+    if (revealed_) {
+        // Surface-only fallback for the paused-recovery desync: while
+        // the proactivity sentinel is present, toggle() reveals the
+        // surface directly and core stays Dormant, where
+        // panel_presented is a no-op. Hiding directly mirrors that
+        // existing path (the sentinel path is already surface-driven
+        // there), so the panel still gets focus instead of stacking
+        // under the widget.
+        set_revealed(false);
+    }
     if (!panel_) {
         panel_ = std::make_unique<CompanionPanel>(application_, monitor_index_);
     }

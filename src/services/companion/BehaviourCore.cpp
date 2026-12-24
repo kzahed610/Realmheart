@@ -54,6 +54,7 @@ CompanionEvent CompanionEvent::gateway_reachability(bool reachable) {
 CompanionEvent CompanionEvent::user_opened_widget() { return simple(Kind::UserOpenedWidget); }
 CompanionEvent CompanionEvent::user_closed_widget() { return simple(Kind::UserClosedWidget); }
 CompanionEvent CompanionEvent::proactivity_paused() { return simple(Kind::ProactivityPaused); }
+CompanionEvent CompanionEvent::panel_presented() { return simple(Kind::PanelPresented); }
 
 CompanionEvent CompanionEvent::prompt_submit_requested(std::string text) {
     CompanionEvent event = simple(Kind::PromptSubmitRequested);
@@ -698,6 +699,35 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (state_ == CompanionState::Disabled) {
+        return effects;
+    }
+
+    if (event.kind == CompanionEvent::Kind::PanelPresented) {
+        // A detached panel takes focus: the widget slides back to
+        // IdleHidden. Unlike the pause sentinel below, this must
+        // NEVER cancel the outstanding turn — the agent keeps
+        // working in the background and its completion lands in
+        // IdleHidden, reopening per the normal reply path. The
+        // quiet handshake is likewise left untouched (a held reply
+        // routes by its quiet token regardless of surface state);
+        // in QuietHeld the widget is already off-screen, so this is
+        // a no-op there. Dormant is a no-op here too: the
+        // paused-recovery reveal is surface-only and the widget-side
+        // fallback in show_panel_document covers it.
+        if (state_ == CompanionState::IdleHidden || state_ == CompanionState::Dormant ||
+            state_ == CompanionState::QuietHeld) {
+            return effects;
+        }
+        if (state_ == CompanionState::Listening || state_ == CompanionState::Thinking ||
+            state_ == CompanionState::Speaking) {
+            exit_voice(effects, state_ == CompanionState::Speaking);
+        } else {
+            clear_annotation_state();
+        }
+        Effect hide;
+        hide.kind = EffectKind::HideWidget;
+        effects.push_back(std::move(hide));
+        state_ = CompanionState::IdleHidden;
         return effects;
     }
 
