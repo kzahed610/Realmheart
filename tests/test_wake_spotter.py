@@ -85,5 +85,27 @@ class EnergyGateTests(unittest.TestCase):
         self.assertFalse(wake_spotter.energy_gate_open(array.array("h")))
 
 
+class BacklogDropTests(unittest.TestCase):
+    """Starvation drop: pre-conversation ring audio must not replay."""
+
+    def test_drop_after_long_starvation_with_backlog(self):
+        self.assertTrue(
+            wake_spotter.should_drop_backlog(now=100.0, last_read_at=90.0,
+                                             total=50000, processed_until=16000))
+
+    def test_no_drop_while_feed_is_live(self):
+        self.assertFalse(
+            wake_spotter.should_drop_backlog(now=100.0, last_read_at=99.5,
+                                             total=50000, processed_until=16000))
+
+    def test_no_drop_without_backlog(self):
+        self.assertFalse(
+            wake_spotter.should_drop_backlog(now=100.0, last_read_at=90.0,
+                                             total=16000, processed_until=16000))
+        self.assertFalse(
+            wake_spotter.should_drop_backlog(now=100.0, last_read_at=90.0,
+                                             total=10000, processed_until=16000))
+
+
 if __name__ == "__main__":
     unittest.main()

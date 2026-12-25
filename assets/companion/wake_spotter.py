@@ -32,7 +32,9 @@ import ctypes
 import io
 import json
 import math
+import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -102,6 +104,21 @@ def window_rms(samples: array.array) -> float:
 
 def energy_gate_open(samples: array.array, floor: float = ENERGY_RMS_FLOOR) -> bool:
     return window_rms(samples) >= floor
+
+
+# Feed-starvation backlog drop (phantom-wake fix): while a voice
+# session runs, the widget feeds the LISTENING pipeline, not this
+# spotter — stdin starves for the whole conversation. The ring tail
+# from before the wake then replays window-by-window on resume and
+# re-matches the old phrase ("ghost wake" seconds after listen-stop).
+# When the reader has seen no input for this long AND unprocessed
+# ring audio remains, the backlog is stale by definition: drop it.
+STARVE_DROP_S = 2.5
+
+
+def should_drop_backlog(now: float, last_read_at: float, total: int,
+                        processed_until: int) -> bool:
+    return total > processed_until and (now - last_read_at) > STARVE_DROP_S
 
 
 def wav_bytes(samples: array.array) -> bytes:
@@ -216,24 +233,44 @@ def main() -> int:
         # scheduled by absolute sample index and the ring only evicts
         # audio the main loop has already processed, so fast (file)
         # input cannot skip windows either.
-        stdin = sys.stdin.buffer
+        stdin_fd = sys.stdin.buffer.fileno()
         ring: deque = deque()
         ring_lock = threading.Lock()
-        state = {"total": 0, "eof": False, "processed_until": 0}
+        state = {"total": 0, "eof": False, "processed_until": 0,
+                 "last_read_at": time.monotonic(), "drop_before": 0}
         window_samples = int(WINDOW_S * SAMPLE_RATE)
         hop_samples = int(HOP_S * SAMPLE_RATE)
 
         def reader() -> None:
             skipped = 0  # samples evicted from the ring front
             while True:
-                chunk = stdin.read(3200 * 2)  # 0.2 s of s16 mono
+                ready, _, _ = select.select([stdin_fd], [], [], 0.25)
+                if not ready:
+                    # Starvation watch (see should_drop_backlog): the
+                    # widget stops feeding while a voice session runs.
+                    # Drop the pre-session ring tail here — the reader
+                    # owns `skipped`, so its accounting stays exact —
+                    # and tell the main loop to jump past it.
+                    with ring_lock:
+                        if should_drop_backlog(time.monotonic(),
+                                               state["last_read_at"],
+                                               state["total"],
+                                               state["processed_until"]):
+                            ring.clear()
+                            skipped = state["total"]
+                            state["drop_before"] = state["total"]
+                    continue
+                chunk = os.read(stdin_fd, 3200 * 2)  # 0.2 s of s16 mono
                 if not chunk:
                     break
                 if len(chunk) % 2:
                     chunk = chunk[:-1]
+                if not chunk:
+                    continue
                 block = array.array("h")
                 block.frombytes(chunk)
                 with ring_lock:
+                    state["last_read_at"] = time.monotonic()
                     ring.append(block)
                     state["total"] += len(block)
                     frontier = max(0, state["processed_until"] - window_samples)
@@ -268,6 +305,16 @@ def main() -> int:
             with ring_lock:
                 total = state["total"]
                 eof = state["eof"]
+                drop_before = state["drop_before"]
+                state["drop_before"] = 0
+            if drop_before and next_window_end < drop_before + hop_samples:
+                # Stale backlog dropped by the reader (starvation):
+                # resume windows from fresh audio only.
+                next_window_end = drop_before + hop_samples
+                cooldown_until_sample = max(cooldown_until_sample, next_window_end)
+                with ring_lock:
+                    state["processed_until"] = next_window_end
+                continue
             if total < next_window_end:
                 if eof:
                     return 0

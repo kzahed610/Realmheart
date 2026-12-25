@@ -336,6 +336,105 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
                    std::count(normalized.begin(), normalized.end(), ' '));
 }
 
+// Streaming caption tail-window: long utterances show only their
+// newest words (fully opaque; older words are simply hidden — the
+// strip pill can't fit whole sentences, and ellipsizing the END
+// chopped exactly the words the user just said).
+[[nodiscard]] std::vector<std::string> voice_split_words(const std::string& text) {
+    std::vector<std::string> words;
+    std::istringstream stream(text);
+    for (std::string word; stream >> word;) {
+        words.push_back(std::move(word));
+    }
+    return words;
+}
+
+[[nodiscard]] std::string voice_tail_words(const std::string& text,
+                                           std::size_t max_words = 10) {
+    const std::vector<std::string> words = voice_split_words(text);
+    if (words.size() <= max_words) {
+        return text;
+    }
+    std::string out;
+    for (std::size_t i = words.size() - max_words; i < words.size(); ++i) {
+        if (!out.empty()) {
+            out += ' ';
+        }
+        out += words[i];
+    }
+    return out;
+}
+
+// WAV duration for chunk-caption progress timing (0 when unknown).
+[[nodiscard]] std::int64_t voice_wav_duration_us(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return 0;
+    }
+    const auto read_u16 = [&in]() -> std::uint16_t {
+        char b[2] = {};
+        in.read(b, 2);
+        return static_cast<std::uint16_t>(static_cast<unsigned char>(b[0])) |
+               static_cast<std::uint16_t>(
+                   static_cast<unsigned char>(b[1])) << 8;
+    };
+    const auto read_u32 = [&in]() -> std::uint32_t {
+        char b[4] = {};
+        in.read(b, 4);
+        return static_cast<std::uint32_t>(static_cast<unsigned char>(b[0])) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(b[1])) << 8) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(b[2])) << 16) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(b[3])) << 24);
+    };
+    char riff[4] = {};
+    in.read(riff, 4);
+    if (std::string(riff, 4) != "RIFF") {
+        return 0;
+    }
+    (void)read_u32(); // RIFF size
+    char wave[4] = {};
+    in.read(wave, 4);
+    if (std::string(wave, 4) != "WAVE") {
+        return 0;
+    }
+    std::uint16_t channels = 0;
+    std::uint32_t rate = 0;
+    std::uint16_t bits = 0;
+    std::uint32_t data_bytes = 0;
+    while (in) {
+        char id[4] = {};
+        in.read(id, 4);
+        if (!in) {
+            break;
+        }
+        const std::uint32_t size = read_u32();
+        const std::string chunk(id, 4);
+        if (chunk == "fmt ") {
+            (void)read_u16(); // audio format
+            channels = read_u16();
+            rate = read_u32();
+            (void)read_u32(); // byte rate
+            (void)read_u16(); // block align
+            bits = read_u16();
+            in.seekg(static_cast<std::streamoff>(size) - 16, std::ios::cur);
+        } else if (chunk == "data") {
+            data_bytes = size;
+            break;
+        } else {
+            in.seekg(static_cast<std::streamoff>(size) + (size % 2), std::ios::cur);
+        }
+    }
+    if (rate == 0 || channels == 0 || bits == 0) {
+        return 0;
+    }
+    const std::uint64_t bytes_per_sec =
+        static_cast<std::uint64_t>(rate) * channels * (bits / 8);
+    if (bytes_per_sec == 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(data_bytes * 1000000ull / bytes_per_sec);
+}
+
 // H11 (system hidden notes): temporal-grounding formatting helpers.
 [[nodiscard]] std::string format_wall_local(gint64 ms, const char* fmt) {
     const std::time_t secs = static_cast<std::time_t>(ms / 1000);
@@ -682,6 +781,11 @@ void CompanionController::toggle() {
     if (revealed_) {
         fire_core(services::companion::CompanionEvent::user_closed_widget());
     } else if (proactivity_paused()) {
+        // Heal a dead spotter on any manual open (backoff timer is the
+        // other path); start_voice_spotting self-gates on config.
+        if (voice_phase_ == VoicePhase::Idle) {
+            start_voice_spotting();
+        }
         // Paused recovery (owner review 12-13v, revised): reveal
         // into CHAT (main interface first, always) with the pause
         // notice pointing at Settings for Resume — landing in
@@ -691,6 +795,9 @@ void CompanionController::toggle() {
         note_proactivity_paused();
         set_subtitle("Paused by proactivity \u2014 resume in Settings (\u2699)");
     } else {
+        if (voice_phase_ == VoicePhase::Idle) {
+            start_voice_spotting(); // heal dead spotter (see paused path)
+        }
         // Every manual open lands on the main chat interface,
         // never wherever the rail was left (owner review 12-13w).
         select_rail_view("chat");
@@ -1035,6 +1142,7 @@ void CompanionController::build_window() {
 
     subtitle_label_ = gtk_label_new("");
     gtk_widget_add_css_class(subtitle_label_, "realmheart-companion-subtitle");
+    gtk_label_set_ellipsize(GTK_LABEL(subtitle_label_), PANGO_ELLIPSIZE_START);
     gtk_label_set_xalign(GTK_LABEL(subtitle_label_), 0.0f);
     gtk_widget_set_size_request(subtitle_label_, -1, 18);
     gtk_box_append(GTK_BOX(chat_page), subtitle_label_);
@@ -1474,9 +1582,12 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // path (wake word, urgent notices, nudges), not just
                 // user gestures. Already-revealed widgets are left
                 // alone (don't yank UI mid-interaction).
-                if (!revealed_ && proactivity_paused()) {
+                if (!revealed_ && proactivity_paused() && !wake_initiated_listen_) {
                     // Suppress the reveal; after this batch, drive
                     // core back to IdleHidden so the two never desync.
+                    // Wake-initiated listens are exempt: the user said
+                    // the wake phrase out loud — that is an explicit
+                    // invocation, not a proactive surface.
                     suppress_show = true;
                     note_proactivity_paused();
                     break;
@@ -1761,7 +1872,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 // pause correction is about to tear down (transient mic
                 // open while paused). Speech while revealed+paused is
                 // unaffected: the pause handler exits voice anyway.
-                if (proactivity_paused()) {
+                if (proactivity_paused() && !wake_initiated_listen_) {
                     if (effect_hook_) {
                         effect_hook_(effect);
                     }
@@ -1769,6 +1880,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 if (voice_phase_ != VoicePhase::Listening) {
                     voice_phase_ = VoicePhase::Listening;
+                    // Fresh listen window: drop the stale caption
+                    // (last agent chunk / "Thinking…") — interims
+                    // own the strip from here.
+                    set_subtitle("");
                     ++stt_generation_;
                     vad_.reset();
                     utterance_text_.clear();
@@ -1777,6 +1892,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     listening_ms_ = 0;
                     last_loud_ms_ = 0;
                     last_interim_ms_ = 0;
+                    last_speech_ms_ = 0;
                     stt_queue_.clear();
                 }
                 if (!voice_expanded_) {
@@ -1786,7 +1902,16 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     effect_hook_(effect);
                 }
                 break;
-            case EffectKind::StopListening:
+            case EffectKind::StopListening: {
+                const bool return_hidden = wake_initiated_listen_ && wake_from_hidden_;
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: StopListening wake=%d from_hidden=%d return_hidden=%d revealed=%d",
+                              wake_initiated_listen_ ? 1 : 0,
+                              wake_from_hidden_ ? 1 : 0,
+                              return_hidden ? 1 : 0, revealed_ ? 1 : 0);
+                }
+                wake_initiated_listen_ = false;
+                wake_from_hidden_ = false;
                 stop_tts_playback();
                 ++stt_generation_; // in-flight STT results are now stale
                 vad_.reset();
@@ -1798,10 +1923,18 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                                                         : VoicePhase::Idle;
                 set_voice_strip(false);
                 voice_expanded_ = false;
+                if (return_hidden) {
+                    // Wake-from-hidden round trip ends hidden: hide
+                    // the surface and resync the core (it lands in
+                    // IdleVisible on abort/mute paths).
+                    set_revealed(false);
+                    fire_core(services::companion::CompanionEvent::user_closed_widget());
+                }
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
                 break;
+            }
             case EffectKind::SpeakText:
                 start_tts_playback(effect.text);
                 if (effect_hook_) {
@@ -1862,6 +1995,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
 }
 
 void CompanionController::set_revealed(bool revealed, bool grab_focus) {
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: set_revealed(%d) from %d", revealed ? 1 : 0,
+                  revealed_ ? 1 : 0);
+    }
     if (revealed_ == revealed || reveal_ == nullptr) {
         return;
     }
@@ -1970,15 +2107,18 @@ void CompanionController::update_input_region(int width, int height) {
     cairo_region_destroy(region);
 }
 
-void CompanionController::set_subtitle(const std::string& text) {
+void CompanionController::apply_caption_text(const std::string& text) {
     // Strip mode captions live INSIDE the pill (width follows text);
     // chat mode keeps the status line above the entry.
     if (voice_strip_ && strip_caption_label_ != nullptr) {
+        // Live interims stream as a hard tail-window (newest words,
+        // older words simply hidden); agent chunk captions arrive
+        // pre-windowed by the playback-progress ticker.
         gtk_label_set_text(GTK_LABEL(strip_caption_label_), text.c_str());
         // Pill width follows caption length smoothly (owner review
         // 12-13q): retarget the pill anim instead of jumping per
-        // partial-result word. Mid-stream only widens; shrinkback
-        // happens when the caption clears.
+        // partial-result word; eases both ways over ~420ms so the
+        // pill morphs instead of snapping.
         if (!strip_animating_ && strip_box_ != nullptr) {
             int nat_min = 0;
             int nat_nat = 0;
@@ -1988,10 +2128,9 @@ void CompanionController::set_subtitle(const std::string& text) {
             const int cur = strip_clip_overlay_ != nullptr
                                   ? gtk_widget_get_width(strip_clip_overlay_)
                                   : 0;
-            if (cur > 0 && desired != cur &&
-                (desired > cur || text.empty())) {
+            if (cur > 0 && desired != cur) {
                 strip_animating_ = true;
-                begin_strip_width_anim(cur, desired, true, 160000);
+                begin_strip_width_anim(cur, desired, true, 420000);
             }
         }
         return;
@@ -1999,6 +2138,173 @@ void CompanionController::set_subtitle(const std::string& text) {
     if (subtitle_label_ != nullptr) {
         gtk_label_set_text(GTK_LABEL(subtitle_label_), text.c_str());
     }
+}
+
+void CompanionController::set_subtitle(const std::string& text) {
+    // Effective caption: listening interims hard-window to their
+    // newest words; agent chunk captions arrive pre-windowed by the
+    // playback-progress ticker; statuses render as-is.
+    const std::string effective =
+        voice_phase_ == VoicePhase::Listening ? voice_tail_words(text) : text;
+    caption_limit_ = voice_phase_ == VoicePhase::Listening ? 10 : 14;
+    if (effective == caption_displayed_ && !caption_exiting_) {
+        caption_queue_.clear();
+        return;
+    }
+    if (effective.empty()) {
+        // Scroll-out: erase from the front instead of vanishing.
+        caption_queue_.clear();
+        if (caption_displayed_.empty()) {
+            caption_exiting_ = false;
+            caption_pending_.clear();
+            apply_caption_text("");
+            return;
+        }
+        caption_exiting_ = true;
+        if (caption_reveal_source_ == 0) {
+            caption_reveal_source_ = g_timeout_add(40, on_caption_reveal_tick, this);
+        }
+        return;
+    }
+    if (caption_exiting_) {
+        caption_pending_ = effective;
+        return;
+    }
+    // Word-queue reveal: find the overlap between what is showing
+    // and what should show (suffix of displayed == prefix of
+    // effective). Overlapping words stay; new words stream in
+    // character by character, each completed word pushing the
+    // oldest word out. No overlap (statuses, chunk changes): snap.
+    const std::vector<std::string> shown = voice_split_words(caption_displayed_);
+    const std::vector<std::string> target = voice_split_words(effective);
+    std::size_t overlap = 0;
+    if (shown.empty()) {
+        // Nothing showing yet: stream the whole caption in.
+        caption_queue_ = effective;
+        if (caption_reveal_source_ == 0) {
+            caption_reveal_source_ = g_timeout_add(40, on_caption_reveal_tick, this);
+        }
+        return;
+    }
+    if (effective.rfind(caption_displayed_, 0) == 0) {
+        // Char-prefix append (mid-reveal growth, partial word
+        // completing): queue the exact remaining suffix.
+        caption_queue_ = effective.substr(caption_displayed_.size());
+        if (caption_reveal_source_ == 0) {
+            caption_reveal_source_ = g_timeout_add(40, on_caption_reveal_tick, this);
+        }
+        return;
+    }
+    {
+        const std::size_t max_overlap = std::min(shown.size(), target.size());
+        for (std::size_t k = max_overlap; k > 0; --k) {
+            bool equal = true;
+            for (std::size_t i = 0; i < k; ++i) {
+                if (shown[shown.size() - k + i] != target[i]) {
+                    equal = false;
+                    break;
+                }
+            }
+            if (equal) {
+                overlap = k;
+                break;
+            }
+        }
+    }
+    if (overlap == 0) {
+        if (caption_reveal_source_ != 0) {
+            g_source_remove(caption_reveal_source_);
+            caption_reveal_source_ = 0;
+        }
+        caption_queue_.clear();
+        caption_pending_.clear();
+        caption_exiting_ = false;
+        caption_displayed_ = effective;
+        apply_caption_text(effective);
+        return;
+    }
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: caption set effective_words=%zu shown=%zu overlap=%zu",
+                  target.size(), shown.size(), overlap);
+    }
+    caption_queue_.clear();
+    for (std::size_t i = overlap; i < target.size(); ++i) {
+        if (!caption_queue_.empty() || !caption_displayed_.empty()) {
+            caption_queue_ += ' ';
+        }
+        caption_queue_ += target[i];
+    }
+    if (caption_queue_.empty()) {
+        caption_displayed_ = effective;
+        apply_caption_text(effective);
+        return;
+    }
+    if (caption_reveal_source_ == 0) {
+        caption_reveal_source_ = g_timeout_add(40, on_caption_reveal_tick, this);
+    }
+}
+
+gboolean CompanionController::on_caption_reveal_tick(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const auto erase_front_chars = [](std::string& text, std::size_t chars) {
+        std::size_t removed = 0;
+        while (removed < chars && !text.empty()) {
+            const unsigned char lead = static_cast<unsigned char>(text[0]);
+            std::size_t len = lead < 0x80 ? 1 : (lead >= 0xF0 ? 4 : (lead >= 0xE0 ? 3 : 2));
+            len = std::min(len, text.size());
+            text.erase(0, len);
+            ++removed;
+        }
+    };
+    if (self->caption_exiting_) {
+        // Scroll-out: erase from the front at ~150 chars/s, then
+        // stream the pending caption (if any) in from empty.
+        erase_front_chars(self->caption_displayed_, 6);
+        self->apply_caption_text(self->caption_displayed_);
+        if (!self->caption_displayed_.empty()) {
+            return G_SOURCE_CONTINUE;
+        }
+        self->caption_exiting_ = false;
+        if (self->caption_pending_.empty()) {
+            self->caption_reveal_source_ = 0;
+            return G_SOURCE_REMOVE;
+        }
+        self->caption_queue_ = std::move(self->caption_pending_);
+        self->caption_pending_.clear();
+        return G_SOURCE_CONTINUE;
+    }
+    if (self->caption_queue_.empty()) {
+        self->caption_reveal_source_ = 0;
+        return G_SOURCE_REMOVE;
+    }
+    // Reveal ~2 UTF-8 characters per 40ms tick (~50 chars/s).
+    std::size_t take = std::min<std::size_t>(2, self->caption_queue_.size());
+    while (take < self->caption_queue_.size() &&
+           take < 4 &&
+           (static_cast<unsigned char>(self->caption_queue_[take]) & 0xC0) == 0x80) {
+        ++take; // don't split a multibyte character
+    }
+    self->caption_displayed_ += self->caption_queue_.substr(0, take);
+    self->caption_queue_.erase(0, take);
+    // Symmetric scroll: as new words land, the oldest characters
+    // leave from the front at the same pace (teleprompter-style) —
+    // disappearing is as smooth as appearing. Never show more
+    // than limit+1 words (the +1 is the word streaming in).
+    {
+        std::size_t budget = 2;
+        while (budget > 0 &&
+               voice_split_words(self->caption_displayed_).size() >
+                   self->caption_limit_ + 1) {
+            erase_front_chars(self->caption_displayed_, 1);
+            --budget;
+        }
+    }
+    self->apply_caption_text(self->caption_displayed_);
+    if (self->caption_queue_.empty()) {
+        self->caption_reveal_source_ = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
 }
 
 namespace {
@@ -4097,6 +4403,8 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
         // phrase; sync the core reflex matcher so wake-prefixed reflex
         // forms match what the spotter actually listens for.
         core_.set_wake_phrase(voice_config_.wake.phrase);
+        core_.set_reflex_phrases({voice_config_.mute_phrase, voice_config_.wait_phrase,
+                                voice_config_.new_session_phrase});
     }
     return voice_config_;
 }
@@ -4459,6 +4767,10 @@ void CompanionController::start_voice_spotting() {
                 fire_core(services::companion::CompanionEvent::voice_capture_failed());
             }
             set_subtitle("Voice unavailable: " + error);
+            g_warning("companion voice: capture died (%s); wake spotting "
+                      "will restart with backoff",
+                      error.c_str());
+            schedule_spotter_restart();
         });
     if (!captured) {
         voice_phase_ = VoicePhase::Idle;
@@ -4468,7 +4780,13 @@ void CompanionController::start_voice_spotting() {
         std::filesystem::path(stt_model), *server_bin,
         config.wake.phrase.empty() ? "Hey Assistant" : config.wake.phrase,
         [this]() { on_wake_spotted(); },
-        []() {
+        [this]() {
+            // Healthy again: forget the failure streak.
+            spotter_restart_attempts_ = 0;
+            if (spotter_restart_source_ != 0) {
+                g_source_remove(spotter_restart_source_);
+                spotter_restart_source_ = 0;
+            }
             if (voice_debug_enabled()) {
                 g_message("voice-debug: spotter READY");
             }
@@ -4479,6 +4797,10 @@ void CompanionController::start_voice_spotting() {
                 voice_phase_ = VoicePhase::Idle;
             }
             set_subtitle("Wake spotter unavailable: " + error);
+            g_warning("companion voice: wake spotter died (%s); will "
+                      "restart with backoff",
+                      error.c_str());
+            schedule_spotter_restart();
         });
     if (!spotting) {
         voice_capture_.stop();
@@ -4486,7 +4808,48 @@ void CompanionController::start_voice_spotting() {
     }
 }
 
+void CompanionController::schedule_spotter_restart() {
+    if (spotter_restart_source_ != 0) {
+        return; // one pending restart at a time
+    }
+    // Backoff 2s, 4s, 8s, then 15s steady — a dead helper/server must
+    // not spin, but a transient death heals in seconds, not at the
+    // next shell restart.
+    static constexpr guint kDelaysMs[] = {2000, 4000, 8000, 15000};
+    const guint delay =
+        kDelaysMs[std::clamp(spotter_restart_attempts_, 0, 3)];
+    ++spotter_restart_attempts_;
+    spotter_restart_source_ = g_timeout_add(delay, on_spotter_restart_timeout, this);
+}
+
+gboolean CompanionController::on_spotter_restart_timeout(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    self->spotter_restart_source_ = 0;
+    // Only heal from Idle: mid-conversation phases own the capture
+    // session already (their StopListening lands back in Spotting).
+    if (self->voice_phase_ == VoicePhase::Idle) {
+        g_warning("companion voice: restarting wake spotting (attempt %d)",
+                  self->spotter_restart_attempts_);
+        self->start_voice_spotting();
+    }
+    return G_SOURCE_REMOVE;
+}
+
 void CompanionController::stop_voice() {
+    wake_initiated_listen_ = false;
+    wake_from_hidden_ = false;
+    if (caption_reveal_source_ != 0) {
+        g_source_remove(caption_reveal_source_);
+        caption_reveal_source_ = 0;
+    }
+    caption_displayed_.clear();
+    caption_queue_.clear();
+    caption_pending_.clear();
+    caption_exiting_ = false;
+    if (spotter_restart_source_ != 0) {
+        g_source_remove(spotter_restart_source_);
+        spotter_restart_source_ = 0;
+    }
     stop_tts_playback();
     voice_capture_.stop();
     wake_spotter_.stop();
@@ -4506,6 +4869,16 @@ void CompanionController::on_wake_spotted() {
         return;
     }
     voice_phase_ = VoicePhase::Listening;
+    // Explicit user invocation: this listen session bypasses the
+    // proactivity-pause gate in effect translation (wake word works
+    // from any state; pause gates PROACTIVE surfaces only).
+    wake_initiated_listen_ = true;
+    wake_from_hidden_ = !revealed_;
+    set_subtitle("");
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: wake flags revealed=%d from_hidden=%d",
+                  revealed_ ? 1 : 0, wake_from_hidden_ ? 1 : 0);
+    }
     ++stt_generation_;
     // H5 (system hidden notes): full voice-modality note queued at
     // wake; rides the first spoken send. H5.1 follows on later sends.
@@ -4528,6 +4901,7 @@ void CompanionController::on_wake_spotted() {
     listening_ms_ = 0;
     last_loud_ms_ = 0;
     last_interim_ms_ = 0;
+    last_speech_ms_ = 0;
     fire_core(services::companion::CompanionEvent::wake_word_detected());
 }
 
@@ -4686,6 +5060,9 @@ gboolean CompanionController::on_strip_exit_phase2(gpointer data) {
     self->strip_phase_source_ = 0;
     self->strip_settle_applied_ = false;
     self->strip_animating_ = false;
+    if (voice_debug_enabled()) {
+        g_message("voice-debug: strip exit phase2 revealed=%d", self->revealed_ ? 1 : 0);
+    }
     if (self->revealed_) {
         // Chat slides DOWN from the top (clip open), same vertical
         // language as the enter path — no horizontal drift.
@@ -4746,6 +5123,16 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         return;
     }
     voice_strip_ = strip;
+    // Caption reveal state is per-surface: restart it clean in the
+    // new mode (the other label still holds the partial text).
+    if (caption_reveal_source_ != 0) {
+        g_source_remove(caption_reveal_source_);
+        caption_reveal_source_ = 0;
+    }
+    caption_displayed_.clear();
+    caption_queue_.clear();
+    caption_pending_.clear();
+    caption_exiting_ = false;
     if (strip && rail_view_ != "chat") {
         select_rail_view("chat"); // voice exchange lives in chat view
     }
@@ -4885,7 +5272,14 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
             return;
         }
         case VoicePhase::Listening: {
+            listening_ms_ += static_cast<int>(count) / 16;
             auto segments = vad_.feed(samples, count);
+            // Speech activity anchors the endpoint below: anything
+            // the VAD considers speech (in-segment, a just-emitted
+            // segment, or speech-level RMS) counts.
+            if (vad_.in_speech() || !segments.empty() || vad_.last_rms() >= 0.035) {
+                last_speech_ms_ = listening_ms_;
+            }
             if (voice_debug_enabled()) {
                 static thread_local int debug_frames = 0;
                 if (++debug_frames % 50 == 0) {
@@ -4902,11 +5296,11 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
                 enqueue_stt_job(std::move(segment.samples), false, false);
             }
             // Forced interim flush: continuous speech may never dip through
-            // the hangover; flushing every ~2.5s keeps interims flowing
+            // the hangover; flushing every ~1.8s keeps interims flowing
             // (which re-arm the core listen timer) and bounds latency.
             if (vad_.in_speech()) {
                 speech_ms_since_flush_ += static_cast<int>(count) / 16;
-                if (speech_ms_since_flush_ >= 2500) {
+                if (speech_ms_since_flush_ >= 1800) {
                     speech_ms_since_flush_ = 0;
                     if (auto forced = vad_.flush(); forced.has_value()) {
                         if (voice_debug_enabled()) {
@@ -4919,17 +5313,19 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
             } else {
                 speech_ms_since_flush_ = 0;
             }
-            // Level-based endpoint: 1s below clear-speech level after the
-            // last loud frame, or 2.5s after the last non-empty interim —
-            // independent of VAD segment state (room noise re-triggering
-            // onset must not strand a finished utterance).
-            listening_ms_ += static_cast<int>(count) / 16;
-            if (vad_.last_rms() >= 0.07) {
-                last_loud_ms_ = listening_ms_;
-            }
+            // Endpoint: 3.5s of REAL quiet after the last speech
+            // activity (see last_speech_ms_ above), and never while
+            // the VAD is inside a segment — generous enough for
+            // mid-sentence thinking pauses (owner direction: not
+            // being cut off beats response lag; interims stream live
+            // meanwhile). The previous rule (1s since the last
+            // >=0.07 RMS frame) finalized mid-sentence whenever the
+            // user spoke below "loud" — moderate-volume speech never
+            // refreshed the loud anchor. Room-noise re-triggering
+            // can't strand an utterance here because the anchor also
+            // needs transcribed text to exist.
             if (!utterance_finalizing_ && !utterance_text_.empty() &&
-                (listening_ms_ - last_loud_ms_ >= 1000 ||
-                 listening_ms_ - last_interim_ms_ >= 2500)) {
+                !vad_.in_speech() && listening_ms_ - last_speech_ms_ >= 3500) {
                 utterance_finalizing_ = true;
                 if (auto rest = vad_.flush(); rest.has_value()) {
                     enqueue_stt_job(std::move(rest->samples), false, false);
@@ -4938,12 +5334,16 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
             }
             return;
         }
+        case VoicePhase::Thinking:
+            // Barge-in watch during generation too: "wait" must be able
+            // to halt a reply that hasn't started speaking yet.
+            [[fallthrough]];
         case VoicePhase::Speaking: {
             // Barge-in watch: segments are transcribed; the core acts only
-            // on reflexes (mute/new-session) during playback. Forced flush
-            // keeps segments flowing under continuous TTS so an interrupting
-            // "mute" is transcribed within ~1s instead of waiting for a
-            // pause in playback.
+            // on reflexes (mute/wait/new-session) during playback and
+            // generation. Forced flush keeps segments flowing under
+            // continuous TTS so an interrupting command is transcribed
+            // within ~1s instead of waiting for a pause.
             auto segments = vad_.feed(samples, count);
             for (auto& segment : segments) {
                 speech_ms_since_flush_ = 0;
@@ -4963,7 +5363,6 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
             return;
         }
         case VoicePhase::Idle:
-        case VoicePhase::Thinking:
             return;
     }
 }
@@ -5069,9 +5468,13 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
             // currently-spoken chunk contains it). Exact reflex matches
             // are likewise echo-suppressed during playback.
             if ((voice_phase_ == VoicePhase::Speaking ||
-                 voice_phase_ == VoicePhase::Listening) &&
+                 voice_phase_ == VoicePhase::Listening ||
+                 voice_phase_ == VoicePhase::Thinking) &&
                 result.ok && !result.text.empty()) {
-                const ReflexMatcher matcher(voice_config().wake.phrase);
+                const ReflexMatcher matcher(
+                    voice_config().wake.phrase,
+                    {voice_config().mute_phrase, voice_config().wait_phrase,
+                     voice_config().new_session_phrase});
                 const ReflexAction action = matcher.match(result.text);
                 const std::string heard = voice_normalize_words(result.text);
                 bool echo = false;
@@ -5080,23 +5483,44 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                         voice_normalize_words(tts_session_->chunks[tts_play_index_]);
                     echo = !heard.empty() && spoken.find(heard) != std::string::npos;
                 }
-                const bool mute_word = !echo && voice_word_count(result.text) <= 3 &&
-                                       first_word_is(result.text, "mute");
+                // First-word tolerance for the configured mute/wait
+                // phrases (bleed transcripts rarely equal them
+                // exactly), bounded to short command-like utterances.
+                const auto first_word_of = [](const std::string& phrase) {
+                    const std::string normalized = voice_normalize_words(phrase);
+                    return normalized.substr(0, normalized.find(' '));
+                };
+                const auto first_word_tolerance = [&](const std::string& phrase) {
+                    const std::string first = first_word_of(phrase);
+                    const std::size_t bound =
+                        std::max<std::size_t>(3, voice_word_count(phrase) + 1);
+                    return !echo && !first.empty() &&
+                           voice_word_count(result.text) <= bound &&
+                           first_word_is(result.text, first);
+                };
+                const bool mute_word = first_word_tolerance(voice_config().mute_phrase);
+                const bool wait_word = first_word_tolerance(voice_config().wait_phrase);
                 if (voice_debug_enabled()) {
-                    g_message("voice-debug: barge text=%s action=%d mute_word=%d echo=%d",
+                    g_message("voice-debug: barge text=%s action=%d mute_word=%d wait_word=%d echo=%d",
                               result.text.c_str(), static_cast<int>(action),
-                              mute_word ? 1 : 0, echo ? 1 : 0);
+                              mute_word ? 1 : 0, wait_word ? 1 : 0, echo ? 1 : 0);
                 }
-                if (!echo && (mute_word || action == ReflexAction::Mute ||
+                if (!echo && (mute_word || wait_word || action == ReflexAction::Mute ||
+                             action == ReflexAction::Wait ||
                              action == ReflexAction::NewSession)) {
                     // H6 (system hidden notes): mute during playback —
                     // queue a trace (delivered on the NEXT user send)
                     // telling the agent roughly where playback reached.
                     // Only a brief snippet, never the unplayed text.
-                    // (Barge-in beyond reflexes doesn't exist yet: core
-                    // acts on mute/new-session only.)
+                    // (Wait gets the same snippet treatment: the
+                    // agent should know where playback reached.)
+                    const bool stop_word_is_wait =
+                        wait_word || action == ReflexAction::Wait;
                     if (voice_phase_ == VoicePhase::Speaking &&
-                        (mute_word || action == ReflexAction::Mute)) {
+                        (mute_word || wait_word || action == ReflexAction::Mute ||
+                         action == ReflexAction::Wait)) {
+                        const std::string stop_word =
+                            stop_word_is_wait ? "wait" : "mute";
                         std::string snippet;
                         if (tts_session_ &&
                             tts_play_index_ < tts_session_->chunks.size()) {
@@ -5106,7 +5530,7 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                         if (!snippet.empty()) {
                             push_context_trace(
                                 "System note: your previous spoken reply was "
-                                "cut off when the user said \"mute\". They "
+                                "cut off when the user said \"" + stop_word + "\". They "
                                 "heard it only up to around: \"" +
                                 snippet +
                                 "\". Everything after that point was never "
@@ -5117,7 +5541,7 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                         } else {
                             push_context_trace(
                                 "System note: your previous spoken reply was "
-                                "cut off when the user said \"mute\", "
+                                "cut off when the user said \"" + stop_word + "\", "
                                 "partway through your reply. Everything "
                                 "after that point was never played to them "
                                 "— don't assume they know it, and don't "
@@ -5126,8 +5550,13 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                         }
                     }
                     ++stt_generation_; // halt STT now; core exits voice too
+                    // Tolerance path (action==None): fire the canonical
+                    // configured phrase so the core matcher fires.
                     fire_core(CompanionEvent::speech_final(
-                        action == ReflexAction::None ? std::string("mute") : result.text));
+                        action != ReflexAction::None
+                            ? result.text
+                            : (mute_word ? voice_config().mute_phrase
+                                         : voice_config().wait_phrase)));
                     return;
                 }
             }
@@ -5169,6 +5598,24 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
         maybe_finalize_utterance();
         return;
     }
+    if (result.kind == VoiceResult::Kind::CustomCommandDone) {
+        // result.text carries "<phrase>\n<first output line or error>".
+        const std::size_t split = result.text.find('\n');
+        const std::string phrase =
+            split == std::string::npos ? result.text : result.text.substr(0, split);
+        const std::string detail =
+            split == std::string::npos ? std::string() : result.text.substr(split + 1);
+        if (result.ok) {
+            set_subtitle("Ran \u201c" + phrase + "\u201d" +
+                         (detail.empty() ? std::string() : " \u2014 " + detail));
+        } else {
+            g_warning("companion voice: custom command failed (%s): %s",
+                      phrase.c_str(), detail.c_str());
+            set_subtitle("Command failed: " + phrase +
+                         (detail.empty() ? std::string() : " \u2014 " + detail));
+        }
+        return;
+    }
     if (result.kind == VoiceResult::Kind::TtsSynthDone) {
         if (voice_debug_enabled()) {
             g_message("voice-debug: TTS synth chunk %zu ok=%d %s", result.chunk_index,
@@ -5208,10 +5655,17 @@ void CompanionController::maybe_finalize_utterance() {
     utterance_finalizing_ = false;
     const std::string final_text = utterance_text_;
     utterance_text_.clear();
-    voice_phase_ = VoicePhase::Thinking;
     if (voice_debug_enabled()) {
         g_message("voice-debug: FINAL -> %s", final_text.c_str());
     }
+    // Custom voice commands intercept BEFORE the agent send (and
+    // after internal reflexes, which the core owns): run locally,
+    // stay in Listening so the conversation continues uninterrupted.
+    if (const VoiceCommandRule* rule = match_custom_voice_command(final_text)) {
+        run_custom_voice_command(*rule);
+        return;
+    }
+    voice_phase_ = VoicePhase::Thinking;
     fire_core(services::companion::CompanionEvent::speech_final(final_text));
 }
 
@@ -5273,6 +5727,7 @@ void CompanionController::start_tts_playback(const std::string& text,
 }
 
 void CompanionController::stop_tts_playback() {
+    caption_progress_active_ = false;
     ++tts_generation_;
     if (tts_session_) {
         tts_session_->cancelled.store(true);
@@ -5290,6 +5745,83 @@ void CompanionController::stop_tts_playback() {
     tts_playing_ = false;
     tts_play_index_ = 0;
     tts_canned_ = false;
+}
+
+void CompanionController::begin_chunk_caption(const std::string& chunk,
+                                              const std::string& wav_path) {
+    caption_words_ = voice_split_words(chunk);
+    caption_word_start_ = 0;
+    caption_chunk_start_us_ = g_get_monotonic_time();
+    caption_chunk_duration_us_ = voice_wav_duration_us(wav_path);
+    if (caption_chunk_duration_us_ <= 0) {
+        // Estimate ~400ms per word so the window still advances.
+        caption_chunk_duration_us_ =
+            static_cast<gint64>(caption_words_.size()) * 400000;
+    }
+    caption_progress_active_ = !caption_words_.empty();
+    caption_last_advance_us_ = 0;
+    // Stream the new chunk in instead of snapping the whole window
+    // in (same treatment as user interims): scroll the previous
+    // chunk's caption out, then let set_subtitle reveal this
+    // chunk's first window character by character.
+    set_subtitle("");
+    if (caption_words_.size() <= 14) {
+        set_subtitle(chunk);
+    } else {
+        std::string window;
+        for (std::size_t i = 0; i < 14; ++i) {
+            if (!window.empty()) {
+                window += ' ';
+            }
+            window += caption_words_[i];
+        }
+        set_subtitle(window);
+    }
+}
+
+void CompanionController::tick_chunk_caption() {
+    if (!caption_progress_active_ || caption_words_.empty() ||
+        caption_chunk_duration_us_ <= 0) {
+        return;
+    }
+    // Deliberately conservative sync: the estimate assumes uniform
+    // word timing, but real speech pauses and stretches — running
+    // the caption AT the estimate puts it audibly ahead of the
+    // voice. So: 150ms onset offset (player spawn latency), a
+    // 2-word lag behind the estimate, and at most one word of
+    // advance per 280ms. The caption trails the audio slightly,
+    // which reads as synced; ahead reads as broken.
+    const gint64 now_us = g_get_monotonic_time();
+    const gint64 elapsed_us =
+        std::max<gint64>(0, now_us - caption_chunk_start_us_ - 150000);
+    const double frac = std::clamp(
+        static_cast<double>(elapsed_us) /
+            static_cast<double>(caption_chunk_duration_us_),
+        0.0, 1.0);
+    const std::size_t estimated =
+        static_cast<std::size_t>(frac * caption_words_.size());
+    std::size_t target = estimated >= 2 ? estimated - 2 : 0;
+    if (caption_words_.size() > 14) {
+        target = std::min(target, caption_words_.size() - 14);
+    }
+    if (target <= caption_word_start_) {
+        return;
+    }
+    if (caption_last_advance_us_ != 0 &&
+        now_us - caption_last_advance_us_ < 280000) {
+        return; // rate limit: stream slowly, one word at a time
+    }
+    caption_word_start_ = std::min(target, caption_word_start_ + 1);
+    caption_last_advance_us_ = now_us;
+    std::string window;
+    for (std::size_t i = caption_word_start_;
+         i < caption_words_.size() && i < caption_word_start_ + 14; ++i) {
+        if (!window.empty()) {
+            window += ' ';
+        }
+        window += caption_words_[i];
+    }
+    set_subtitle(window);
 }
 
 void CompanionController::tts_cleanup_files() {
@@ -5388,7 +5920,7 @@ void CompanionController::tts_try_play_next() {
         player_ctx->player = player;
         tts_player_ctx_ = player_ctx;
         tts_playing_ = true;
-        set_subtitle(tts_session_->chunks[tts_play_index_]);
+        begin_chunk_caption(tts_session_->chunks[tts_play_index_], wav_copy);
         auto* holder = new TtsPlayerHolder{player_ctx, this, tts_generation_};
         g_subprocess_wait_async(player, nullptr, &on_tts_player_done, holder);
         return;
@@ -5572,6 +6104,10 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                                    JsonValue(static_cast<long long>(caps.stt_runtime_max_bytes)));
             caps_json.emplace_back("stt_model_max_bytes",
                                    JsonValue(static_cast<long long>(caps.stt_model_max_bytes)));
+            caps_json.emplace_back("tts_runtime_max_bytes",
+                                   JsonValue(static_cast<long long>(caps.tts_runtime_max_bytes)));
+            caps_json.emplace_back("tts_model_max_bytes",
+                                   JsonValue(static_cast<long long>(caps.tts_model_max_bytes)));
             root.emplace_back("model_size_caps", JsonValue(std::move(caps_json)));
         }
         if (!voice_config_present_) {
@@ -5622,9 +6158,9 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             if (config.tts.backend == VoiceBackend::Cloud) {
                 cloud_ready(config.tts, ready, detail);
             } else {
-                const VoiceSetupResult linnet = probe_linnet_tts(config.tts);
-                ready = linnet.ok;
-                detail = linnet.ok ? linnet.detail : linnet.error;
+                const VoiceSetupResult pocket = probe_pocket_tts(config.tts);
+                ready = pocket.ok;
+                detail = pocket.ok ? pocket.detail : pocket.error;
             }
             root.emplace_back("tts", engine_json(config.tts, ready, detail));
         }
@@ -5728,6 +6264,8 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         voice_config_ = std::move(candidate);
         voice_config_present_ = true; // H-04: a saved config ends fresh-install state
         core_.set_wake_phrase(voice_config_.wake.phrase); // H-05: keep reflex matcher in sync
+        core_.set_reflex_phrases({voice_config_.mute_phrase, voice_config_.wait_phrase,
+                                voice_config_.new_session_phrase});
         if (enabled_override.has_value()) {
             // H-03: apply the consent gate immediately, not at restart.
             if (voice_config_.enabled) {
@@ -6098,7 +6636,23 @@ void CompanionController::refresh_transient_status() {
     } else if (awaiting_reply_) {
         text = "Thinking\u2026";
     }
-    if (text.empty() || voice_strip_) {
+    if (voice_strip_) {
+        // Strip immersion: while the agent works, the pill caption
+        // itself becomes the status (interim text belongs to the
+        // Listening phase; playback chunks overwrite on SpeakText).
+        gtk_widget_set_visible(transient_status_label_, FALSE);
+        if (voice_phase_ == VoicePhase::Thinking) {
+            if (!active_tool_.empty()) {
+                set_subtitle(active_tool_.size() <= 18
+                                 ? "Calling " + active_tool_ + "\u2026"
+                                 : "Calling tools\u2026");
+            } else if (awaiting_reply_) {
+                set_subtitle("Thinking\u2026");
+            }
+        }
+        return;
+    }
+    if (text.empty()) {
         gtk_widget_set_visible(transient_status_label_, FALSE);
         return;
     }
@@ -6118,14 +6672,14 @@ void CompanionController::refresh_transient_status() {
     }
 }
 
-void CompanionController::on_surface_mode_toggled(GtkCheckButton* /*button*/,
+void CompanionController::on_surface_mode_toggled(GtkToggleButton* /*button*/,
                                                   gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
     if (self == nullptr || self->surface_voice_btn_ == nullptr) {
         return;
     }
-    const bool voice =
-        gtk_check_button_get_active(GTK_CHECK_BUTTON(self->surface_voice_btn_));
+    const bool voice = gtk_toggle_button_get_active(
+        GTK_TOGGLE_BUTTON(self->surface_voice_btn_));
     if (voice == self->proactive_surface_voice_) {
         return;
     }
@@ -6376,38 +6930,216 @@ void CompanionController::build_settings_page() {
         return;
     }
     auto* box = GTK_BOX(settings_page_);
-    const auto make_row = [&](const char* title) {
-        auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
-        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+    // Card factory: gold-diamond + serif title head over a tinted,
+    // rounded surface (hero cards get the gold-glow treatment). All
+    // sections share the grammar so the page reads as one system.
+    const auto make_card = [&](const char* title, bool hero = false) {
+        auto* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 9);
+        gtk_widget_add_css_class(card, "realmheart-companion-settings-card");
+        if (hero) {
+            gtk_widget_add_css_class(card,
+                                     "realmheart-companion-settings-card-hero");
+        }
+        auto* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+        auto* dia = gtk_label_new("\u25c6");
+        gtk_widget_add_css_class(dia, "realmheart-companion-settings-dia");
+        gtk_box_append(GTK_BOX(head), dia);
         auto* title_label = gtk_label_new(title);
-        gtk_widget_add_css_class(title_label, "realmheart-companion-list-title");
+        gtk_widget_add_css_class(title_label,
+                                 "realmheart-companion-settings-card-title");
         gtk_label_set_xalign(GTK_LABEL(title_label), 0.0f);
-        gtk_box_append(GTK_BOX(row), title_label);
-        gtk_box_append(box, row);
-        return row;
+        gtk_box_append(GTK_BOX(head), title_label);
+        gtk_box_append(GTK_BOX(card), head);
+        gtk_box_append(box, card);
+        return card;
     };
+    const auto make_caption = [&](const char* text) {
+        auto* caption = gtk_label_new(text);
+        gtk_widget_add_css_class(caption,
+                                 "realmheart-companion-settings-caption");
+        gtk_label_set_xalign(GTK_LABEL(caption), 0.0f);
+        return caption;
+    };
+
     auto* heading = gtk_label_new("Settings");
     gtk_widget_add_css_class(heading, "realmheart-companion-settings-heading");
     gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
     gtk_box_append(box, heading);
+    auto* subtitle = gtk_label_new("The companion, tuned to you.");
+    gtk_widget_add_css_class(subtitle, "realmheart-companion-list-detail");
+    gtk_label_set_xalign(GTK_LABEL(subtitle), 0.0f);
+    gtk_box_append(box, subtitle);
+    auto* rule = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(rule, "realmheart-companion-settings-rule");
+    gtk_box_append(box, rule);
 
+    // Voice (hero card): wake phrase + TTS voice — the two settings
+    // owners reach for most. The wake phrase rests as a gold pill
+    // button naming the current phrase; clicking it swaps in the
+    // editor row (entry + Apply/Cancel). Deep engine config stays
+    // with voice_configure.
+    {
+        auto* card = make_card("Voice", /*hero=*/true);
+        voice_summary_label_ = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(voice_summary_label_), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(voice_summary_label_), 0.0f);
+        gtk_widget_add_css_class(voice_summary_label_,
+                                 "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(card), voice_summary_label_);
+
+        // Wake phrase and TTS voice share ONE horizontal row: two
+        // labelled columns side by side. Clicking the wake pill drops
+        // the editor in below the row (entry, then Apply/Cancel at
+        // the bottom); the voice dropdown pops its menu downward.
+        auto* controls_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+
+        auto* wake_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+        gtk_widget_set_hexpand(wake_col, TRUE);
+        gtk_box_append(GTK_BOX(wake_col), make_caption("WAKE PHRASE"));
+        wake_phrase_btn_ = gtk_button_new_with_label("");
+        gtk_widget_add_css_class(wake_phrase_btn_,
+                                 "realmheart-companion-settings-phrase-btn");
+        gtk_widget_set_hexpand(wake_phrase_btn_, TRUE);
+        gtk_widget_set_tooltip_text(wake_phrase_btn_, "Change wake phrase");
+        g_signal_connect(wake_phrase_btn_, "clicked",
+                         G_CALLBACK(on_wake_phrase_btn_clicked), this);
+        gtk_box_append(GTK_BOX(wake_col), wake_phrase_btn_);
+        gtk_box_append(GTK_BOX(controls_row), wake_col);
+
+        auto* voice_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+        gtk_widget_set_hexpand(voice_col, TRUE);
+        gtk_box_append(GTK_BOX(voice_col), make_caption("TTS VOICE"));
+        tts_voice_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
+        gtk_widget_add_css_class(tts_voice_dropdown_,
+                                 "realmheart-companion-settings-dropdown");
+        gtk_widget_set_hexpand(tts_voice_dropdown_, TRUE);
+        g_signal_connect(tts_voice_dropdown_, "notify::selected",
+                         G_CALLBACK(on_tts_voice_changed), this);
+        gtk_box_append(GTK_BOX(voice_col), tts_voice_dropdown_);
+        gtk_box_append(GTK_BOX(controls_row), voice_col);
+        gtk_box_append(GTK_BOX(card), controls_row);
+
+        // Wake editor (hidden until the phrase pill is clicked):
+        // full-width entry on top, Apply/Cancel bottom-right below it.
+        wake_edit_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_set_visible(wake_edit_box_, FALSE);
+        wake_phrase_entry_ = gtk_entry_new();
+        gtk_widget_add_css_class(wake_phrase_entry_,
+                                 "realmheart-companion-settings-entry");
+        gtk_widget_set_hexpand(wake_phrase_entry_, TRUE);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(wake_phrase_entry_), "Hey Assistant");
+        g_signal_connect(wake_phrase_entry_, "activate",
+                         G_CALLBACK(on_wake_phrase_entry_activate), this);
+        gtk_box_append(GTK_BOX(wake_edit_box_), wake_phrase_entry_);
+        auto* wake_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_set_halign(wake_actions, GTK_ALIGN_END);
+        auto* wake_cancel = gtk_button_new_with_label("Cancel");
+        gtk_widget_add_css_class(wake_cancel,
+                                 "realmheart-companion-settings-btn");
+        g_signal_connect(wake_cancel, "clicked",
+                         G_CALLBACK(on_wake_phrase_cancel_clicked), this);
+        gtk_box_append(GTK_BOX(wake_actions), wake_cancel);
+        auto* wake_apply = gtk_button_new_with_label("Apply");
+        gtk_widget_add_css_class(wake_apply,
+                                 "realmheart-companion-settings-apply-btn");
+        g_signal_connect(wake_apply, "clicked",
+                         G_CALLBACK(on_wake_phrase_apply_clicked), this);
+        gtk_box_append(GTK_BOX(wake_actions), wake_apply);
+        gtk_box_append(GTK_BOX(wake_edit_box_), wake_actions);
+        gtk_box_append(GTK_BOX(card), wake_edit_box_);
+
+        tts_voice_detail_label_ = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(tts_voice_detail_label_), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(tts_voice_detail_label_), 0.0f);
+        gtk_widget_add_css_class(tts_voice_detail_label_,
+                                 "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(card), tts_voice_detail_label_);
+    }
+    // Spoken commands: internal reflex phrases (mute/wait/new
+    // session), editable. Saved on Enter or focus-out.
+    {
+        auto* card = make_card("Spoken commands");
+        auto* note = gtk_label_new(
+            "Said exactly, these act instantly instead of going to "
+            "the agent. Press Enter to save a change.");
+        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(card), note);
+        const auto make_phrase_row = [&](const char* title, GtkWidget** entry_out) {
+            auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+            auto* name = gtk_label_new(title);
+            gtk_widget_set_size_request(name, 104, -1);
+            gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
+            gtk_widget_add_css_class(name, "realmheart-companion-list-title");
+            gtk_box_append(GTK_BOX(row), name);
+            auto* entry = gtk_entry_new();
+            gtk_widget_add_css_class(entry, "realmheart-companion-settings-entry");
+            gtk_widget_set_hexpand(entry, TRUE);
+            g_signal_connect(entry, "activate",
+                             G_CALLBACK(on_reflex_phrase_activate), this);
+            g_signal_connect(entry, "focus-out-event",
+                             G_CALLBACK(on_reflex_phrase_focus_out), this);
+            gtk_box_append(GTK_BOX(row), entry);
+            gtk_box_append(GTK_BOX(card), row);
+            *entry_out = entry;
+        };
+        make_phrase_row("Mute", &mute_phrase_entry_);
+        make_phrase_row("Wait", &wait_phrase_entry_);
+        make_phrase_row("New session", &new_session_phrase_entry_);
+    }
+    // Custom voice commands: user phrase -> shell command, kept
+    // separate from the internal reflexes above (internal wins).
+    {
+        auto* card = make_card("Custom voice commands");
+        auto* note = gtk_label_new(
+            "Say the phrase during a voice conversation and the "
+            "command runs on this machine (in a shell). Internal "
+            "commands above always take precedence.");
+        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(card), note);
+        voice_commands_list_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_box_append(GTK_BOX(card), voice_commands_list_box_);
+        auto* add_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        custom_phrase_entry_ = gtk_entry_new();
+        gtk_widget_add_css_class(custom_phrase_entry_,
+                                 "realmheart-companion-settings-entry");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(custom_phrase_entry_), "Phrase you say");
+        gtk_box_append(GTK_BOX(add_row), custom_phrase_entry_);
+        custom_command_entry_ = gtk_entry_new();
+        gtk_widget_add_css_class(custom_command_entry_,
+                                 "realmheart-companion-settings-entry");
+        gtk_widget_set_hexpand(custom_command_entry_, TRUE);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(custom_command_entry_),
+                                       "Command to run");
+        gtk_box_append(GTK_BOX(add_row), custom_command_entry_);
+        auto* add_btn = gtk_button_new_with_label("Add");
+        gtk_widget_add_css_class(add_btn, "realmheart-companion-settings-apply-btn");
+        g_signal_connect(add_btn, "clicked",
+                         G_CALLBACK(on_custom_command_add_clicked), this);
+        gtk_box_append(GTK_BOX(add_row), add_btn);
+        gtk_box_append(GTK_BOX(card), add_row);
+    }
     // Agent picture (click avatar to change — same flow as transcript).
     {
-        auto* row = make_row("Agent picture");
+        auto* card = make_card("Agent picture");
         auto* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
         gtk_box_append(GTK_BOX(inner), make_avatar_widget(true));
         auto* note = gtk_label_new(
             "Click the picture to change it. Default: the packaged "
             "Realmheart icon; your choice persists on this machine.");
         gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+        gtk_label_set_width_chars(GTK_LABEL(note), 44); // wrap inside the card
         gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
         gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
         gtk_box_append(GTK_BOX(inner), note);
-        gtk_box_append(GTK_BOX(row), inner);
+        gtk_box_append(GTK_BOX(card), inner);
     }
     // Proactivity pause toggle (sentinel file is the mechanism).
     {
-        auto* row = make_row("Proactivity");
+        auto* card = make_card("Proactivity");
         auto* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
         pause_state_label_ = gtk_label_new("");
         gtk_widget_add_css_class(pause_state_label_,
@@ -6420,49 +7152,46 @@ void CompanionController::build_settings_page() {
         g_signal_connect(pause_btn_, "clicked",
                          G_CALLBACK(on_pause_toggle_clicked), this);
         gtk_box_append(GTK_BOX(inner), pause_btn_);
-        gtk_box_append(GTK_BOX(row), inner);
+        gtk_box_append(GTK_BOX(card), inner);
     }
-    // Proactive surfacing mode (sentinel file is the mechanism).
+    // Proactive surfacing mode (sentinel file is the mechanism), as a
+    // two-way segmented pill instead of bare radio rows.
     {
-        auto* row = make_row("Proactive surfacing");
-        surface_text_btn_ =
-            gtk_check_button_new_with_label("Text \u2014 widget pulls down");
-        surface_voice_btn_ =
-            gtk_check_button_new_with_label("Voice \u2014 strip + spoken reply");
-        gtk_check_button_set_group(GTK_CHECK_BUTTON(surface_voice_btn_),
-                                   GTK_CHECK_BUTTON(surface_text_btn_));
-        gtk_widget_add_css_class(surface_text_btn_,
-                                 "realmheart-companion-list-detail");
-        gtk_widget_add_css_class(surface_voice_btn_,
-                                 "realmheart-companion-list-detail");
+        auto* card = make_card("Proactive surfacing");
+        surface_text_btn_ = gtk_toggle_button_new_with_label("Text");
+        surface_voice_btn_ = gtk_toggle_button_new_with_label("Voice");
+        gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(surface_voice_btn_),
+                                    GTK_TOGGLE_BUTTON(surface_text_btn_));
+        for (GtkWidget* btn : {surface_text_btn_, surface_voice_btn_}) {
+            gtk_widget_add_css_class(btn, "realmheart-companion-settings-seg");
+            gtk_widget_set_hexpand(btn, TRUE);
+        }
         g_signal_connect(surface_voice_btn_, "toggled",
                          G_CALLBACK(on_surface_mode_toggled), this);
         g_signal_connect(surface_text_btn_, "toggled",
                          G_CALLBACK(on_surface_mode_toggled), this);
-        auto* mode_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-        gtk_box_append(GTK_BOX(mode_box), surface_text_btn_);
-        gtk_box_append(GTK_BOX(mode_box), surface_voice_btn_);
-        gtk_box_append(GTK_BOX(row), mode_box);
-    }
-    // Voice summary (read-only; editing stays with voice_configure).
-    {
-        auto* row = make_row("Voice");
-        voice_summary_label_ = gtk_label_new("");
-        gtk_label_set_wrap(GTK_LABEL(voice_summary_label_), TRUE);
-        gtk_label_set_xalign(GTK_LABEL(voice_summary_label_), 0.0f);
-        gtk_widget_add_css_class(voice_summary_label_,
-                                 "realmheart-companion-list-detail");
-        gtk_box_append(GTK_BOX(row), voice_summary_label_);
+        auto* seg_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(seg_box, "linked");
+        gtk_box_append(GTK_BOX(seg_box), surface_text_btn_);
+        gtk_box_append(GTK_BOX(seg_box), surface_voice_btn_);
+        gtk_box_append(GTK_BOX(card), seg_box);
+        auto* note = gtk_label_new(
+            "Text pulls the widget down in silence. Voice wakes the "
+            "strip and speaks the reply aloud.");
+        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(card), note);
     }
     // Heartbeat summary (read-only mirror of schedules.yaml + budget).
     {
-        auto* row = make_row("Heartbeat");
+        auto* card = make_card("Heartbeat");
         heartbeat_summary_label_ = gtk_label_new("");
         gtk_label_set_wrap(GTK_LABEL(heartbeat_summary_label_), TRUE);
         gtk_label_set_xalign(GTK_LABEL(heartbeat_summary_label_), 0.0f);
         gtk_widget_add_css_class(heartbeat_summary_label_,
                                  "realmheart-companion-list-detail");
-        gtk_box_append(GTK_BOX(row), heartbeat_summary_label_);
+        gtk_box_append(GTK_BOX(card), heartbeat_summary_label_);
     }
     auto* footnote = gtk_label_new(
         "Deep configuration lives in ~/.config/realmheart/proactivity/config/ "
@@ -6484,10 +7213,10 @@ void CompanionController::refresh_settings_view() {
         gtk_button_set_label(GTK_BUTTON(pause_btn_), paused ? "Resume" : "Pause");
     }
     if (surface_voice_btn_ != nullptr && surface_text_btn_ != nullptr) {
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(surface_voice_btn_),
-                                    proactive_surface_voice_);
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(surface_text_btn_),
-                                    !proactive_surface_voice_);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(surface_voice_btn_),
+                                     proactive_surface_voice_);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(surface_text_btn_),
+                                     !proactive_surface_voice_);
     }
     if (voice_summary_label_ != nullptr) {
         const services::companion::VoiceConfig& config = voice_config();
@@ -6503,6 +7232,80 @@ void CompanionController::refresh_settings_view() {
         }
         gtk_label_set_text(GTK_LABEL(voice_summary_label_), text.c_str());
     }
+    if (wake_phrase_btn_ != nullptr) {
+        // Resting state: the pill button just names the current phrase.
+        const services::companion::VoiceConfig& config = voice_config();
+        const std::string phrase = config.wake.phrase.empty()
+                                       ? std::string("Hey Assistant")
+                                       : config.wake.phrase;
+        gtk_button_set_label(GTK_BUTTON(wake_phrase_btn_),
+                             ("\u201c" + phrase + "\u201d").c_str());
+    }
+    if (wake_phrase_entry_ != nullptr &&
+        !gtk_widget_has_focus(wake_phrase_entry_)) {
+        // Never clobber text the user is mid-edit on.
+        const services::companion::VoiceConfig& config = voice_config();
+        gtk_editable_set_text(GTK_EDITABLE(wake_phrase_entry_),
+                           config.wake.phrase.c_str());
+    }
+    if (tts_voice_detail_label_ != nullptr) {
+        const services::companion::VoiceConfig& config = voice_config();
+        gtk_label_set_text(
+            GTK_LABEL(tts_voice_detail_label_),
+            config.tts.backend == services::companion::VoiceBackend::Local
+                ? "Pocket TTS \u00b7 English 18.2M \u00b7 27 voices"
+                : "Cloud endpoint voice");
+    }
+    if (tts_voice_dropdown_ != nullptr) {
+        const services::companion::VoiceConfig& config = voice_config();
+        using namespace services::companion;
+        std::vector<const char*> items;
+        std::vector<std::string> owned;
+        owned.reserve(pocket_tts_voices().size() + 1); // keep c_str()s stable
+        const bool custom =
+            !config.tts.voice.empty() &&
+            !pocket_tts_is_catalog_voice(config.tts.voice);
+        if (custom) {
+            owned.push_back(config.tts.voice);
+            items.push_back(owned.back().c_str());
+        }
+        for (const std::string& voice : pocket_tts_voices()) {
+            owned.push_back(voice);
+            items.push_back(owned.back().c_str());
+        }
+        items.push_back(nullptr);
+        const bool local_tts = config.tts.backend == VoiceBackend::Local;
+        gtk_widget_set_sensitive(tts_voice_dropdown_, local_tts);
+        GtkStringList* model = gtk_string_list_new(items.data());
+        // Model replacement + selection both emit notify::selected;
+        // the sync guard keeps the callback from treating index 0 as
+        // a user voice change (refresh -> commit -> refresh loop).
+        voice_dropdown_syncing_ = true;
+        gtk_drop_down_set_model(GTK_DROP_DOWN(tts_voice_dropdown_),
+                                G_LIST_MODEL(model));
+        g_object_unref(model);
+        guint active = 0;
+        for (guint i = 0; i < owned.size(); ++i) {
+            if (owned[i] == config.tts.voice) {
+                active = i;
+                break;
+            }
+        }
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(tts_voice_dropdown_), active);
+        voice_dropdown_syncing_ = false;
+    }
+    {
+        const services::companion::VoiceConfig& config = voice_config();
+        const auto sync_entry = [](GtkWidget* entry, const std::string& value) {
+            if (entry != nullptr && !gtk_widget_has_focus(entry)) {
+                gtk_editable_set_text(GTK_EDITABLE(entry), value.c_str());
+            }
+        };
+        sync_entry(mute_phrase_entry_, config.mute_phrase);
+        sync_entry(wait_phrase_entry_, config.wait_phrase);
+        sync_entry(new_session_phrase_entry_, config.new_session_phrase);
+    }
+    refresh_voice_commands_list();
     if (heartbeat_summary_label_ != nullptr) {
         std::string enabled = "unknown";
         std::string every = "30m";
@@ -6568,6 +7371,489 @@ void CompanionController::on_pause_toggle_clicked(GtkButton* /*button*/,
             out.close();
             self->set_subtitle("Proactivity paused");
         }
+    }
+    self->refresh_settings_view();
+}
+
+bool CompanionController::commit_voice_config(
+    services::companion::VoiceConfig candidate, bool rewire_wake) {
+    using namespace services::companion;
+    if (!candidate.save_to(companion_voice_config_path(), voice_config_load_error_)) {
+        set_subtitle("Voice settings could not be saved: " + voice_config_load_error_);
+        g_warning("companion voice settings: save failed: %s",
+                  voice_config_load_error_.c_str());
+        return false;
+    }
+    voice_config_load_error_.clear();
+    voice_config_ = std::move(candidate);
+    voice_config_present_ = true;
+    core_.set_wake_phrase(voice_config_.wake.phrase);
+        core_.set_reflex_phrases({voice_config_.mute_phrase, voice_config_.wait_phrase,
+                                voice_config_.new_session_phrase});
+    if (rewire_wake) {
+        // Same immediate rewire as a wake voice_configure (M-20): the
+        // running spotter picks the new phrase up now, not at restart.
+        wake_spotter_.stop();
+        voice_capture_.stop();
+        if (voice_phase_ == VoicePhase::Spotting) {
+            voice_phase_ = VoicePhase::Idle;
+        }
+        start_voice_spotting();
+    }
+    return true;
+}
+
+void CompanionController::ensure_voice_commands_loaded() {
+    if (voice_commands_loaded_) {
+        return;
+    }
+    voice_commands_loaded_ = true;
+    voice_commands_.clear();
+    const std::filesystem::path path =
+        services::companion::companion_voice_dir() / "voice-commands.json";
+    std::ifstream in(path);
+    if (!in) {
+        return;
+    }
+    const std::string text{std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>()};
+    std::string error;
+    const auto parsed = services::companion::JsonValue::parse(text, &error);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return;
+    }
+    const services::companion::JsonValue* commands = parsed->find("commands");
+    if (commands == nullptr || commands->as_array() == nullptr) {
+        return;
+    }
+    for (const services::companion::JsonValue& item : *commands->as_array()) {
+        if (!item.is_object() || voice_commands_.size() >= 32) {
+            continue;
+        }
+        const services::companion::JsonValue* phrase = item.find("phrase");
+        const services::companion::JsonValue* command = item.find("command");
+        if (phrase == nullptr || !phrase->is_string() || command == nullptr ||
+            !command->is_string()) {
+            continue;
+        }
+        VoiceCommandRule rule{phrase->as_string(), command->as_string()};
+        if (!rule.phrase.empty() && !rule.command.empty()) {
+            voice_commands_.push_back(std::move(rule));
+        }
+    }
+}
+
+bool CompanionController::save_voice_commands() {
+    services::companion::JsonValue::Object root;
+    services::companion::JsonValue::Array items;
+    for (const VoiceCommandRule& rule : voice_commands_) {
+        services::companion::JsonValue::Object item;
+        item.emplace_back("phrase", services::companion::JsonValue(rule.phrase));
+        item.emplace_back("command", services::companion::JsonValue(rule.command));
+        items.emplace_back(services::companion::JsonValue(std::move(item)));
+    }
+    root.emplace_back("commands", services::companion::JsonValue(std::move(items)));
+    const std::filesystem::path path =
+        services::companion::companion_voice_dir() / "voice-commands.json";
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out << services::companion::JsonValue(std::move(root)).dump() << '\n';
+        if (!out) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+const CompanionController::VoiceCommandRule*
+CompanionController::match_custom_voice_command(const std::string& utterance) {
+    ensure_voice_commands_loaded();
+    if (voice_commands_.empty()) {
+        return nullptr;
+    }
+    // Internal reflexes always win (separate systems, internal first).
+    const services::companion::ReflexMatcher matcher(
+        voice_config().wake.phrase,
+        {voice_config().mute_phrase, voice_config().wait_phrase,
+         voice_config().new_session_phrase});
+    if (matcher.match(utterance) != services::companion::ReflexAction::None) {
+        return nullptr;
+    }
+    std::string body = voice_normalize_words(utterance);
+    const std::string wake = voice_normalize_words(voice_config().wake.phrase);
+    if (!wake.empty() && body.rfind(wake + " ", 0) == 0) {
+        body = body.substr(wake.size() + 1);
+    }
+    for (const VoiceCommandRule& rule : voice_commands_) {
+        if (!body.empty() && body == voice_normalize_words(rule.phrase)) {
+            return &rule;
+        }
+    }
+    return nullptr;
+}
+
+void CompanionController::run_custom_voice_command(const VoiceCommandRule& rule) {
+    // Runs in a shell on THIS machine (the user typed it in Settings).
+    // Bounded like every other external command: 15s deadline, capped
+    // output; completion marshals back as a subtitle.
+    set_subtitle("Running \u201c" + rule.phrase + "\u201d\u2026");
+    auto ctx = voice_ctx_;
+    CompanionController* self = this;
+    const std::string phrase = rule.phrase;
+    const std::string command = rule.command;
+    std::thread([ctx, self, phrase, command]() mutable {
+        VoiceResult result;
+        result.kind = VoiceResult::Kind::CustomCommandDone;
+        core::CommandOptions options;
+        options.deadline = std::chrono::seconds(15);
+        options.terminate_grace = std::chrono::milliseconds(500);
+        options.max_output_bytes = 64 * 1024;
+        const core::CommandResult run =
+            core::run_capture({"sh", "-c", command}, options);
+        result.ok = run.succeeded();
+        std::string detail;
+        if (result.ok) {
+            detail = core::trim(run.output);
+            const std::size_t nl = detail.find('\n');
+            if (nl != std::string::npos) {
+                detail = detail.substr(0, nl);
+            }
+            if (detail.size() > 80) {
+                detail.resize(80);
+                detail += "\u2026";
+            }
+        } else {
+            detail = core::command_failure_detail(run, "command failure");
+            if (detail.size() > 80) {
+                detail.resize(80);
+                detail += "\u2026";
+            }
+        }
+        result.text = phrase + "\n" + detail;
+        marshal_voice_result(ctx, self, std::move(result));
+    }).detach();
+}
+
+void CompanionController::apply_wake_phrase_from_settings() {
+    if (wake_phrase_entry_ == nullptr) {
+        return;
+    }
+    const char* raw = gtk_editable_get_text(GTK_EDITABLE(wake_phrase_entry_));
+    const std::string phrase = core::trim(raw != nullptr ? raw : "");
+    bool has_letter = false;
+    bool has_control = false;
+    for (const unsigned char ch : phrase) {
+        if (ch < 0x20 || ch == 0x7f) {
+            has_control = true;
+        }
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            has_letter = true;
+        }
+    }
+    if (phrase.empty() || !has_letter || has_control || phrase.size() > 48) {
+        set_subtitle("Wake phrase needs letters (max 48 characters)");
+        refresh_settings_view();
+        return;
+    }
+    if (phrase == voice_config().wake.phrase) {
+        set_subtitle("Wake phrase unchanged");
+        set_wake_editor_visible(false);
+        refresh_settings_view();
+        return;
+    }
+    services::companion::VoiceConfig candidate = voice_config();
+    candidate.wake.phrase = phrase;
+    if (commit_voice_config(std::move(candidate), /*rewire_wake=*/true)) {
+        set_subtitle("Wake phrase set to \u201c" + phrase + "\u201d");
+        set_wake_editor_visible(false);
+    }
+    refresh_settings_view();
+}
+
+void CompanionController::set_wake_editor_visible(bool visible) {
+    // The phrase pill stays in the shared controls row; the editor
+    // (entry + Apply/Cancel) drops in below it while editing.
+    if (wake_edit_box_ != nullptr) {
+        gtk_widget_set_visible(wake_edit_box_, visible);
+    }
+}
+
+void CompanionController::on_wake_phrase_btn_clicked(GtkButton* /*button*/,
+                                                     gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->wake_phrase_entry_ == nullptr) {
+        return;
+    }
+    self->set_wake_editor_visible(true);
+    gtk_editable_set_text(GTK_EDITABLE(self->wake_phrase_entry_),
+                          self->voice_config().wake.phrase.c_str());
+    gtk_widget_grab_focus(self->wake_phrase_entry_);
+    gtk_editable_select_region(GTK_EDITABLE(self->wake_phrase_entry_), 0, -1);
+}
+
+void CompanionController::on_wake_phrase_cancel_clicked(GtkButton* /*button*/,
+                                                        gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->set_wake_editor_visible(false);
+        self->refresh_settings_view();
+    }
+}
+
+void CompanionController::apply_reflex_phrase_from_settings(GtkEntry* entry) {
+    if (entry == nullptr) {
+        return;
+    }
+    std::string* target = nullptr;
+    const char* what = "";
+    if (entry == GTK_ENTRY(mute_phrase_entry_)) {
+        target = &voice_config().mute_phrase;
+        what = "Mute";
+    } else if (entry == GTK_ENTRY(wait_phrase_entry_)) {
+        target = &voice_config().wait_phrase;
+        what = "Wait";
+    } else if (entry == GTK_ENTRY(new_session_phrase_entry_)) {
+        target = &voice_config().new_session_phrase;
+        what = "New session";
+    }
+    if (target == nullptr) {
+        return;
+    }
+    const char* raw = gtk_editable_get_text(GTK_EDITABLE(entry));
+    const std::string phrase = core::trim(raw != nullptr ? raw : "");
+    bool control = false;
+    for (const unsigned char ch : phrase) {
+        control = control || ch < 0x20 || ch == 0x7f;
+    }
+    const bool is_new_session = entry == GTK_ENTRY(new_session_phrase_entry_);
+    const bool valid_shape =
+        !control && phrase.size() <= 64 &&
+        (is_new_session || !voice_normalize_words(phrase).empty());
+    if (!valid_shape) {
+        set_subtitle(std::string(what) +
+                     " phrase needs words (max 64 characters)");
+        refresh_settings_view();
+        return;
+    }
+    if (phrase == *target) {
+        return;
+    }
+    services::companion::VoiceConfig candidate = voice_config();
+    if (entry == GTK_ENTRY(mute_phrase_entry_)) {
+        if (voice_normalize_words(phrase) ==
+            voice_normalize_words(candidate.wait_phrase)) {
+            set_subtitle("Mute and Wait phrases must differ");
+            refresh_settings_view();
+            return;
+        }
+        candidate.mute_phrase = phrase;
+    } else if (entry == GTK_ENTRY(wait_phrase_entry_)) {
+        if (voice_normalize_words(phrase) ==
+            voice_normalize_words(candidate.mute_phrase)) {
+            set_subtitle("Mute and Wait phrases must differ");
+            refresh_settings_view();
+            return;
+        }
+        candidate.wait_phrase = phrase;
+    } else {
+        candidate.new_session_phrase = phrase;
+    }
+    if (commit_voice_config(std::move(candidate), /*rewire_wake=*/false)) {
+        set_subtitle(phrase.empty()
+                         ? "Custom new-session phrase cleared (canonical "
+                           "forms still work)"
+                         : std::string(what) + " phrase set to \u201c" + phrase +
+                               "\u201d");
+    }
+    refresh_settings_view();
+}
+
+void CompanionController::on_reflex_phrase_activate(GtkEntry* entry, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->apply_reflex_phrase_from_settings(entry);
+    }
+}
+
+gboolean CompanionController::on_reflex_phrase_focus_out(GtkWidget* widget,
+                                                         GdkEvent* /*event*/,
+                                                         gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->apply_reflex_phrase_from_settings(GTK_ENTRY(widget));
+    }
+    return FALSE;
+}
+
+void CompanionController::refresh_voice_commands_list() {
+    if (voice_commands_list_box_ == nullptr) {
+        return;
+    }
+    ensure_voice_commands_loaded();
+    clear_box_children(voice_commands_list_box_);
+    if (voice_commands_.empty()) {
+        auto* empty = gtk_label_new("No custom commands yet \u2014 add one below.");
+        gtk_widget_add_css_class(empty, "realmheart-companion-list-detail");
+        gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
+        gtk_box_append(GTK_BOX(voice_commands_list_box_), empty);
+        return;
+    }
+    for (std::size_t i = 0; i < voice_commands_.size(); ++i) {
+        const VoiceCommandRule& rule = voice_commands_[i];
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        auto* phrase = gtk_label_new(("\u201c" + rule.phrase + "\u201d").c_str());
+        gtk_widget_add_css_class(phrase, "realmheart-companion-list-title");
+        gtk_label_set_xalign(GTK_LABEL(phrase), 0.0f);
+        gtk_box_append(GTK_BOX(row), phrase);
+        auto* command = gtk_label_new(rule.command.c_str());
+        gtk_widget_add_css_class(command, "realmheart-companion-list-detail");
+        gtk_label_set_ellipsize(GTK_LABEL(command), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(command, TRUE);
+        gtk_label_set_xalign(GTK_LABEL(command), 0.0f);
+        gtk_box_append(GTK_BOX(row), command);
+        auto* del = gtk_button_new_with_label("Delete");
+        gtk_widget_add_css_class(del, "realmheart-companion-settings-btn");
+        g_object_set_data(G_OBJECT(del), "voice-command-index",
+                          GINT_TO_POINTER(static_cast<int>(i) + 1));
+        g_signal_connect(del, "clicked",
+                         G_CALLBACK(on_custom_command_delete_clicked), this);
+        gtk_box_append(GTK_BOX(row), del);
+        gtk_box_append(GTK_BOX(voice_commands_list_box_), row);
+    }
+}
+
+void CompanionController::on_custom_command_add_clicked(GtkButton* /*button*/,
+                                                        gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->custom_phrase_entry_ == nullptr ||
+        self->custom_command_entry_ == nullptr) {
+        return;
+    }
+    const char* raw_phrase =
+        gtk_editable_get_text(GTK_EDITABLE(self->custom_phrase_entry_));
+    const char* raw_command =
+        gtk_editable_get_text(GTK_EDITABLE(self->custom_command_entry_));
+    const std::string phrase = core::trim(raw_phrase != nullptr ? raw_phrase : "");
+    const std::string command =
+        core::trim(raw_command != nullptr ? raw_command : "");
+    const auto invalid = [&](const std::string& message) {
+        self->set_subtitle(message);
+    };
+    if (voice_normalize_words(phrase).empty() || phrase.size() > 48 ||
+        command.empty() || command.size() > 512 ||
+        command.find('\n') != std::string::npos) {
+        invalid("Custom command needs a phrase and a command (max 512 chars)");
+        return;
+    }
+    self->ensure_voice_commands_loaded();
+    const std::string normalized = voice_normalize_words(phrase);
+    const services::companion::ReflexMatcher matcher(
+        self->voice_config().wake.phrase,
+        {self->voice_config().mute_phrase, self->voice_config().wait_phrase,
+         self->voice_config().new_session_phrase});
+    if (matcher.match(phrase) != services::companion::ReflexAction::None) {
+        invalid("\u201c" + phrase +
+                "\u201d is an internal spoken command \u2014 pick different wording");
+        return;
+    }
+    for (const VoiceCommandRule& rule : self->voice_commands_) {
+        if (voice_normalize_words(rule.phrase) == normalized) {
+            invalid("That phrase already has a custom command");
+            return;
+        }
+    }
+    if (self->voice_commands_.size() >= 32) {
+        invalid("Custom command list is full (32 max)");
+        return;
+    }
+    self->voice_commands_.push_back(VoiceCommandRule{phrase, command});
+    if (!self->save_voice_commands()) {
+        self->voice_commands_.pop_back();
+        invalid("Could not save custom commands");
+        return;
+    }
+    gtk_editable_set_text(GTK_EDITABLE(self->custom_phrase_entry_), "");
+    gtk_editable_set_text(GTK_EDITABLE(self->custom_command_entry_), "");
+    self->set_subtitle("Custom command added \u2014 say \u201c" + phrase + "\u201d");
+    self->refresh_settings_view();
+}
+
+void CompanionController::on_custom_command_delete_clicked(GtkButton* button,
+                                                           gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    self->ensure_voice_commands_loaded();
+    const int index = GPOINTER_TO_INT(
+                          g_object_get_data(G_OBJECT(button), "voice-command-index")) -
+                      1;
+    if (index < 0 || static_cast<std::size_t>(index) >= self->voice_commands_.size()) {
+        return;
+    }
+    const VoiceCommandRule removed = self->voice_commands_[index];
+    self->voice_commands_.erase(self->voice_commands_.begin() + index);
+    if (!self->save_voice_commands()) {
+        self->voice_commands_.insert(self->voice_commands_.begin() + index, removed);
+        self->set_subtitle("Could not save custom commands");
+        return;
+    }
+    self->set_subtitle("Custom command removed \u2014 \u201c" + removed.phrase + "\u201d");
+    self->refresh_settings_view();
+}
+
+void CompanionController::on_wake_phrase_apply_clicked(GtkButton* /*button*/,
+                                                       gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->apply_wake_phrase_from_settings();
+    }
+}
+
+void CompanionController::on_wake_phrase_entry_activate(GtkEntry* /*entry*/,
+                                                        gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->apply_wake_phrase_from_settings();
+    }
+}
+
+void CompanionController::on_tts_voice_changed(GtkDropDown* /*dropdown*/,
+                                                GParamSpec* /*pspec*/,
+                                                gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->tts_voice_dropdown_ == nullptr ||
+        self->voice_dropdown_syncing_) {
+        return;
+    }
+    GtkStringList* model = GTK_STRING_LIST(
+        gtk_drop_down_get_model(GTK_DROP_DOWN(self->tts_voice_dropdown_)));
+    const guint selected =
+        gtk_drop_down_get_selected(GTK_DROP_DOWN(self->tts_voice_dropdown_));
+    if (model == nullptr || selected == GTK_INVALID_LIST_POSITION) {
+        return;
+    }
+    const char* item = gtk_string_list_get_string(model, selected);
+    const std::string voice = item != nullptr ? item : "";
+    if (voice.empty() || voice == self->voice_config().tts.voice) {
+        return; // includes the refresh-sync echo
+    }
+    services::companion::VoiceConfig candidate = self->voice_config();
+    candidate.tts.voice = voice;
+    if (self->commit_voice_config(std::move(candidate), /*rewire_wake=*/false)) {
+        self->set_subtitle("TTS voice set to " + voice +
+                           " \u2014 applies to the next spoken reply");
     }
     self->refresh_settings_view();
 }
@@ -6655,6 +7941,7 @@ gboolean CompanionController::on_strip_eq_tick(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     self->refresh_strip_speaker();
+    self->tick_chunk_caption();
     // Keep the strip input region glued to the visible (clipped)
     // pill: "size-allocate" is a vfunc, not a signal, in GTK4 —
     // the 120ms EQ tick is the reliable region refresh cadence.
@@ -7148,6 +8435,34 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
                         self->voice_config_load_error_ = save_error;
                         self->last_voice_setup_ += " (rewire save failed: " + save_error + ")";
                         g_warning("companion: stt rewire save failed: %s", save_error.c_str());
+                    }
+                }
+            }
+        }
+        if (event.flag && event.token == "tts") {
+            // Pocket rewire, same contract as STT above: only when the
+            // configured command does not resolve to a working binary.
+            using namespace services::companion;
+            VoiceConfig& config = self->voice_config();
+            std::string tts_program;
+            {
+                std::istringstream tts_tokens(config.tts.local_command);
+                tts_tokens >> tts_program;
+            }
+            if (config.tts.backend == VoiceBackend::Local &&
+                (tts_program == "{model}" || !probe_pocket_tts(config.tts).ok)) {
+                if (const auto binary = find_tts_binary(
+                        companion_voice_models_dir(VoiceEngineKind::Tts));
+                    binary.has_value()) {
+                    config.tts.local_command = binary->string() +
+                        " generate --language english_18m_2026-10 --voice {voice} "
+                        "--text={text} --output-path {wav_out} --max-tokens 500 -q";
+                    config.tts.local_model_path = binary->string();
+                    std::string save_error;
+                    if (!config.save_to(companion_voice_config_path(), save_error)) {
+                        self->voice_config_load_error_ = save_error;
+                        self->last_voice_setup_ += " (rewire save failed: " + save_error + ")";
+                        g_warning("companion: tts rewire save failed: %s", save_error.c_str());
                     }
                 }
             }

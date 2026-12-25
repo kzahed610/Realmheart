@@ -172,6 +172,7 @@ public:
         const auto rendered = render_command_template(
             config_.local_command,
             {{"text_file", text_path},
+             {"text", text},
              {"wav_out", wav_out_path},
              {"voice", config_.voice},
              {"model", expand_home(config_.local_model_path)},

@@ -40,10 +40,19 @@ using VoiceExtractor = std::function<bool(const std::string& archive_path,
                                               const std::atomic<bool>* cancelled = nullptr,
                                               const std::filesystem::path& model_dest_override = {});
 
-// Linnet TTS has no single-file release artifact; setup verifies a local
-// install (adapter script + model + tokenizer + voices) and reports
-// precisely what is missing.
-[[nodiscard]] VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config);
+// Pocket TTS 18.2M (english_18m_2026-10) via the pinned standalone Rust
+// binary: setup extracts it under models_dir/pocket-tts-runtime
+// (manifest-verified, same trust model as the STT runtime) and pre-warms
+// the HF weight cache with one tiny synthesis so "ready" means ready
+// offline. `probe_pocket_tts` judges the CONFIGURED command (rendered
+// program executable + manifest when the binary is our managed install).
+[[nodiscard]] VoiceSetupResult pull_pocket_tts(
+    const std::filesystem::path& models_dir, VoiceFetcher fetcher = {},
+    VoiceExtractor extractor = {},
+    const std::atomic<bool>* cancelled = nullptr);
+[[nodiscard]] VoiceSetupResult probe_pocket_tts(const VoiceEngineConfig& config);
+[[nodiscard]] std::optional<std::filesystem::path> find_tts_binary(
+    const std::filesystem::path& models_dir);
 [[nodiscard]] VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
                                             VoiceFetcher fetcher = {},
                                             VoiceExtractor extractor = {},
@@ -64,6 +73,11 @@ using VoiceExtractor = std::function<bool(const std::string& archive_path,
 struct VoiceSizeCaps {
     std::uintmax_t stt_runtime_max_bytes = 0;
     std::uintmax_t stt_model_max_bytes = 0;
+    // Pocket: pinned binary tarball + the english_18m weights/tokenizer/
+    // voice embeddings the binary's first run pulls into the HF cache
+    // (setup pre-warm; disclosed before any pull).
+    std::uintmax_t tts_runtime_max_bytes = 0;
+    std::uintmax_t tts_model_max_bytes = 0;
 };
 [[nodiscard]] VoiceSizeCaps voice_size_caps();
 

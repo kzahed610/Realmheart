@@ -181,7 +181,7 @@ private:
     static void on_send_clicked(GtkButton* /*button*/, gpointer data);
     static void on_rail_clicked(GtkButton* button, gpointer data);
     static void on_entry_changed(GtkEditable* /*editable*/, gpointer data);
-    static void on_surface_mode_toggled(GtkCheckButton* /*button*/, gpointer data);
+    static void on_surface_mode_toggled(GtkToggleButton* /*button*/, gpointer data);
     void refresh_transient_status();
     static void on_morph_hover_enter(GtkEventControllerMotion* /*motion*/,
                                      double /*x*/, double /*y*/, gpointer data);
@@ -281,10 +281,41 @@ private:
     GtkWidget* pause_btn_ = nullptr;
     GtkWidget* pause_state_label_ = nullptr;
     GtkWidget* voice_summary_label_ = nullptr;
+    GtkWidget* wake_phrase_entry_ = nullptr;
+    GtkWidget* wake_phrase_btn_ = nullptr; // shows current phrase; click reveals editor
+    GtkWidget* wake_edit_box_ = nullptr;   // entry + Apply/Cancel, hidden by default
+    GtkWidget* tts_voice_dropdown_ = nullptr;
+    GtkWidget* tts_voice_detail_label_ = nullptr;
+    GtkWidget* mute_phrase_entry_ = nullptr;
+    GtkWidget* wait_phrase_entry_ = nullptr;
+    GtkWidget* new_session_phrase_entry_ = nullptr;
+    GtkWidget* voice_commands_list_box_ = nullptr;
+    GtkWidget* custom_phrase_entry_ = nullptr;
+    GtkWidget* custom_command_entry_ = nullptr;
+    void apply_reflex_phrase_from_settings(GtkEntry* entry);
+    void refresh_voice_commands_list();
+    static void on_reflex_phrase_activate(GtkEntry* entry, gpointer data);
+    static gboolean on_reflex_phrase_focus_out(GtkWidget* widget, GdkEvent* event,
+                                                gpointer data);
+    static void on_custom_command_add_clicked(GtkButton* button, gpointer data);
+    static void on_custom_command_delete_clicked(GtkButton* button, gpointer data);
+    bool voice_dropdown_syncing_ = false; // refresh-driven model/selection sets
     GtkWidget* heartbeat_summary_label_ = nullptr;
     void build_settings_page();
     void refresh_settings_view();
+    // Persist a mutated VoiceConfig copy (save-then-commit, same contract
+    // as voice_configure); rewires the running spotter when rewire_wake.
+    bool commit_voice_config(services::companion::VoiceConfig candidate,
+                             bool rewire_wake);
+    void apply_wake_phrase_from_settings();
     static void on_pause_toggle_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_wake_phrase_btn_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_wake_phrase_cancel_clicked(GtkButton* /*button*/, gpointer data);
+    void set_wake_editor_visible(bool visible);
+    static void on_wake_phrase_apply_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_wake_phrase_entry_activate(GtkEntry* /*entry*/, gpointer data);
+    static void on_tts_voice_changed(GtkDropDown* /*dropdown*/,
+                                     GParamSpec* /*pspec*/, gpointer data);
     GtkWidget* strip_box_ = nullptr;
     GtkWidget* strip_clip_overlay_ = nullptr; // pill clip container (strip width anim)
     GtkWidget* strip_clip_spacer_ = nullptr; // overlay main child carrying anim width
@@ -404,6 +435,36 @@ private:
     std::string voice_config_load_error_;
     services::companion::VoiceConfig& voice_config();
     void start_voice_spotting();
+    // Custom spoken commands (Settings → Custom voice commands):
+    // user phrase → shell command, persisted separately from the
+    // internal reflexes (which always take precedence).
+    struct VoiceCommandRule {
+        std::string phrase;
+        std::string command;
+    };
+    std::vector<VoiceCommandRule> voice_commands_;
+    bool voice_commands_loaded_ = false;
+    void ensure_voice_commands_loaded();
+    bool save_voice_commands();
+    [[nodiscard]] const VoiceCommandRule* match_custom_voice_command(
+        const std::string& utterance);
+    void run_custom_voice_command(const VoiceCommandRule& rule);
+    // Spotter/capture death no longer ends wake word for the session:
+    // schedule a backed-off restart (reset on READY), healed sooner
+    // by any manual open. Guarded to Idle phase at fire time.
+    void schedule_spotter_restart();
+    static gboolean on_spotter_restart_timeout(gpointer data);
+    guint spotter_restart_source_ = 0;
+    int spotter_restart_attempts_ = 0;
+    // True while the current listen session was initiated by the wake
+    // word (or the manual mic button): an EXPLICIT user invocation, so
+    // it bypasses the proactivity-pause gate that suppresses proactive
+    // surfaces. Cleared when listening stops.
+    bool wake_initiated_listen_ = false;
+    // Surface truth at wake time: the surface was hidden when the
+    // wake word fired, so listen-stop (silence abort / mute) returns
+    // to hidden instead of stranding the full chat open.
+    bool wake_from_hidden_ = false;
     void stop_voice();
     void on_voice_frame(const std::int16_t* samples, std::size_t count);
     void on_wake_spotted();
@@ -411,7 +472,7 @@ private:
     void pump_stt_queue();
 public:
     struct VoiceResult {
-        enum class Kind { SttDone, TtsSynthDone } kind = Kind::SttDone;
+        enum class Kind { SttDone, TtsSynthDone, CustomCommandDone } kind = Kind::SttDone;
         bool ok = false;
         std::string text;
         bool final_job = false;
@@ -440,6 +501,29 @@ private:
     void start_tts_playback(const std::string& text, const std::string& prebuilt_wav = "");
     void stop_tts_playback();
     void tts_try_play_next();
+    // Speaking-caption progress window: as a chunk plays, its caption
+    // hard-windows forward (older words hidden) following estimated
+    // playback position, so the visible text tracks the audio.
+    std::vector<std::string> caption_words_;
+    std::size_t caption_word_start_ = 0;
+    gint64 caption_chunk_start_us_ = 0;
+    gint64 caption_chunk_duration_us_ = 0;
+    gint64 caption_last_advance_us_ = 0;
+    bool caption_progress_active_ = false;
+    void begin_chunk_caption(const std::string& chunk, const std::string& wav_path);
+    void tick_chunk_caption();
+    // Caption streaming: new words reveal character by character
+    // while older words leave one at a time as each word completes
+    // (a word-queue ticker — smooth for appends AND window slides);
+    // unrelated replacements snap (width-eased).
+    std::string caption_displayed_;
+    std::string caption_queue_; // words/chars not yet revealed
+    std::string caption_pending_; // target to stream after an exit scroll-out
+    bool caption_exiting_ = false; // scroll-out in progress (front-erase)
+    std::size_t caption_limit_ = 10;
+    guint caption_reveal_source_ = 0;
+    void apply_caption_text(const std::string& text);
+    static gboolean on_caption_reveal_tick(gpointer data);
 public:
     struct TtsPlayerContext {
         std::atomic<bool> dead{false};
@@ -474,6 +558,10 @@ private:
     int listening_ms_ = 0;
     int last_loud_ms_ = 0;
     int last_interim_ms_ = 0;
+    // Last moment (listening_ms_ clock) of actual speech activity:
+    // VAD in-speech, a completed segment, or speech-level RMS. The
+    // endpoint fires only after this goes quiet — never mid-speech.
+    int last_speech_ms_ = 0;
     struct SttJob {
         std::vector<std::int16_t> pcm;
         bool final_job = false;

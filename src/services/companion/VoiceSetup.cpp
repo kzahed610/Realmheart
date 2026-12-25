@@ -68,23 +68,6 @@ constexpr const char* kSttBinaryName = "parakeet-cli";
     return !ec && size >= min_bytes;
 }
 
-[[nodiscard]] bool dir_has_suffix_file(const std::filesystem::path& dir,
-                                       const std::string& suffix,
-                                       std::uintmax_t min_bytes = 1) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec)) {
-        return false;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string name = entry.path().filename().string();
-        if (probe_file(entry.path(), min_bytes) && name.size() >= suffix.size() &&
-            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] VoiceSetupResult setup_error(const char* engine, std::string message) {
     VoiceSetupResult result;
     result.engine = engine;
@@ -318,7 +301,8 @@ std::optional<std::filesystem::path> spotter_server(const VoiceConfig& config) {
 }
 
 VoiceSizeCaps voice_size_caps() {
-    return VoiceSizeCaps{256ull * 1024 * 1024, 512ull * 1024 * 1024};
+    return VoiceSizeCaps{256ull * 1024 * 1024, 512ull * 1024 * 1024,
+                         32ull * 1024 * 1024, 256ull * 1024 * 1024};
 }
 
 VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
@@ -443,175 +427,227 @@ VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
                     *binary);
 }
 
-VoiceSetupResult probe_linnet_tts(const VoiceEngineConfig& config) {
-    std::vector<std::filesystem::path> candidates;
-    if (!config.local_model_path.empty()) {
-        // Configured path is authoritative; expand a leading ~/ the same
-        // way the template renderer and STT probe do (H-06).
-        candidates.emplace_back(expand_home_path(config.local_model_path));
-    } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        candidates.emplace_back(std::filesystem::path(home) /
-                                ".local/share/linnet-tts/hermes_adapter.py");
-    }
-    for (const auto& adapter : candidates) {
-        const std::filesystem::path base = adapter.parent_path();
-        const std::filesystem::path models = base / "models";
-        const bool adapter_ok = probe_file(adapter, 16);
-        const bool model_ok = dir_has_suffix_file(models, ".safetensors", 1024 * 1024);
-        const bool tokenizer_ok = probe_file(models / "tokenizer.model", 16);
-        if (adapter_ok && model_ok && tokenizer_ok) {
-            return setup_ok("tts", "linnet install complete", adapter);
-        }
-        if (adapter_ok || model_ok || tokenizer_ok) {
-            return setup_error(
-                "tts", "linnet install incomplete under " + base.string() +
-                           ": adapter=" + std::string(adapter_ok ? "ok" : "missing") +
-                           " model=" + std::string(model_ok ? "ok" : "missing") +
-                           " tokenizer=" + std::string(tokenizer_ok ? "ok" : "missing"));
-        }
-    }
-    return setup_error("tts",
-                       "linnet not found (expected ~/.local/share/linnet-tts with "
-                       "hermes_adapter.py + models/); install linnet-en-35m there, or "
-                       "switch the TTS engine to a cloud endpoint");
+// Pocket TTS (Kyutai) english_18m_2026-10 — 18.2M params (15.6M flow LM
+// + 2.6M decoder). Setup pulls the pinned standalone Rust binary from the
+// v4.0.1 GitHub release (assets keep the 3.3.0 file naming upstream),
+// extracts it manifest-verified like the STT runtime, then pre-warms the
+// Hugging Face weight cache with one tiny synthesis so a "ready" report
+// means the widget can speak offline afterwards. No Python/PyTorch.
+constexpr const char* kPocketRuntimeUrlX64 =
+    "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/"
+    "pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz";
+constexpr const char* kPocketRuntimeSha256X64 =
+    "9abff0aa138a804e44052952d8c3bdaae247fb267ca8f4b83fe178897d1a0559";
+constexpr const char* kPocketRuntimeUrlArm =
+    "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/"
+    "pocket-tts-3.3.0-aarch64-unknown-linux-gnu.tar.gz";
+constexpr const char* kPocketRuntimeSha256Arm =
+    "2b9a727bffd86ea6d73370d675cbd91a7db118f11b7f5a60343c2d5da12b187a";
+constexpr const char* kPocketBinaryName = "pocket-tts";
+constexpr const char* kPocketRuntimeDirName = "pocket-tts-runtime";
+constexpr const char* kPocketWeightsMarker = ".pocket-weights-warmed";
+
+[[nodiscard]] bool executable_file(const std::filesystem::path& path) {
+    return probe_file(path, 1) && ::access(path.c_str(), X_OK) == 0;
 }
 
-// Auto-install the Linnet stack when the probe finds it missing
-// (owner review 12-13v): pinned weights-v1 files verified against
-// the upstream SHA256SUMS, plus a venv with the linnet-tts wheel.
-// The adapter script itself is placed by the installer (repo
-// asset); without it the re-probe fails with a precise message.
-[[nodiscard]] VoiceSetupResult install_linnet_tts(
-    const VoiceEngineConfig& config, VoiceFetcher fetcher,
-    const std::atomic<bool>* cancelled) {
-    VoiceSetupResult probed = probe_linnet_tts(config);
-    if (probed.ok) {
-        return probed;
+VoiceSetupResult probe_pocket_tts(const VoiceEngineConfig& config) {
+    // Judge the CONFIGURED command: render the program token ({model}
+    // expands to the configured binary path, the suggested default).
+    std::string program;
+    {
+        std::istringstream tokens(config.local_command);
+        tokens >> program;
     }
+    const std::string model = expand_home_path(config.local_model_path);
+    std::string resolved;
+    if (const std::size_t at = program.find("{model}"); at != std::string::npos) {
+        resolved = program.substr(0, at) + model + program.substr(at + 7);
+    } else {
+        resolved = expand_home_path(program);
+    }
+    std::filesystem::path binary;
+    bool ready = false;
+    if (!resolved.empty() && resolved.find('/') != std::string::npos) {
+        binary = resolved;
+        ready = executable_file(binary);
+    } else if (!resolved.empty()) {
+        if (const auto found = core::find_in_path(resolved); found.has_value()) {
+            binary = *found;
+            ready = true;
+        }
+    }
+    if (!ready) {
+        return setup_error(
+            "tts",
+            "pocket-tts runtime missing (expected the pinned binary under " +
+                (companion_voice_models_dir(VoiceEngineKind::Tts) /
+                 kPocketRuntimeDirName)
+                    .string() +
+                "); run voice setup for tts");
+    }
+    // A managed install must carry a valid manifest (L-11 trust model,
+    // same as the STT runtime); a user-managed binary elsewhere is
+    // judged on executability alone.
+    for (std::filesystem::path dir = binary.parent_path(); !dir.empty() && dir != dir.parent_path();
+         dir = dir.parent_path()) {
+        if (dir.filename() == kPocketRuntimeDirName) {
+            if (!verify_runtime_manifest(dir)) {
+                return setup_error(
+                    "tts", "pocket-tts runtime under " + dir.string() +
+                               " failed manifest verification; "
+                               "re-run voice setup for tts");
+            }
+            break;
+        }
+    }
+    return setup_ok("tts", "pocket-tts English 18.2M runtime ready", binary);
+}
+
+VoiceSetupResult pull_pocket_tts(const std::filesystem::path& models_dir,
+                                 VoiceFetcher fetcher, VoiceExtractor extractor,
+                                 const std::atomic<bool>* cancelled) {
     if (!fetcher) {
         fetcher = default_voice_fetcher(cancelled);
     }
-    std::filesystem::path base;
-    if (!config.local_model_path.empty()) {
-        base = std::filesystem::path(
-                   expand_home_path(config.local_model_path))
-                   .parent_path();
-    } else if (const char* home = std::getenv("HOME");
-               home != nullptr && home[0] != '\0') {
-        base = std::filesystem::path(home) / ".local/share/linnet-tts";
-    } else {
-        return setup_error("tts", "linnet install: no home directory");
+    if (!extractor) {
+        extractor = default_voice_extractor(cancelled);
     }
-    const std::filesystem::path models = base / "models";
-    const std::filesystem::path voices = models / "voices";
-    std::error_code ec;
-    std::filesystem::create_directories(voices, ec);
-    if (ec) {
-        return setup_error("tts", "linnet install: cannot create " +
-                                      voices.string());
+    const std::filesystem::path runtime_dir = models_dir / kPocketRuntimeDirName;
+    std::string error;
+
+    std::optional<std::filesystem::path> binary =
+        find_named_executable(runtime_dir, kPocketBinaryName);
+    if (binary.has_value() && !verify_runtime_manifest(runtime_dir)) {
+        binary.reset();
     }
-    constexpr const char* kBase =
-        "https://github.com/VoxRT/LinnetTTS/releases/download/weights-v1";
-    // 1) SHA256SUMS (upstream pin source; cap 64KiB).
-    const std::filesystem::path sums_path = models / ".SHA256SUMS.incoming";
-    {
-        std::string error;
-        if (!fetcher(std::string(kBase) + "/SHA256SUMS", sums_path.string(),
-                     60, 64 * 1024, error)) {
-            return setup_error("tts", "linnet install: " + error);
+    if (!binary.has_value()) {
+        if (cancelled_now(cancelled)) {
+            return setup_cancelled("tts");
         }
-    }
-    std::map<std::string, std::string> pins;
-    {
-        std::ifstream in(sums_path);
-        std::string line;
-        while (std::getline(in, line)) {
-            std::istringstream tokens(line);
-            std::string digest;
-            std::string name;
-            if (!(tokens >> digest >> name)) {
-                continue;
+        const std::string arch = host_arch();
+        const bool is_x64 = arch == "x86_64" || arch == "amd64";
+        const bool is_arm = arch == "aarch64" || arch == "arm64";
+        if (!is_x64 && !is_arm) {
+            return setup_error("tts", "unsupported architecture for pocket-tts runtime: " +
+                                          (arch.empty() ? std::string("<unknown>") : arch));
+        }
+        const char* url = is_arm ? kPocketRuntimeUrlArm : kPocketRuntimeUrlX64;
+        const char* digest = is_arm ? kPocketRuntimeSha256Arm : kPocketRuntimeSha256X64;
+        const std::filesystem::path archive = models_dir / "pocket-tts-runtime.tar.gz";
+        if (!fetch_verified(url, archive, digest, voice_size_caps().tts_runtime_max_bytes,
+                            300, fetcher, cancelled, error)) {
+            return setup_error("tts", error);
+        }
+        if (cancelled_now(cancelled)) {
+            std::error_code ec;
+            std::filesystem::remove(archive, ec);
+            return setup_cancelled("tts");
+        }
+        const std::string stamp = std::to_string(g_get_real_time());
+        const std::filesystem::path staging_dir =
+            models_dir / ("pocket-tts-runtime.staging-" + stamp);
+        std::error_code ec;
+        std::filesystem::create_directories(staging_dir, ec);
+        if (ec) {
+            std::filesystem::remove(archive, ec);
+            return setup_error("tts", "cannot create pocket-tts runtime staging dir");
+        }
+        if (!extractor(archive.string(), staging_dir.string(), error)) {
+            std::filesystem::remove(archive, ec);
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("tts", error);
+        }
+        std::filesystem::remove(archive, ec);
+        if (!find_named_executable(staging_dir, kPocketBinaryName).has_value()) {
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("tts", "extracted runtime does not contain an executable " +
+                                          std::string(kPocketBinaryName));
+        }
+        std::string manifest_error;
+        if (!write_runtime_manifest(staging_dir, manifest_error)) {
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("tts", manifest_error);
+        }
+        const std::filesystem::path old_dir =
+            models_dir / ("pocket-tts-runtime.old-" + stamp);
+        bool had_old = false;
+        if (std::filesystem::exists(runtime_dir, ec)) {
+            std::filesystem::rename(runtime_dir, old_dir, ec);
+            if (ec) {
+                std::filesystem::remove_all(staging_dir, ec);
+                return setup_error("tts", "cannot replace existing pocket-tts runtime dir");
             }
-            if (!name.empty() && name.front() == '*') {
-                name.erase(name.begin());
+            had_old = true;
+        }
+        std::filesystem::rename(staging_dir, runtime_dir, ec);
+        if (ec) {
+            if (had_old) {
+                std::error_code ec2;
+                std::filesystem::rename(old_dir, runtime_dir, ec2);
             }
-            const std::size_t slash = name.find_last_of('/');
-            pins[slash == std::string::npos ? name : name.substr(slash + 1)] =
-                digest;
+            std::filesystem::remove_all(staging_dir, ec);
+            return setup_error("tts", "cannot install extracted pocket-tts runtime");
         }
+        if (had_old) {
+            std::filesystem::remove_all(old_dir, ec);
+        }
+        binary = find_named_executable(runtime_dir, kPocketBinaryName);
+        if (!binary.has_value()) {
+            return setup_error("tts", "extracted runtime does not contain an executable " +
+                                          std::string(kPocketBinaryName));
+        }
+        // A freshly swapped runtime must re-warm under the new binary.
+        std::filesystem::remove(models_dir / kPocketWeightsMarker, ec);
     }
-    std::filesystem::remove(sums_path, ec);
-    struct LinnetFile {
-        const char* name;
-        std::filesystem::path dest;
-        std::uintmax_t cap;
-    };
-    const LinnetFile files[] = {
-        {"linnet-en-35m.fp16.safetensors",
-         models / "linnet-en-35m.fp16.safetensors", 128ull * 1024 * 1024},
-        {"tokenizer.model", models / "tokenizer.model", 4ull * 1024 * 1024},
-        {"linnet-en-f1.npy", voices / "linnet-en-f1.npy", 4ull * 1024 * 1024},
-        {"linnet-en-m1.npy", voices / "linnet-en-m1.npy", 4ull * 1024 * 1024},
-    };
-    for (const LinnetFile& file : files) {
-        const auto pin = pins.find(file.name);
-        if (pin == pins.end() || pin->second.empty()) {
-            return setup_error(
-                "tts", std::string("linnet install: upstream SHA256SUMS "
-                                   "has no pin for ") +
-                           file.name);
-        }
-        if (std::filesystem::is_regular_file(file.dest) &&
-            sha256_file(file.dest) == pin->second) {
-            continue;
-        }
-        std::string error;
-        if (!fetch_verified(std::string(kBase) + "/" + file.name, file.dest,
-                            pin->second, file.cap, 600, fetcher, cancelled,
-                            error)) {
-            return setup_error("tts", "linnet install: " + error);
-        }
+    if (cancelled_now(cancelled)) {
+        return setup_cancelled("tts");
     }
-    // 2) venv + wheel (only when freshly created; a pre-existing
-    // venv is assumed provisioned — re-probe below judges).
-    const std::filesystem::path venv_dir = base / "venv";
-    const std::filesystem::path venv_py = venv_dir / "bin" / "python";
-    const auto run_bounded = [&](const std::vector<std::string>& argv,
-                                 int deadline_s, const char* what) {
+    // Pre-warm: one tiny synthesis pulls the 18.2M weights/tokenizer and
+    // the default voice embedding into the HF cache, so the first real
+    // reply never blocks on a ~115MB download. The marker records that
+    // a completed warm-up exists for the installed runtime; the fresh
+    // -install swap above removes it so a replaced binary re-warms.
+    const std::filesystem::path marker = models_dir / kPocketWeightsMarker;
+    if (!probe_file(marker, 1)) {
+        const std::filesystem::path warm_wav = models_dir / ".pocket-warmup.wav";
+        std::error_code ec;
+        std::filesystem::remove(warm_wav, ec);
         core::CommandOptions options;
-        options.deadline = std::chrono::seconds(deadline_s);
+        options.deadline = std::chrono::seconds(900);
         options.terminate_grace = std::chrono::milliseconds(500);
         options.max_output_bytes = 64 * 1024;
+        options.separate_stderr = true;
         if (cancelled != nullptr) {
             options.cancelled = [cancelled]() { return cancelled->load(); };
         }
-        const core::CommandResult result = core::run_capture(argv, options);
-        if (!result.succeeded()) {
-            return std::string(what) + " failed: " +
-                   core::command_failure_detail(result, what);
+        const core::CommandResult warm = core::run_capture(
+            {binary->string(), "generate", "-q", "--language",
+             kPocketTtsLanguage, "--voice", kPocketTtsDefaultVoice,
+             "--text=Hello.", "--output-path", warm_wav.string()},
+            options);
+        if (!warm.succeeded()) {
+            std::filesystem::remove(warm_wav, ec);
+            return setup_error("tts", "pocket-tts weight pre-warm failed: " +
+                                          core::command_failure_detail(
+                                              warm, "warm-up synthesis failure"));
         }
-        return std::string{};
-    };
-    if (!std::filesystem::is_regular_file(venv_py)) {
-        std::string error = run_bounded(
-            {"python3", "-m", "venv", venv_dir.string()}, 300,
-            "linnet venv creation");
-        if (!error.empty()) {
-            return setup_error("tts", "linnet install: " + error);
+        if (!probe_file(warm_wav, 64)) {
+            std::filesystem::remove(warm_wav, ec);
+            return setup_error("tts", "pocket-tts weight pre-warm produced no audio");
         }
-        error = run_bounded({venv_py.string(), "-m", "pip", "install",
-                             "--quiet", "linnet-tts==0.2.0", "numpy",
-                             "soundfile"},
-                            900, "linnet pip install");
-        if (!error.empty()) {
-            return setup_error("tts", "linnet install: " + error);
+        std::filesystem::remove(warm_wav, ec);
+        std::filesystem::create_directories(models_dir, ec);
+        std::ofstream marker_out(marker, std::ios::binary | std::ios::trunc);
+        if (!marker_out) {
+            return setup_error("tts", "cannot write pocket-tts warm-up marker");
         }
+        marker_out << "english_18m_2026-10\n";
     }
-    VoiceSetupResult reprobed = probe_linnet_tts(config);
-    if (!reprobed.ok) {
-        reprobed.error = "linnet install incomplete: " + reprobed.error;
-    }
-    return reprobed;
+    return setup_ok("tts",
+                    "pocket-tts English 18.2M runtime + weights ready (binary: " +
+                        binary->string() + ")",
+                    *binary);
 }
 
 VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
@@ -640,14 +676,18 @@ VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
                                   stt.local_model_path);
         }
         case VoiceEngineKind::Tts:
-            return install_linnet_tts(config.for_kind(VoiceEngineKind::Tts),
-                                      std::move(fetcher), cancelled);
+            return pull_pocket_tts(companion_voice_models_dir(VoiceEngineKind::Tts),
+                                   std::move(fetcher), std::move(extractor), cancelled);
     }
     return setup_error("tts", "unknown voice engine");
 }
 
 std::optional<std::filesystem::path> find_stt_binary(const std::filesystem::path& models_dir) {
     return find_named_executable(models_dir / "stt-runtime", kSttBinaryName);
+}
+
+std::optional<std::filesystem::path> find_tts_binary(const std::filesystem::path& models_dir) {
+    return find_named_executable(models_dir / kPocketRuntimeDirName, kPocketBinaryName);
 }
 
 bool stt_binary_ready(const std::string& command_template) {

@@ -116,12 +116,19 @@ bool VoiceCapture::start(FrameCallback on_frame, ErrorCallback on_error) {
         }
         return false;
     }
+    // REALMHEART_VOICE_SOURCE overrides the capture device (diagnostic
+    // hook: point at a virtual sink monitor to exercise the wake/STT
+    // pipeline without a microphone). Unset = server default source.
+    const char* source_env = std::getenv("REALMHEART_VOICE_SOURCE");
+    const std::string device_arg =
+        std::string("--device=") +
+        (source_env != nullptr && source_env[0] != '\0' ? source_env : "@DEFAULT_SOURCE@");
     GError* error = nullptr;
     GSubprocess* process = g_subprocess_new(
         static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                       G_SUBPROCESS_FLAGS_STDERR_SILENCE),
         &error, parec, "--raw", "--format=s16le", "--rate=16000", "--channels=1",
-        "--device=@DEFAULT_SOURCE@", "--latency-msec=50", nullptr);
+        device_arg.c_str(), "--latency-msec=50", nullptr);
     g_free(parec);
     if (process == nullptr) {
         const std::string message =

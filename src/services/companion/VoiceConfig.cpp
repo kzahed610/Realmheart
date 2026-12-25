@@ -2,6 +2,7 @@
 
 #include "services/companion/GatewayProtocol.hpp"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
@@ -150,10 +151,48 @@ VoiceConfig VoiceConfig::suggested_defaults() {
     config.stt.local_command = "parakeet-cli transcribe --model {model} --input {wav} --decoder tdt --json";
     config.stt.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
-    config.tts.local_command = "{adapter} --input {text_file} --output {wav_out} --voice {voice}";
-    config.tts.local_model_path = "~/.local/share/linnet-tts/hermes_adapter.py";
-    config.tts.voice = "linnet-en-f1";
+    // Pocket TTS 18.2M: {model} is the pinned standalone binary voice
+    // setup installs; --text={text} (equals form) keeps leading-dash
+    // prose from being parsed as a CLI flag. --max-tokens 500 lifts
+    // the binary's 50-token default, which silently truncated long
+    // chunks (latter half of a reply missing). Weights land in the HF
+    // cache on first use (setup pre-warms them).
+    config.tts.local_command =
+        "{model} generate --language english_18m_2026-10 --voice {voice} "
+        "--text={text} --output-path {wav_out} --max-tokens 500 -q";
+    config.tts.local_model_path = pocket_tts_binary_path().string();
+    config.tts.voice = kPocketTtsDefaultVoice;
     return config;
+}
+
+const std::vector<std::string>& pocket_tts_voices() {
+    // The 27 predefined voices of english_18m_2026-10 (alba is the
+    // built-in default). Two recordings (jean, cosette) are CC-BY-NC;
+    // everything else is CC-BY/CC0/not-stated upstream. Kept in code so
+    // the settings dropdown and voice_configure share one catalog.
+    static const std::vector<std::string> voices = {
+        "alba",     "anna",    "azelma",  "bill_boerst", "caro_davy", "charles",
+        "cosette",  "daan",    "eponine", "estelle",     "eve",       "fantine",
+        "george",   "giovanni", "jane",    "javert",      "jean",      "juergen",
+        "lola",     "marius",  "mary",    "michael",     "paul",      "peter_yearsley",
+        "rafael",   "stuart_bell", "vera",
+    };
+    return voices;
+}
+
+bool pocket_tts_is_catalog_voice(const std::string& voice) {
+    const std::vector<std::string>& voices = pocket_tts_voices();
+    return std::find(voices.begin(), voices.end(), voice) != voices.end();
+}
+
+std::filesystem::path pocket_tts_binary_path() {
+#if defined(__aarch64__)
+    constexpr const char* kSubdir = "pocket-tts-3.3.0-aarch64-unknown-linux-gnu";
+#else
+    constexpr const char* kSubdir = "pocket-tts-3.3.0-x86_64-unknown-linux-gnu";
+#endif
+    return companion_voice_models_dir(VoiceEngineKind::Tts) / "pocket-tts-runtime" /
+           kSubdir / "pocket-tts";
 }
 
 std::string VoiceConfig::to_json() const {
@@ -168,6 +207,11 @@ std::string VoiceConfig::to_json() const {
     root.emplace_back("wake", JsonValue(std::move(wake_json)));
     root.emplace_back("stt", JsonValue(std::move(stt_json)));
     root.emplace_back("tts", JsonValue(std::move(tts_json)));
+    JsonObject reflex_json;
+    reflex_json.emplace_back("mute", JsonValue(mute_phrase));
+    reflex_json.emplace_back("wait", JsonValue(wait_phrase));
+    reflex_json.emplace_back("new_session", JsonValue(new_session_phrase));
+    root.emplace_back("reflex_phrases", JsonValue(std::move(reflex_json)));
     return JsonValue(std::move(root)).dump();
 }
 
@@ -190,6 +234,59 @@ bool VoiceConfig::from_json(const std::string& text, std::string& error) {
     };
     if (!apply("wake", next.wake) || !apply("stt", next.stt) || !apply("tts", next.tts)) {
         return false;
+    }
+    // Reflex phrases: absent section keeps defaults; present fields
+    // must be strings (never silently cleared, like engine fields).
+    if (const JsonValue* reflex = parsed->find("reflex_phrases"); reflex != nullptr) {
+        if (!reflex->is_object()) {
+            error = "invalid voice reflex_phrases section";
+            return false;
+        }
+        const auto reflex_field = [&](const char* key, std::string& target) {
+            const JsonValue* field = reflex->find(key);
+            if (field == nullptr) {
+                return true;
+            }
+            if (!field->is_string()) {
+                error = std::string("reflex_phrases.") + key + " must be a string";
+                return false;
+            }
+            target = field->as_string();
+            return true;
+        };
+        if (!reflex_field("mute", next.mute_phrase) ||
+            !reflex_field("wait", next.wait_phrase) ||
+            !reflex_field("new_session", next.new_session_phrase)) {
+            return false;
+        }
+    }
+    // One-way migration off the old Linnet default stack: a local TTS
+    // section still pointing at linnet-tts (adapter, venv python, or a
+    // linnet-en-* voice) is the pre-Pocket suggested default, not a
+    // deliberate custom engine — repoint it at the Pocket 18.2M
+    // defaults. Cloud sections and deliberate custom local commands
+    // that never mention Linnet are untouched.
+    if (next.tts.backend == VoiceBackend::Local) {
+        const std::string& command = next.tts.local_command;
+        const std::string& model = next.tts.local_model_path;
+        const bool legacy_linnet =
+            command.find("linnet") != std::string::npos ||
+            model.find("linnet") != std::string::npos ||
+            next.tts.voice.rfind("linnet-", 0) == 0;
+        if (legacy_linnet) {
+            const VoiceConfig defaults = suggested_defaults();
+            next.tts.local_command = defaults.tts.local_command;
+            next.tts.local_model_path = defaults.tts.local_model_path;
+            next.tts.voice = defaults.tts.voice;
+        }
+    }
+    // Pocket configs minted before --max-tokens existed: the binary's
+    // 50-token default truncates long chunks mid-reply. Append the
+    // lift once (idempotent migration, local pocket commands only).
+    if (next.tts.backend == VoiceBackend::Local &&
+        next.tts.local_command.find("english_18m_2026-10") != std::string::npos &&
+        next.tts.local_command.find("--max-tokens") == std::string::npos) {
+        next.tts.local_command += " --max-tokens 500";
     }
     if (const JsonValue* enabled_field = parsed->find("enabled"); enabled_field != nullptr) {
         if (!enabled_field->is_bool()) {

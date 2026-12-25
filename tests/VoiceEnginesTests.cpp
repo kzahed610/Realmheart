@@ -94,23 +94,38 @@ int main() {
         require(!result.ok && result.error.find("local engine failed") != std::string::npos,
                 "command stt failure is structured");
     }
-    // Command TTS writes audio via template.
+    // Command TTS writes audio via template (Pocket 18.2M shape:
+    // --text={text} carries the prose as one argv token).
     {
         VoiceEngineConfig config;
-        config.local_command = "linnet --input {text_file} --output {wav_out} --voice {voice}";
-        config.voice = "linnet-en-f1";
+        config.local_command =
+            "pocket-tts generate --language english_18m_2026-10 --voice {voice} "
+            "--text={text} --output-path {wav_out} -q";
+        config.voice = "alba";
         const std::string wav_out = "/tmp/realmheart-tts-test.wav";
         std::remove(wav_out.c_str());
         auto engine = make_tts_engine(
             config,
             [&](const std::vector<std::string>& argv) {
                 std::string out;
+                bool saw_text = false;
+                bool saw_language = false;
                 for (std::size_t i = 0; i + 1 < argv.size(); ++i) {
-                    if (argv[i] == "--output") {
+                    if (argv[i] == "--output-path") {
                         out = argv[i + 1];
                     }
                 }
-                require(!out.empty(), "tts argv carries --output");
+                for (const std::string& arg : argv) {
+                    if (arg == "--text=say this") {
+                        saw_text = true;
+                    }
+                    if (arg == "english_18m_2026-10") {
+                        saw_language = true;
+                    }
+                }
+                require(!out.empty(), "tts argv carries --output-path");
+                require(saw_text, "tts argv carries --text={text} expanded");
+                require(saw_language, "tts argv carries the 18m language");
                 std::ofstream wav(out, std::ios::binary);
                 wav << "RIFFfake";
                 return fake_ok("");

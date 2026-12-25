@@ -370,7 +370,7 @@ void test_voice_happy_path_and_mute() {
     const Effect* wake_timer = find_kind(effects, EffectKind::ScheduleTimeout);
     require(wake_timer != nullptr && wake_timer->timeout_kind == TimeoutKind::SilenceAfterWake,
             "wake schedules silence-after-wake timeout");
-    require(wake_timer != nullptr && wake_timer->timeout_ms == 5000, "silence-after-wake default 5s");
+    require(wake_timer != nullptr && wake_timer->timeout_ms == 10000, "silence-after-wake default 10s");
     require(wake_timer != nullptr && wake_timer->generation == 1, "first arming is generation 1");
 
     effects = core.handle(CompanionEvent::speech_interim("hel"));
@@ -492,6 +492,88 @@ void test_reflex_matcher_units() {
             "concatenated wake prefix does not match (word boundary required)");
     require(matcher.match("hey hermesnew session") == ReflexAction::None,
             "concatenated short form does not match");
+    require(matcher.match("wait") == ReflexAction::Wait, "bare wait matches");
+    require(matcher.match("Hey Hermes, wait") == ReflexAction::Wait,
+            "wake-prefixed wait matches");
+    require(matcher.match("wait a moment") == ReflexAction::None,
+            "wait sentence does not match");
+
+    // Configurable phrases replace (not extend) the defaults.
+    const ReflexMatcher custom("hey assistant", {"shush", "hold on", "fresh start"});
+    require(custom.match("shush") == ReflexAction::Mute, "custom mute phrase matches");
+    require(custom.match("hey assistant, shush") == ReflexAction::Mute,
+            "wake-prefixed custom mute matches");
+    require(custom.match("hold on") == ReflexAction::Wait, "custom wait phrase matches");
+    require(custom.match("fresh start") == ReflexAction::NewSession,
+            "custom new-session phrase matches");
+    require(custom.match("mute") == ReflexAction::None,
+            "default mute phrase replaced by custom");
+    require(custom.match("make a new session") == ReflexAction::NewSession,
+            "canonical new-session forms still match with custom phrase");
+}
+
+void test_wait_reflex_flow() {
+    // During playback: stop TTS instantly, back to listening, voice
+    // session continues (unlike mute).
+    {
+        BehaviourCore core = speaking_core();
+        auto effects = core.handle(CompanionEvent::speech_final("wait"));
+        require_state(core, CompanionState::Listening, "wait during playback returns to listening");
+        require(core.voice_active(), "wait keeps the voice session alive");
+        require(has(effects, EffectKind::StopTts), "wait stops TTS now");
+        require(has(effects, EffectKind::StartListening), "wait restarts listening");
+        require(has(effects, EffectKind::QueueContextTrace), "wait queues a trace");
+        require(!has(effects, EffectKind::SendPrompt), "wait never sends to the agent");
+    }
+    // During generation: cancel + rewind the outstanding turn, listen.
+    {
+        BehaviourCore core = listening_core();
+        auto sent = core.handle(CompanionEvent::speech_final("what time is it"));
+        require_state(core, CompanionState::Thinking, "setup: thinking after send");
+        const Effect* send = find_kind(sent, EffectKind::SendPrompt);
+        require(send != nullptr && !send->token.empty(), "setup: outstanding token");
+        auto effects = core.handle(CompanionEvent::speech_final("wait"));
+        require_state(core, CompanionState::Listening, "wait during generation returns to listening");
+        require(has(effects, EffectKind::CancelPrompt), "wait cancels generation");
+        require(has(effects, EffectKind::DeleteTurn), "wait rewinds the cancelled turn");
+        const Effect* cancel = find_kind(effects, EffectKind::CancelPrompt);
+        require(cancel != nullptr && cancel->token == send->token,
+                "wait cancels the outstanding token");
+        require(has(effects, EffectKind::StartListening), "wait restarts listening after cancel");
+        // The cancelled turn landing later must be dropped as stale.
+        auto late = core.handle(CompanionEvent::reply_completed("half past two", send->token, false));
+        require(!has(late, EffectKind::SpeakText), "cancelled reply never speaks");
+    }
+    // In Listening: stay listening, no send, fresh silence window.
+    {
+        BehaviourCore core = listening_core();
+        auto effects = core.handle(CompanionEvent::speech_final("wait"));
+        require_state(core, CompanionState::Listening, "wait in listening stays listening");
+        require(core.voice_active(), "wait in listening keeps voice");
+        require(!has(effects, EffectKind::SendPrompt), "wait in listening sends nothing");
+        require(generation_of(effects, TimeoutKind::FollowupSilence) != 0,
+                "wait in listening re-arms the silence window");
+    }
+    // Non-reflex speech during generation is still ignored.
+    {
+        BehaviourCore core = listening_core();
+        core.handle(CompanionEvent::speech_final("what time is it"));
+        auto effects = core.handle(CompanionEvent::speech_final("and also the weather"));
+        require_state(core, CompanionState::Thinking, "plain speech during generation ignored");
+        require(!has(effects, EffectKind::SendPrompt), "no second send while thinking");
+    }
+    // Wake while Dormant (gateway attach/outage window): the strip
+    // must still appear and listening must start — dropping the wake
+    // here left the widget-side spotter talking to a deaf core.
+    {
+        BehaviourCore core;
+        core.handle(CompanionEvent::component_enabled());
+        require_state(core, CompanionState::Dormant, "setup: dormant before gateway");
+        auto effects = core.handle(CompanionEvent::wake_word_detected());
+        require_state(core, CompanionState::Listening, "wake from dormant enters listening");
+        require(has(effects, EffectKind::ShowWidget), "wake from dormant shows the strip");
+        require(has(effects, EffectKind::StartListening), "wake from dormant starts listening");
+    }
 }
 
 void test_new_session_reflex_flow() {
@@ -1411,6 +1493,7 @@ int main() {
     test_silence_aborts();
     test_mute_exactness_during_speaking();
     test_reflex_matcher_units();
+    test_wait_reflex_flow();
     test_new_session_reflex_flow();
     test_annotation_hold_voice_path();
     test_annotation_batch_and_generation();

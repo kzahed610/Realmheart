@@ -49,10 +49,16 @@ enum class TimeoutKind {
 
 struct CompanionConfig {
     // Voice-phase tuning targets (Architecture §7.4 named constants live here).
-    int silence_after_wake_ms = 5000;
-    int followup_silence_ms = 8000;
+    // 10s of REAL silence ends a listen window (owner direction): the
+    // strip stays up while the user gathers their next words, and
+    // interims re-arm the clock so speaking never trips it.
+    int silence_after_wake_ms = 10000;
+    int followup_silence_ms = 10000;
     int compaction_renewal_threshold = 3;
     std::string wake_phrase = "hey hermes";
+    // Spoken-command phrases (Settings → Spoken commands; synced from
+    // the widget's VoiceConfig on load and on every change).
+    ReflexPhrases reflex_phrases;
     std::string no_reply_token = "NO_REPLY";
 };
 
@@ -218,6 +224,10 @@ public:
     // reflex matcher's wake-prefix strip can never drift from the phrase
     // the spotter actually listens for.
     void set_wake_phrase(std::string phrase);
+
+    // Spoken-command phrases (mute/wait/new-session), synced from
+    // VoiceConfig alongside the wake phrase.
+    void set_reflex_phrases(ReflexPhrases phrases);
 
     [[nodiscard]] CompanionState state() const { return state_; }
     [[nodiscard]] bool voice_active() const { return voice_active_; }

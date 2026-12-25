@@ -39,7 +39,25 @@ int main() {
                 "no dead sherpa default wake path (L-27)");
         require(config.stt.local_command.find("parakeet-cli transcribe") != std::string::npos,
                 "default stt command targets parakeet-cli");
-        require(config.tts.voice == "linnet-en-f1", "default tts voice is linnet f1");
+        require(config.tts.voice == "alba", "default tts voice is pocket alba");
+        require(config.tts.local_command.find("english_18m_2026-10") != std::string::npos,
+                "default tts command selects pocket 18.2M english model");
+        require(config.tts.local_command.find("--text={text}") != std::string::npos,
+                "default tts command passes text via --text=");
+        require(config.tts.local_command.find("--max-tokens 500") != std::string::npos,
+                "default tts command lifts the 50-token truncation cap");
+        require(config.tts.local_model_path.find("pocket-tts-runtime") != std::string::npos,
+                "default tts model path is the managed pocket runtime");
+        require(pocket_tts_voices().size() == 27, "pocket catalog has 27 voices");
+        require(pocket_tts_is_catalog_voice(config.tts.voice),
+                "default voice is in the pocket catalog");
+        require(std::string(kPocketTtsLanguage) == "english_18m_2026-10",
+                "pocket language constant is english 18m");
+        require(pocket_tts_binary_path() ==
+                    companion_voice_models_dir(VoiceEngineKind::Tts) /
+                        "pocket-tts-runtime/pocket-tts-3.3.0-x86_64-unknown-linux-gnu/pocket-tts" ||
+                pocket_tts_binary_path().filename() == "pocket-tts",
+                "pocket binary path ends at the pinned binary");
         require(!config.enabled, "fresh defaults start voice-disabled (H-03)");
     }
     // JSON roundtrip.
@@ -77,6 +95,46 @@ int main() {
         VoiceConfig bad = VoiceConfig::suggested_defaults();
         require(!bad.from_json(R"({"enabled":"yes"})", error),
                 "non-boolean enabled rejected");
+    }
+    // Legacy Linnet local TTS migrates to the Pocket 18.2M defaults;
+    // a custom local command without Linnet markers is preserved.
+    {
+        VoiceConfig parsed;
+        std::string error;
+        require(parsed.from_json(
+                    R"({"tts":{"backend":"local","command":"/home/u/.local/share/linnet-tts/venv/bin/python {adapter} --input {text_file} --output {wav_out} --voice {voice}","model":"/home/u/.local/share/linnet-tts/hermes_adapter.py","voice":"linnet-en-f1"}})",
+                    error),
+                "legacy linnet JSON parses: " + error);
+        require(parsed.tts.voice == "alba", "linnet voice migrated to pocket alba");
+        require(parsed.tts.local_command.find("english_18m_2026-10") != std::string::npos,
+                "linnet command migrated to pocket command");
+        require(parsed.tts.local_model_path.find("linnet") == std::string::npos,
+                "linnet model path migrated away");
+
+        VoiceConfig custom;
+        require(custom.from_json(
+                    R"({"tts":{"backend":"local","command":"my-tts --voice {voice}","model":"/opt/tts/bin","voice":"custom-voice"}})",
+                    error),
+                "custom local JSON parses: " + error);
+        require(custom.tts.voice == "custom-voice", "custom tts voice preserved");
+        require(custom.tts.local_command == "my-tts --voice {voice}",
+                "custom tts command preserved");
+
+        // Pre-existing pocket commands gain --max-tokens (truncation fix).
+        VoiceConfig pocket;
+        require(pocket.from_json(
+                    R"({"tts":{"backend":"local","command":"pocket-tts generate --language english_18m_2026-10 --voice {voice} --text={text} --output-path {wav_out} -q","voice":"alba"}})",
+                    error),
+                "legacy pocket JSON parses: " + error);
+        require(pocket.tts.local_command.find("--max-tokens 500") != std::string::npos,
+                "legacy pocket command gains --max-tokens 500");
+
+        VoiceConfig cloud;
+        require(cloud.from_json(
+                    R"({"tts":{"backend":"cloud","voice":"linnet-en-f1","endpoint":"https://example.invalid/tts"}})",
+                    error),
+                "cloud JSON parses: " + error);
+        require(cloud.tts.voice == "linnet-en-f1", "cloud tts untouched by migration");
     }
     // Bad backend rejected, original untouched.
     {

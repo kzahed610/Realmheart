@@ -179,11 +179,17 @@ CompanionEvent CompanionEvent::user_requested_new_session() {
 // --- BehaviourCore ------------------------------------------------------------
 
 BehaviourCore::BehaviourCore(CompanionConfig config)
-    : config_(std::move(config)), reflex_matcher_(config_.wake_phrase) {}
+    : config_(std::move(config)),
+      reflex_matcher_(config_.wake_phrase, config_.reflex_phrases) {}
 
 void BehaviourCore::set_wake_phrase(std::string phrase) {
     config_.wake_phrase = phrase;
-    reflex_matcher_ = ReflexMatcher(config_.wake_phrase);
+    reflex_matcher_ = ReflexMatcher(config_.wake_phrase, config_.reflex_phrases);
+}
+
+void BehaviourCore::set_reflex_phrases(ReflexPhrases phrases) {
+    config_.reflex_phrases = phrases;
+    reflex_matcher_ = ReflexMatcher(config_.wake_phrase, config_.reflex_phrases);
 }
 
 std::string BehaviourCore::next_turn_token() {
@@ -408,10 +414,82 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
         return;
     }
 
+    if (reflex == ReflexAction::Wait) {
+        // Halt-and-listen: stop whatever the agent is doing RIGHT NOW
+        // (playback or generation) and hand the mic straight back to
+        // the user. The voice session itself continues.
+        const auto queue_trace = [&]() {
+            Effect trace;
+            trace.kind = EffectKind::QueueContextTrace;
+            trace.text = ReflexMatcher::trace_line(ReflexAction::Wait);
+            effects.push_back(std::move(trace));
+        };
+        if (state_ == CompanionState::Speaking) {
+            Effect stop;
+            stop.kind = EffectKind::StopTts;
+            effects.push_back(std::move(stop));
+            Effect start;
+            start.kind = EffectKind::StartListening;
+            effects.push_back(std::move(start));
+            state_ = CompanionState::Listening;
+            queue_trace();
+            arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+            return;
+        }
+        if (state_ == CompanionState::Thinking) {
+            // Generation in flight: cancel it outright (prompt +
+            // session rewind, like the new-session cancel path) so
+            // the reply never lands or speaks.
+            if (!outstanding_normal_token_.empty()) {
+                Effect cancel;
+                cancel.kind = EffectKind::CancelPrompt;
+                cancel.token = outstanding_normal_token_;
+                effects.push_back(std::move(cancel));
+                Effect remove;
+                remove.kind = EffectKind::DeleteTurn;
+                remove.token = outstanding_normal_token_;
+                effects.push_back(std::move(remove));
+                outstanding_normal_token_.clear();
+                last_sent_text_.clear();
+            }
+            Effect start;
+            start.kind = EffectKind::StartListening;
+            effects.push_back(std::move(start));
+            state_ = CompanionState::Listening;
+            queue_trace();
+            arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+            return;
+        }
+        // Listening (or any other voice-active state): just stay
+        // listening with a fresh silence window; nothing to stop.
+        if (voice_active_) {
+            arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+            Effect note;
+            note.kind = EffectKind::ShowSubtitle;
+            note.text = "Waiting \u2014 listening";
+            effects.push_back(std::move(note));
+        }
+        return;
+    }
+
     if (reflex == ReflexAction::NewSession) {
         clear_annotation_state();
         new_session_reflex_pending_ = true;
         disarm_listen_timeout(effects);
+        // A turn still generating on the OLD session must not land
+        // (or speak) after the switch: cancel + rewind it first.
+        if (!outstanding_normal_token_.empty()) {
+            Effect cancel;
+            cancel.kind = EffectKind::CancelPrompt;
+            cancel.token = outstanding_normal_token_;
+            effects.push_back(std::move(cancel));
+            Effect remove;
+            remove.kind = EffectKind::DeleteTurn;
+            remove.token = outstanding_normal_token_;
+            effects.push_back(std::move(remove));
+            outstanding_normal_token_.clear();
+            last_sent_text_.clear();
+        }
         if (state_ == CompanionState::Speaking) {
             Effect stop;
             stop.kind = EffectKind::StopTts;
@@ -1081,6 +1159,16 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 Effect hide;
                 hide.kind = EffectKind::HideWidget;
                 effects.push_back(std::move(hide));
+            } else if (event.kind == CompanionEvent::Kind::WakeWordDetected && !quiet_active_) {
+                // Wake word during a gateway outage/startup window:
+                // enter listening anyway (the strip must appear and
+                // capture must start — the widget-side spotter already
+                // switched to Listening and would otherwise talk to a
+                // core that silently drops every final). Sends while
+                // unreachable fail through the bridge's ReplyFailed
+                // path; GatewayReachability(true) later leaves the
+                // Listening state untouched.
+                enter_listening(effects, true);
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted &&
                        !event.token.empty() && event.token == outstanding_normal_token_) {
                 // H-02: terminal completion for the turn retained across
@@ -1227,6 +1315,14 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 }
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
                 handle_reply_completed(effects, event.text, event.token, event.failed);
+            } else if (event.kind == CompanionEvent::Kind::SpeechFinal) {
+                // Barge-in reflexes mid-generation ("wait" halts the
+                // generation, "mute" exits voice, "new session"
+                // switches). Non-reflex speech is ignored: the turn
+                // in flight owns the conversation until it lands.
+                if (reflex_matcher_.match(event.text) != ReflexAction::None) {
+                    handle_speech_final(effects, event.text);
+                }
             } else if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
                 exit_voice(effects, false);
                 Effect hide;
@@ -1234,14 +1330,15 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 effects.push_back(std::move(hide));
                 state_ = CompanionState::IdleHidden;
             }
-            // SpeechFinal/WakeWord mid-think: ignored; the voice pipeline is
+            // WakeWord mid-think: ignored; the voice pipeline is
             // sequential (listen resumes after speaking, §7.1).
             break;
 
         case CompanionState::Speaking:
             if (event.kind == CompanionEvent::Kind::SpeechFinal) {
                 const ReflexAction reflex = reflex_matcher_.match(event.text);
-                if (reflex == ReflexAction::Mute || reflex == ReflexAction::NewSession) {
+                if (reflex == ReflexAction::Mute || reflex == ReflexAction::Wait ||
+                    reflex == ReflexAction::NewSession) {
                     handle_speech_final(effects, event.text);
                 }
                 // Non-reflex finals during playback are ignored: the mic is

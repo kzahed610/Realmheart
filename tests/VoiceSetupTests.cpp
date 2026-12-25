@@ -162,111 +162,126 @@ int main() {
         require(result.engine == "wake", "L-11 wake setup reports wake engine");
         ::unsetenv("XDG_STATE_HOME");
     }
-    // Linnet probe: complete install ok, missing reported precisely.
+    // Pocket TTS probe: configured binary executable ok, missing plain.
     {
         VoiceEngineConfig config;
-        const fs::path base = root / "linnet";
-        touch(base / "hermes_adapter.py", "adapter-script-content");
-        touch(base / "models/linnet-en-35m.fp16.safetensors", std::string(2 * 1024 * 1024, 'm'));
-        touch(base / "models/tokenizer.model", "tokenizer-content");
-        config.local_model_path = (base / "hermes_adapter.py").string();
-        const auto ok_result = probe_linnet_tts(config);
-        require(ok_result.ok, "linnet complete probe ok: " + ok_result.error);
+        config.local_command =
+            "{model} generate --language english_18m_2026-10 --voice {voice} "
+            "--text={text} --output-path {wav_out} -q";
+        const fs::path bin = root / "pocket-custom/pocket-tts";
+        touch_executable(bin);
+        config.local_model_path = bin.string();
+        const auto ok_result = probe_pocket_tts(config);
+        require(ok_result.ok, "pocket complete probe ok: " + ok_result.error);
 
-        VoiceEngineConfig missing;
-        missing.local_model_path = (root / "linnet-absent/hermes_adapter.py").string();
-        const auto bad_result = probe_linnet_tts(missing);
+        VoiceEngineConfig missing = config;
+        missing.local_model_path = (root / "pocket-absent/pocket-tts").string();
+        const auto bad_result = probe_pocket_tts(missing);
         require(!bad_result.ok &&
-                    bad_result.error.find("linnet not found") != std::string::npos,
-                "linnet missing reported plainly");
+                    bad_result.error.find("pocket-tts runtime missing") != std::string::npos,
+                "pocket missing reported plainly");
 
-        // Auto-install (owner review 12-13v): missing models are
-        // pulled from the pinned upstream release, verified against
-        // its SHA256SUMS; a pre-existing venv skips pip entirely.
+        const auto digest_of = [](const std::string& content) {
+            GChecksum* sum = g_checksum_new(G_CHECKSUM_SHA256);
+            g_checksum_update(sum,
+                              reinterpret_cast<const guchar*>(content.data()),
+                              content.size());
+            const char* d = g_checksum_get_string(sum);
+            std::string out = d != nullptr ? d : "";
+            g_checksum_free(sum);
+            return out;
+        };
+        const auto make_exec = [](const fs::path& path, const std::string& content) {
+            touch(path, content);
+            std::error_code ec2;
+            fs::permissions(path,
+                            fs::perms::owner_exec | fs::perms::group_exec |
+                                fs::perms::others_exec,
+                            fs::perm_options::add, ec2);
+        };
+        const std::string warm_script =
+            "#!/bin/sh\n"
+            "out=\"\"\nprev=\"\"\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$prev\" = \"--output-path\" ]; then out=\"$a\"; fi\n"
+            "  prev=\"$a\"\n"
+            "done\n"
+            "printf 'RIFFfake-warmup-audio-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad' > \"$out\"\n";
+        const std::string rel_bin =
+            "pocket-tts-3.3.0-x86_64-unknown-linux-gnu/pocket-tts";
+
+        // Reuse + pre-warm: a manifest-verified runtime tree (manifest
+        // format replicated; binary is a fake script) skips the fetch
+        // entirely and the warm-up synthesis writes the marker.
         {
-            const fs::path base = root / "linnet-install";
-            touch(base / "hermes_adapter.py", "adapter-script-content");
-            touch(base / "venv/bin/python", "stub-venv-python");
-            const auto digest_of = [](const std::string& content) {
-                GChecksum* sum = g_checksum_new(G_CHECKSUM_SHA256);
-                g_checksum_update(sum,
-                                  reinterpret_cast<const guchar*>(content.data()),
-                                  content.size());
-                const char* d = g_checksum_get_string(sum);
-                std::string out = d != nullptr ? d : "";
-                g_checksum_free(sum);
-                return out;
-            };
-            const std::string fp16(1024 * 1024, 'm');
-            const std::string tok(32, 't'); // probe floor is 16 bytes
-            const std::string sums =
-                digest_of(fp16) + "  linnet-en-35m.fp16.safetensors\n" +
-                digest_of(tok) + "  tokenizer.model\n" +
-                digest_of("voice-f") + "  linnet-en-f1.npy\n" +
-                digest_of("voice-m") + "  linnet-en-m1.npy\n";
-            VoiceFetcher dispatch =
-                [sums, fp16, tok](const std::string& url, const std::string& dest,
-                             int, std::uintmax_t, std::string&) {
-                    std::string content;
-                    if (url.find("SHA256SUMS") != std::string::npos) {
-                        content = sums;
-                    } else if (url.find("linnet-en-35m.fp16") != std::string::npos) {
-                        content = fp16;
-                    } else if (url.find("tokenizer") != std::string::npos) {
-                        content = tok;
-                    } else if (url.find("linnet-en-f1") != std::string::npos) {
-                        content = "voice-f";
-                    } else if (url.find("linnet-en-m1") != std::string::npos) {
-                        content = "voice-m";
-                    } else {
-                        return false;
-                    }
-                    std::ofstream out(dest, std::ios::binary);
-                    out << content;
-                    return static_cast<bool>(out);
-                };
-            VoiceConfig cfg;
-            cfg.tts.local_model_path = (base / "hermes_adapter.py").string();
-            const auto installed = setup_engine(VoiceEngineKind::Tts, cfg, dispatch, {});
-            require(installed.ok, "linnet auto-install ok: " + installed.error);
-            require(fs::exists(base / "models/linnet-en-35m.fp16.safetensors"),
-                    "linnet auto-install wrote weights");
-            require(fs::exists(base / "models/voices/linnet-en-m1.npy"),
-                    "linnet auto-install wrote voices");
+            const fs::path models = root / "pocket-install";
+            const fs::path runtime = models / "pocket-tts-runtime";
+            const fs::path fake_bin = runtime / rel_bin;
+            make_exec(fake_bin, warm_script);
+            touch(runtime / ".manifest.sha256", digest_of(warm_script) + "  " + rel_bin + "\n");
+            const auto installed = pull_pocket_tts(models, writing_fetcher("", false), {});
+            require(installed.ok, "pocket reuse+warm ok: " + installed.error);
+            require(fs::exists(models / ".pocket-weights-warmed"),
+                    "pocket warm marker written");
+            require(!fs::exists(models / ".pocket-warmup.wav"),
+                    "pocket warm wav cleaned up");
 
-            VoiceConfig fail_cfg;
-            const fs::path fail_base = root / "linnet-install-fail";
-            touch(fail_base / "hermes_adapter.py", "adapter-script-content");
-            fail_cfg.tts.local_model_path =
-                (fail_base / "hermes_adapter.py").string();
-            const auto failed =
-                setup_engine(VoiceEngineKind::Tts, fail_cfg,
-                             writing_fetcher("", false), {});
-            require(!failed.ok, "linnet install failure reported (probe path)");
+            VoiceEngineConfig managed = config;
+            managed.local_model_path = fake_bin.string();
+            require(probe_pocket_tts(managed).ok, "pocket managed probe ok");
+            touch(fake_bin, warm_script + "tamper");
+            const auto tampered = probe_pocket_tts(managed);
+            require(!tampered.ok &&
+                        tampered.error.find("manifest") != std::string::npos,
+                    "pocket tampered managed runtime rejected");
         }
-
-        // H-06 regression: the suggested default is a ~/ path; the probe
-        // must expand it against HOME instead of probing a literal
-        // CWD-relative "~/..." path that never exists.
+        // Pre-warm failure is structured and leaves no marker.
+        {
+            const std::string fail_script = "#!/bin/sh\nexit 3\n";
+            const fs::path models = root / "pocket-warm-fail";
+            const fs::path runtime = models / "pocket-tts-runtime";
+            make_exec(runtime / rel_bin, fail_script);
+            touch(runtime / ".manifest.sha256",
+                  digest_of(fail_script) + "  " + rel_bin + "\n");
+            const auto failed = pull_pocket_tts(models, writing_fetcher("", false), {});
+            require(!failed.ok &&
+                        failed.error.find("pre-warm") != std::string::npos,
+                    "pocket warm-up failure structured: " + failed.error);
+            require(!fs::exists(models / ".pocket-weights-warmed"),
+                    "pocket warm-up failure leaves no marker");
+        }
+        // Fresh pull: unverified runtime bytes rejected by the pin.
+        {
+            const fs::path models = root / "pocket-bad-runtime";
+            const auto result = pull_pocket_tts(models, writing_fetcher("garbage-bytes"), {});
+            require(!result.ok && result.error.find("sha256 mismatch") != std::string::npos,
+                    "pocket runtime digest mismatch rejected: " + result.error);
+        }
+        // H-06 regression: ~/ model paths expand against HOME in the probe.
         const char* saved_home = std::getenv("HOME");
         const std::string saved_home_value = saved_home != nullptr ? saved_home : "";
         setenv("HOME", root.string().c_str(), 1);
-        VoiceEngineConfig tilde;
-        tilde.local_model_path = "~/linnet/hermes_adapter.py";
-        const auto tilde_result = probe_linnet_tts(tilde);
-        require(tilde_result.ok,
-                "linnet tilde-path probe ok: " + tilde_result.error);
+        touch_executable(root / "pocket-home/pocket-tts");
+        VoiceEngineConfig tilde = config;
+        tilde.local_model_path = "~/pocket-home/pocket-tts";
+        const auto tilde_result = probe_pocket_tts(tilde);
+        require(tilde_result.ok, "pocket tilde-path probe ok: " + tilde_result.error);
         if (saved_home != nullptr) {
             setenv("HOME", saved_home_value.c_str(), 1);
         } else {
             unsetenv("HOME");
         }
     }
-    // setup_engine dispatch for tts uses probe.
+    // setup_engine dispatch for tts pulls the pocket stack (fake
+    // failing fetcher: structured error, no network).
     {
         const VoiceConfig config;
-        const auto result = setup_engine(VoiceEngineKind::Tts, config, {}, {});
+        ::setenv("XDG_STATE_HOME", (root / "xdg-tts-dispatch").c_str(), 1);
+        const auto result =
+            setup_engine(VoiceEngineKind::Tts, config, writing_fetcher("", false), {});
         require(result.engine == "tts", "setup dispatch tts");
+        require(!result.ok, "tts dispatch failure structured");
+        ::unsetenv("XDG_STATE_HOME");
     }
     // H-04: disclosed download caps are the fetcher maxima used above.
     {
@@ -275,6 +290,10 @@ int main() {
                 "stt runtime cap disclosed");
         require(caps.stt_model_max_bytes == 512ull * 1024 * 1024,
                 "stt model cap disclosed");
+        require(caps.tts_runtime_max_bytes == 32ull * 1024 * 1024,
+                "tts runtime cap disclosed");
+        require(caps.tts_model_max_bytes == 256ull * 1024 * 1024,
+                "tts weights cap disclosed");
     }
 
     fs::remove_all(root, ec);

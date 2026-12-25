@@ -626,26 +626,156 @@
   padding: 18px 10px;
 }
 
-/* Hybrid settings page + voice strip (2026-12-12). */
+/* Settings page (redesigned): gold-diamond section cards over the
+   shell palette; the Voice card is the hero. Controls are pills in
+   the strip/morph button language, not flat list rows. */
 .realmheart-companion-settings-heading {
   color: @rh_taskbar_gold;
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: 16px;
-  font-weight: 600;
-  padding: 2px 2px 6px;
+  font-family: "Roboto", "Cantarell", sans-serif;
+  font-size: 19px;
+  font-weight: 700;
+  padding: 4px 2px 0px;
+}
+.realmheart-companion-settings-rule {
+  min-height: 1px;
+  background-image: linear-gradient(90deg, transparent, alpha(@rh_taskbar_gold, 0.55), transparent);
+  margin-top: 2px;
+  margin-bottom: 4px;
+}
+.realmheart-companion-settings-card {
+  background-color: @rh_surface_variant;
+  border: 1px solid @rh_outline;
+  border-radius: 16px;
+  padding: 13px 16px 14px;
+}
+.realmheart-companion-settings-card-hero {
+  border-color: alpha(@rh_taskbar_gold, 0.45);
+  box-shadow: 0 0 0 1px alpha(@rh_taskbar_gold, 0.14), inset 0 0 28px alpha(@rh_taskbar_gold, 0.06);
+}
+.realmheart-companion-settings-dia {
+  color: @rh_taskbar_gold;
+  font-size: 10px;
+}
+.realmheart-companion-settings-card-title {
+  color: @rh_text;
+  font-family: "Roboto", "Cantarell", sans-serif;
+  font-size: 14px;
+  font-weight: 700;
+}
+.realmheart-companion-settings-caption {
+  color: alpha(@rh_text_muted, 0.85);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  padding-top: 3px;
 }
 .realmheart-companion-settings-btn {
-  background-color: @rh_surface_variant;
+  background-image: none;
+  background-color: alpha(@rh_taskbar_gold, 0.06);
   color: @rh_text;
-  border: 1px solid @rh_outline;
-  border-radius: 9px;
-  padding: 5px 14px;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 999px;
+  padding: 5px 16px;
   font-size: 12px;
   font-weight: 700;
 }
 .realmheart-companion-settings-btn:hover {
   color: @rh_taskbar_gold;
   border-color: @rh_taskbar_gold;
+  background-color: alpha(@rh_taskbar_gold, 0.14);
+  box-shadow: 0 0 12px alpha(@rh_taskbar_gold, 0.35);
+}
+/* Resting wake-phrase display: a pill naming the current phrase,
+   in the widget's plain sans (the serif italic read poorly at
+   this size), gold only as accent. */
+.realmheart-companion-settings-phrase-btn {
+  background-image: none;
+  background-color: alpha(@rh_taskbar_gold, 0.08);
+  color: @rh_text;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.4);
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-family: "Roboto", "Cantarell", sans-serif;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.realmheart-companion-settings-phrase-btn:hover {
+  color: @rh_taskbar_gold;
+  border-color: @rh_taskbar_gold;
+  background-color: alpha(@rh_taskbar_gold, 0.14);
+  box-shadow: 0 0 12px alpha(@rh_taskbar_gold, 0.35);
+}
+/* Apply: solid gold pill, the one filled control on the card —
+   contrasts against the ghost Cancel beside it (same solid-gold
+   treatment as the morph-send plane). */
+.realmheart-companion-settings-apply-btn {
+  background-image: none;
+  background-color: @rh_taskbar_gold;
+  color: #20180a;
+  border: 1px solid @rh_taskbar_gold;
+  border-radius: 999px;
+  padding: 5px 16px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.realmheart-companion-settings-apply-btn:hover {
+  background-color: #ffdf8a;
+  box-shadow: 0 0 12px alpha(@rh_taskbar_gold, 0.55);
+}
+.realmheart-companion-settings-entry {
+  background-image: none;
+  background-color: alpha(@rh_text, 0.07);
+  color: @rh_text;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 999px;
+  padding: 6px 16px;
+  font-size: 13px;
+}
+entry.realmheart-companion-settings-entry:focus,
+entry.realmheart-companion-settings-entry:focus-within {
+  border-color: @rh_taskbar_gold;
+  outline-style: none;
+  outline-color: alpha(@rh_taskbar_gold, 0.8);
+  box-shadow: inset 0 0 0 1px alpha(@rh_taskbar_gold, 0.55), 0 0 10px alpha(@rh_taskbar_gold, 0.35);
+}
+.realmheart-companion-settings-entry selection {
+  background-color: alpha(@rh_taskbar_gold, 0.4);
+  color: @rh_text;
+}
+.realmheart-companion-settings-dropdown {
+  background-image: none;
+  background-color: alpha(@rh_text, 0.07);
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 999px;
+  padding: 3px 8px;
+}
+.realmheart-companion-settings-dropdown > button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @rh_text;
+  font-size: 13px;
+  padding: 4px 8px;
+}
+.realmheart-companion-settings-dropdown:hover {
+  border-color: @rh_taskbar_gold;
+}
+/* Segmented Text/Voice pill pair. */
+.realmheart-companion-settings-seg {
+  background-image: none;
+  background-color: alpha(@rh_text, 0.05);
+  color: alpha(@rh_text_muted, 0.9);
+  border: 1px solid @rh_outline;
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.realmheart-companion-settings-seg:checked {
+  background-color: alpha(@rh_taskbar_gold, 0.22);
+  color: @rh_taskbar_gold;
+  border-color: alpha(@rh_taskbar_gold, 0.6);
+  box-shadow: inset 0 0 12px alpha(@rh_taskbar_gold, 0.18);
 }
 .realmheart-companion-strip {
   background-color: @rh_surface_variant;

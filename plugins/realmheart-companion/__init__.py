@@ -808,7 +808,7 @@ def register(ctx) -> None:
         description=(
             "Report the companion widget's voice engine configuration and readiness: per-engine "
             "backend (local/cloud), endpoint/model or command/model, readiness probes (wake "
-            "spotter stack: STT model + parakeet-server, STT binary, Linnet install), and the "
+            "spotter stack: STT model + parakeet-server, STT binary, Pocket TTS install), and the "
             "last setup outcome. Local engines are "
             "suggested defaults; cloud is used only when configured."
         ),
@@ -842,7 +842,7 @@ def register(ctx) -> None:
                     "backend": {"type": "string", "enum": ["local", "cloud"]},
                     "command": {"type": "string", "description": "Local command template. Changing it requires confirm_command_change=true after explicit user confirmation of the exact command."},
                     "confirm_command_change": {"type": "boolean", "description": "Set true only after the user explicitly confirmed the exact new command template in this conversation. Required for any command change."},
-                    "model": {"type": "string", "description": "Local model path (for TTS: adapter script path)."},
+                    "model": {"type": "string", "description": "Local model path (for TTS: pocket-tts binary path)."},
                     "voice": {"type": "string"},
                     "phrase": {"type": "string", "description": "Wake phrase."},
                     "endpoint": {"type": "string", "description": "Cloud endpoint URL."},
@@ -861,8 +861,9 @@ def register(ctx) -> None:
             "Pull and install the suggested local voice stack for an engine (wake: ensures the "
             "Parakeet STT stack the windowed-ASR spotter verifies phrases against — "
             "sha256-verified parakeet.cpp runtime + Parakeet 110M GGUF; stt: same parakeet.cpp "
-            "runtime + Parakeet 110M GGUF; tts: verifies "
-            "the Linnet install). Runs in the background on the widget; poll companion_voice_status "
+            "runtime + Parakeet 110M GGUF; tts: pulls the pinned Pocket "
+            "TTS standalone binary (English 18.2M) and pre-warms its weights). "
+            "Runs in the background on the widget; poll companion_voice_status "
             "for the outcome. Setup failures are reported back via status, never hidden."
         ),
         schema={

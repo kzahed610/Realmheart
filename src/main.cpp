@@ -475,6 +475,33 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            std::string tts_program;
+            if (kind == VoiceEngineKind::Tts) {
+                std::istringstream tts_tokens(config.tts.local_command);
+                tts_tokens >> tts_program;
+            }
+            if (result.ok && kind == VoiceEngineKind::Tts &&
+                config.tts.backend == VoiceBackend::Local &&
+                (tts_program == "{model}" || !probe_pocket_tts(config.tts).ok)) {
+                // Same rewire contract as STT: point the command at the
+                // pulled binary only when the configured one does not
+                // resolve (a customised working command wins).
+                if (const auto binary = find_tts_binary(
+                        companion_voice_models_dir(VoiceEngineKind::Tts));
+                    binary.has_value()) {
+                    config.tts.local_command = binary->string() +
+                        " generate --language english_18m_2026-10 --voice {voice} "
+                        "--text={text} --output-path {wav_out} --max-tokens 500 -q";
+                    config.tts.local_model_path = binary->string();
+                    std::string save_error;
+                    std::error_code ec;
+                    std::filesystem::create_directories(cfg_path.parent_path(), ec);
+                    if (!config.save_to(cfg_path, save_error)) {
+                        result.ok = false;
+                        result.error = "rewire save failed: " + save_error;
+                    }
+                }
+            }
             all_ok = all_ok && result.ok;
             if (json_out) {
                 if (!json_engine_parts.empty()) {

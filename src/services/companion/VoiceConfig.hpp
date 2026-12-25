@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace realmheart::services::companion {
 
@@ -36,14 +37,20 @@ struct VoiceConfig {
     VoiceEngineConfig wake;
     VoiceEngineConfig stt;
     VoiceEngineConfig tts;
+    // Spoken-command phrases (Settings → Spoken commands). Persisted
+    // so the user's wording survives restarts; synced into the core
+    // reflex matcher on every load/change.
+    std::string mute_phrase = "mute";
+    std::string wait_phrase = "wait";
+    std::string new_session_phrase; // empty = canonical forms only
 
     [[nodiscard]] const VoiceEngineConfig& for_kind(VoiceEngineKind kind) const;
     VoiceEngineConfig& for_kind(VoiceEngineKind kind);
 
     // Suggested defaults: local engines everywhere (windowed-ASR wake
-    // spotter over the Parakeet STT stack, Parakeet 110M STT, Linnet
-    // TTS; L-27). Suggestions only — the user's configured choice
-    // always wins and can be switched at any time.
+    // spotter over the Parakeet STT stack, Parakeet 110M STT, Pocket
+    // TTS English 18.2M; L-27). Suggestions only — the user's configured
+    // choice always wins and can be switched at any time.
     [[nodiscard]] static VoiceConfig suggested_defaults();
 
     [[nodiscard]] bool load_from(const std::filesystem::path& path, std::string& error);
@@ -51,6 +58,19 @@ struct VoiceConfig {
     [[nodiscard]] std::string to_json() const;
     [[nodiscard]] bool from_json(const std::string& text, std::string& error);
 };
+
+// Pocket TTS (Kyutai) suggested local TTS: the 18.2M-parameter English
+// model (`english_18m_2026-10`: 15.6M flow LM + 2.6M decoder) run by the
+// pinned standalone Rust binary pulled by voice setup. Weights/tokenizer
+// and the predefined-voice embeddings are fetched by the binary into the
+// shared Hugging Face cache on first use (setup pre-warms them).
+inline constexpr const char* kPocketTtsLanguage = "english_18m_2026-10";
+inline constexpr const char* kPocketTtsDefaultVoice = "alba";
+[[nodiscard]] const std::vector<std::string>& pocket_tts_voices();
+[[nodiscard]] bool pocket_tts_is_catalog_voice(const std::string& voice);
+// Where voice setup installs the pinned pocket-tts binary (the suggested
+// tts.local_model_path; the weights themselves live in the HF cache).
+[[nodiscard]] std::filesystem::path pocket_tts_binary_path();
 
 // $XDG_STATE_HOME/realmheart/companion (fallback ~/.local/state/realmheart/companion)
 [[nodiscard]] std::filesystem::path companion_voice_dir();

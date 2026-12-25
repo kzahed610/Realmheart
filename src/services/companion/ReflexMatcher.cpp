@@ -36,8 +36,11 @@ bool starts_with(std::string_view text, std::string_view prefix) {
 
 } // namespace
 
-ReflexMatcher::ReflexMatcher(std::string wake_phrase)
-    : wake_phrase_(normalize(wake_phrase)) {}
+ReflexMatcher::ReflexMatcher(std::string wake_phrase, ReflexPhrases phrases)
+    : wake_phrase_(normalize(wake_phrase)),
+      mute_phrase_(normalize(phrases.mute)),
+      wait_phrase_(normalize(phrases.wait)),
+      new_session_phrase_(normalize(phrases.new_session)) {}
 
 ReflexAction ReflexMatcher::match(std::string_view transcript) const {
     const std::string text = normalize(transcript);
@@ -45,15 +48,12 @@ ReflexAction ReflexMatcher::match(std::string_view transcript) const {
         return ReflexAction::None;
     }
 
-    if (text == "mute") {
-        return ReflexAction::Mute;
-    }
-
+    // Strip an optional leading wake phrase (word-boundary required:
+    // concatenated STT output like "hey hermesmake a new session"
+    // must not trigger a reflex). Applies to every reflex phrase.
     std::string_view body = text;
     if (!wake_phrase_.empty() && starts_with(body, wake_phrase_)) {
         std::string_view rest = body.substr(wake_phrase_.size());
-        // Require a word boundary: concatenated STT output like
-        // "hey hermesmake a new session" must not trigger a reflex.
         const bool boundary = rest.empty() || rest.front() == ' ' || rest.front() == ',' ||
                               rest.front() == ':';
         if (boundary) {
@@ -62,6 +62,19 @@ ReflexAction ReflexMatcher::match(std::string_view transcript) const {
             }
             body = rest;
         }
+    }
+    if (body.empty()) {
+        return ReflexAction::None;
+    }
+
+    if (!mute_phrase_.empty() && body == mute_phrase_) {
+        return ReflexAction::Mute;
+    }
+    if (!wait_phrase_.empty() && body == wait_phrase_) {
+        return ReflexAction::Wait;
+    }
+    if (!new_session_phrase_.empty() && body == new_session_phrase_) {
+        return ReflexAction::NewSession;
     }
 
     static constexpr std::array<std::string_view, 8> kNewSessionForms = {
@@ -86,6 +99,11 @@ std::string ReflexMatcher::trace_line(ReflexAction action) {
     switch (action) {
         case ReflexAction::Mute:
             return "voice action executed: mute (voice mode exited)";
+        case ReflexAction::Wait:
+            return "voice action executed: wait (response halted; the user "
+                   "interrupted — resume listening, and when they speak "
+                   "again continue from where the conversation left off "
+                   "without repeating what was already said)";
         case ReflexAction::NewSession:
             return "voice action executed: new session";
         case ReflexAction::None:

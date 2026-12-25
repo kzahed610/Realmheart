@@ -1,6 +1,6 @@
 """Post-install voice setup (owner review 12-13v).
 
-Contract: local engines (Parakeet STT / Linnet TTS) are recommended
+Contract: local engines (Parakeet STT / Pocket TTS English 18.2M) are recommended
 and driven through the realmheart binary's --voice-setup mode;
 cloud engines ask the user for endpoint+model+key, probe the
 endpoint once before writing anything, and store the key by
@@ -91,7 +91,7 @@ class VoiceJsonCloudTests(unittest.TestCase):
             path = voice_json_path(state)
             path.parent.mkdir(parents=True)
             path.write_text(
-                json.dumps({"tts": {"backend": "local", "voice": "linnet-en-f1"}}),
+                json.dumps({"tts": {"backend": "local", "voice": "alba"}}),
                 encoding="utf-8",
             )
             update_voice_json_cloud(
@@ -105,7 +105,7 @@ class VoiceJsonCloudTests(unittest.TestCase):
             self.assertEqual(
                 data["stt"]["api_key_env"], "REALMHEART_STT_API_KEY"
             )
-            self.assertEqual(data["tts"]["voice"], "linnet-en-f1")
+            self.assertEqual(data["tts"]["voice"], "alba")
 
 
 class _FakeBinary:
