@@ -4,6 +4,8 @@
 #include "services/HyprlandSession.hpp"
 #include "services/companion/BehaviourCore.hpp"
 #include "services/companion/CaptureService.hpp"
+#include "services/companion/LiveMemoryStore.hpp"
+#include "services/companion/LiveSessionController.hpp"
 #include "services/companion/CursorEvader.hpp"
 #include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
@@ -104,6 +106,15 @@ private:
         services::companion::CompanionEvent event;
     };
 
+    struct MarshaledLiveEvent {
+        CompanionController* self = nullptr;
+        services::companion::LiveControllerEvent event;
+    };
+
+    struct DeferredRefresh {
+        CompanionController* self = nullptr;
+    };
+
     struct MarshaledSeeded {
         CompanionController* self = nullptr;
         std::vector<std::pair<std::string, bool>>* rows = nullptr;
@@ -127,13 +138,25 @@ private:
     static void on_panel_read_finish(GObject* source, GAsyncResult* result, gpointer data);
     static gboolean on_panel_read_timeout(gpointer data);
     void apply_effects(const std::vector<services::companion::Effect>& effects);
-    void set_revealed(bool revealed, bool grab_focus = true);
+    // instant=true: jump the clip to its target with no animation
+    // (live voice-mute teardown — animated conceal raced the strip-exit
+    // width animation and the widget flashed/stuck open, owner-hit).
+    void set_revealed(bool revealed, bool grab_focus = true, bool instant = false);
     void start_bridge_worker();
     void stop_bridge_worker();
     void bridge_worker_loop();
     void enqueue_bridge_command(BridgeCommand command);
     void marshal_bridge_event(services::companion::BridgeEvent event);
     void marshal_core_event(services::companion::CompanionEvent event);
+    void marshal_live_event(services::companion::LiveControllerEvent event);
+    // Settings refresh deferred to idle: dropdown handlers run inside
+    // GTK's notify::selected emission (popover activation in flight);
+    // replacing dropdown models synchronously there frees list items the
+    // popover still references -> SEGV (live-verified 2026-12-26 x3).
+    void defer_refresh_settings_view();
+    static gboolean on_deferred_refresh(gpointer data);
+    void handle_live_event(services::companion::LiveControllerEvent&& event);
+    static gboolean on_marshaled_live_event(gpointer data);
     void handle_bridge_event(services::companion::BridgeEvent&& event);
     static gboolean on_marshaled_bridge_event(gpointer data);
     static gboolean on_marshaled_core_event(gpointer data);
@@ -286,6 +309,10 @@ private:
     GtkWidget* wake_edit_box_ = nullptr;   // entry + Apply/Cancel, hidden by default
     GtkWidget* tts_voice_dropdown_ = nullptr;
     GtkWidget* tts_voice_detail_label_ = nullptr;
+    GtkWidget* live_mode_dropdown_ = nullptr;
+    GtkWidget* live_voice_dropdown_ = nullptr;
+    GtkWidget* live_mirror_switch_ = nullptr;
+    bool live_dropdown_syncing_ = false;
     GtkWidget* mute_phrase_entry_ = nullptr;
     GtkWidget* wait_phrase_entry_ = nullptr;
     GtkWidget* new_session_phrase_entry_ = nullptr;
@@ -316,6 +343,12 @@ private:
     static void on_wake_phrase_entry_activate(GtkEntry* /*entry*/, gpointer data);
     static void on_tts_voice_changed(GtkDropDown* /*dropdown*/,
                                      GParamSpec* /*pspec*/, gpointer data);
+    static void on_live_mode_changed(GtkDropDown* /*dropdown*/,
+                                     GParamSpec* /*pspec*/, gpointer data);
+    static void on_live_voice_changed(GtkDropDown* /*dropdown*/,
+                                      GParamSpec* /*pspec*/, gpointer data);
+    static void on_live_mirror_toggled(GtkSwitch* /*toggle*/,
+                                       GParamSpec* /*pspec*/, gpointer data);
     GtkWidget* strip_box_ = nullptr;
     GtkWidget* strip_clip_overlay_ = nullptr; // pill clip container (strip width anim)
     GtkWidget* strip_clip_spacer_ = nullptr; // overlay main child carrying anim width
@@ -549,6 +582,63 @@ private:
     std::uint64_t tts_generation_ = 0;
     enum class VoicePhase { Idle, Spotting, Listening, Thinking, Speaking };
     VoicePhase voice_phase_ = VoicePhase::Idle;
+    // Live-mode epoch (Phase 3b): widget mirror of the core's live_active_.
+    // While set, capture frames route to the live controller instead of
+    // the STT segmentation pipeline, and strip captions come from Gemini
+    // transcriptions. Playback is a streamed paplay raw subprocess.
+    std::unique_ptr<services::companion::LiveSessionController> live_controller_;
+    bool live_active_ = false;
+    bool live_speaking_ = false; // model audio/transcription in flight (PFP)
+    long long live_epoch_ = 0;
+    int live_turn_seq_ = 0;
+    std::string live_utterance_;       // assembled user speech this turn
+    std::string live_assistant_text_;  // assembled model speech this turn
+    bool live_assistant_interrupted_ = false;
+    bool live_delegation_active_ = false;
+    GSubprocess* live_player_ = nullptr;
+    GOutputStream* live_player_out_ = nullptr; // borrowed from live_player_
+    std::string live_applied_model_; // controller config snapshot (Settings change -> recreate)
+    std::string live_applied_voice_;
+    // Talk-over gate (Hermes Desktop pattern, owner 2026-12-26): while
+    // the model speaks, mic frames forward to Gemini only after
+    // sustained energy above max(4x room floor, 1600 RMS) — speaker
+    // echo and room noise never reach the server VAD, genuine barge-in
+    // does (with a 500ms pre-roll flush so first words survive). The
+    // floor calibrates from RMS while the model is silent.
+    double live_gate_floor_rms_ = 250.0;
+    bool live_gate_open_ = true;
+    int live_gate_above_ = 0;
+    int live_gate_below_ = 0;
+    std::deque<std::vector<std::int16_t>> live_preroll_;
+    // Immediate-reflex debounce: input-transcription fragments that
+    // exactly match a reflex arm a 450 ms check; if the utterance has
+    // not grown by then ("mute" alone, not "mute the alarm..."), the
+    // reflex fires locally at once instead of waiting for Gemini's
+    // output turn (first live test: "mute" became a Hermes delegation).
+    // Live voice-mute teardown (owner 2026-12-26): full close — strip
+    // off, widget hidden, spotter resumes, never the core's IdleVisible
+    // widget-open landing and never a "mute" caption flash.
+    void live_mute_teardown();
+    // Deferred strip-mode swap after mute conceal (see teardown).
+    guint live_mode_swap_source_ = 0;
+    static gboolean on_live_mode_swap_timeout(gpointer data);
+    guint live_reflex_source_ = 0;
+    std::string live_reflex_candidate_;
+    void live_reflex_arm(const std::string& candidate);
+    void live_reflex_clear();
+    static gboolean on_live_reflex_timeout(gpointer data);
+    [[nodiscard]] bool live_available() const;
+    void ensure_live_controller();
+    bool start_live_epoch(bool from_wake, bool fresh);
+    void stop_live_epoch();
+    void live_new_session();
+    void live_finalize_user_utterance();
+    void live_finalize_assistant(bool interrupted);
+    void live_store_record(services::companion::LiveRole role, const std::string& text,
+                           const std::string& delegation_id, bool interrupted);
+    void live_player_start();
+    void live_player_write(const std::uint8_t* data, std::size_t len);
+    void live_player_stop(bool flush);
     services::companion::VoiceCapture voice_capture_;
     services::companion::WakeSpotter wake_spotter_;
     services::companion::VadSegmenter vad_;

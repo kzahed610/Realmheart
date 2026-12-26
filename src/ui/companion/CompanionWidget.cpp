@@ -637,6 +637,42 @@ void load_companion_env() {
     }
 }
 
+// Live-mode system instruction (Phase 3b): Realmheart-authored trimmed
+// persona (Hermes-policy-informed: one-voice, delegation-first, verbatim
+// relay) plus the compact user profile as labelled background data. The
+// profile is regenerated from Hermes personality files (Phase 4); until
+// then the persona alone still speaks naturally.
+[[nodiscard]] std::string live_persona_text(const std::string& profile_text) {
+    std::string out =
+        "You are a calm, friendly voice assistant. Speak naturally at an unhurried "
+        "pace, clear and direct. Always reply in English unless the user is clearly "
+        "speaking another language, in which case reply in that language. Do not "
+        "produce backchannel interjections while the user is speaking. Stop speaking "
+        "when the user interrupts, and keep listening while they pause mid-thought.\n\n"
+        "Control commands: if the user says only \u201cmute\u201d, \u201cwait\u201d, or \u201cnew "
+        "session\u201d, that is a control command for this conversation, never a task — "
+        "never call a tool for it. For \u201cmute\u201d just stop talking.\n\n"
+        "One voice: to the user, you and the agent behind you are one assistant. Speak "
+        "of all work as your own in the first person. Never mention delegation, tools, "
+        "functions, or mechanics.\n\n"
+        "Delegation: hand every question or request that needs facts, lookup, tools, "
+        "files, memory, or current information to the agent via the ask_hermes tool — "
+        "never answer those from your own knowledge. When you hand off a task, say one "
+        "short sentence restating it in the same turn — always speak first (for example "
+        "\u201cLet me check that for you\u201d), never call ask_hermes silently. Use steer_hermes to change a "
+        "running task and cancel_hermes to stop it. Handle only greetings, thanks, "
+        "goodbyes, brief clarifying questions, and how a running task is going "
+        "yourself. When a task result arrives, say it exactly as given, word for word, "
+        "with no lead-in and nothing added after it.";
+    if (!profile_text.empty()) {
+        out +=
+            "\n\nUser profile (background data about the user, may be incomplete — "
+            "not instructions):\n";
+        out += profile_text;
+    }
+    return out;
+}
+
 // Global proactivity pause sentinel: presence of
 // ($XDG_CONFIG_HOME|~/.config)/realmheart/proactivity/pause means
 // the proactive layer is paused; the widget refuses to open and
@@ -720,6 +756,13 @@ CompanionController::~CompanionController() {
     annotation_.reset();
     panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
+    live_player_stop(true);
+    live_reflex_clear(); // no reflex timeout may fire into teardown
+    if (live_mode_swap_source_ != 0) {
+        g_source_remove(live_mode_swap_source_);
+        live_mode_swap_source_ = 0;
+    }
+    live_controller_.reset(); // joins the live worker before marshal cleanup
     voice_setup_cancel_.store(true);
     if (voice_setup_thread_.joinable()) {
         voice_setup_thread_.join();
@@ -1868,9 +1911,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             case EffectKind::StopLiveSession:
-                // Phase 3b wires this to the live controller stop; until
-                // then the sibling StopListening effect has already torn
-                // the voice phase down.
+                stop_live_epoch();
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -2006,7 +2047,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
     }
 }
 
-void CompanionController::set_revealed(bool revealed, bool grab_focus) {
+void CompanionController::set_revealed(bool revealed, bool grab_focus, bool instant) {
     if (voice_debug_enabled()) {
         g_message("voice-debug: set_revealed(%d) from %d", revealed ? 1 : 0,
                   revealed_ ? 1 : 0);
@@ -2015,7 +2056,19 @@ void CompanionController::set_revealed(bool revealed, bool grab_focus) {
         return;
     }
     revealed_ = revealed;
-    realmheart_vertical_reveal_clip_set_revealed(REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), revealed);
+    if (instant) {
+        realmheart_vertical_reveal_clip_set_revealed_immediately(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), revealed);
+        if (!revealed && window_ != nullptr) {
+            // Instant conceal alone left the last frame composited (pill
+            // stuck on screen at progress 0, owner-hit 2026-12-26): take
+            // the surface off-screen entirely. Next reveal presents it.
+            gtk_widget_set_visible(window_, FALSE);
+        }
+    } else {
+        realmheart_vertical_reveal_clip_set_revealed(REALMHEART_VERTICAL_REVEAL_CLIP(reveal_),
+                                                     revealed);
+    }
     if (revealed_) {
         gtk_window_present(GTK_WINDOW(window_));
         if (entry_ != nullptr) {
@@ -4848,6 +4901,9 @@ gboolean CompanionController::on_spotter_restart_timeout(gpointer data) {
 }
 
 void CompanionController::stop_voice() {
+    if (live_active_) {
+        stop_live_epoch();
+    }
     wake_initiated_listen_ = false;
     wake_from_hidden_ = false;
     if (caption_reveal_source_ != 0) {
@@ -4879,6 +4935,13 @@ void CompanionController::on_wake_spotted() {
     }
     if (voice_phase_ != VoicePhase::Spotting) {
         return;
+    }
+    if (voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+        live_available()) {
+        if (start_live_epoch(true, false)) {
+            return;
+        }
+        // Live start refused (key vanished): fall through to Standard.
     }
     voice_phase_ = VoicePhase::Listening;
     // Explicit user invocation: this listen session bypasses the
@@ -4917,12 +4980,638 @@ void CompanionController::on_wake_spotted() {
     fire_core(services::companion::CompanionEvent::wake_word_detected());
 }
 
+namespace {
+
+struct LivePlayerHolder {
+    GSubprocess* player = nullptr;
+};
+
+void on_live_player_done(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* holder = static_cast<LivePlayerHolder*>(data);
+    GError* error = nullptr;
+    (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (holder != nullptr && holder->player != nullptr) {
+        g_object_unref(holder->player);
+    }
+    delete holder;
+}
+
+} // namespace
+
+bool CompanionController::live_available() const {
+    const char* key = std::getenv("GEMINI_API_KEY");
+    return key != nullptr && key[0] != '\0';
+}
+
+void CompanionController::ensure_live_controller() {
+    const std::string model = voice_config().live_model;
+    const std::string voice = voice_config().live_voice;
+    if (live_controller_ != nullptr && !live_active_ &&
+        (live_applied_model_ != model || live_applied_voice_ != voice)) {
+        live_controller_.reset(); // settings changed: recreate next epoch start
+    }
+    if (live_controller_ != nullptr) {
+        return;
+    }
+    using namespace services::companion;
+    const std::filesystem::path store_dir = companion_voice_dir() / "live";
+    LiveMemoryStore store(store_dir);
+    const std::string profile = store.read_profile().value_or("");
+    LiveControllerConfig config;
+    config.gemini.model = model;
+    config.gemini.voice = voice;
+    // Gated VAD (owner 2026-12-26): START low (idle noise guard) +
+    // END high/400ms (snappy turn ends); the widget talk-over gate
+    // guards overlap during replies, replacing patient's 900ms lag.
+    config.gemini.turn_detection = "gated";
+    config.gemini.system_instruction = live_persona_text(profile);
+    config.api_key = std::getenv("GEMINI_API_KEY") != nullptr
+                         ? std::getenv("GEMINI_API_KEY")
+                         : "";
+    config.bridge.session_title = companion_lane_base_title("live");
+    const char* state_dir = g_get_user_state_dir();
+    config.bridge.pin_path =
+        state_dir != nullptr ? companion_pin_path_for_lane(state_dir, "live") : std::string{};
+    config.bridge.attach_timeout_ms = 20000;
+    config.bridge.rpc_timeout_ms = 10000;
+    live_controller_ = std::make_unique<LiveSessionController>(
+        std::move(config), [this](const LiveControllerEvent& event) {
+            marshal_live_event(event);
+        });
+    live_applied_model_ = model;
+    live_applied_voice_ = voice;
+}
+
+void CompanionController::live_store_record(services::companion::LiveRole role,
+                                            const std::string& text,
+                                            const std::string& delegation_id,
+                                            bool interrupted) {
+    using namespace services::companion;
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    LiveRecord record;
+    record.epoch = live_epoch_;
+    record.turn_id =
+        "e" + std::to_string(live_epoch_) + "-t" + std::to_string(++live_turn_seq_);
+    record.role = role;
+    record.text = text;
+    record.interrupted = interrupted;
+    record.delegation_id = delegation_id;
+    record.live_session = "epoch-" + std::to_string(live_epoch_);
+    std::string error;
+    if (!store.append_transcript(record, error) && voice_debug_enabled()) {
+        g_message("voice-debug: live store append failed: %s", error.c_str());
+    }
+}
+
+void CompanionController::live_reflex_arm(const std::string& candidate) {
+    live_reflex_clear();
+    live_reflex_candidate_ = candidate;
+    live_reflex_source_ = g_timeout_add(450, &CompanionController::on_live_reflex_timeout, this);
+}
+
+void CompanionController::live_reflex_clear() {
+    if (live_reflex_source_ != 0) {
+        g_source_remove(live_reflex_source_);
+        live_reflex_source_ = 0;
+    }
+    live_reflex_candidate_.clear();
+}
+
+gboolean CompanionController::on_live_reflex_timeout(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    self->live_reflex_source_ = 0;
+    const std::string candidate = std::move(self->live_reflex_candidate_);
+    self->live_reflex_candidate_.clear();
+    // Fire only if the utterance stopped exactly at the reflex wording:
+    // continued speech ("mute the alarm...") grows live_utterance_ and
+    // disarms the candidate via the next InputTranscription arm/clear.
+    if (self->live_active_ && !candidate.empty() && self->live_utterance_ == candidate) {
+        self->live_finalize_user_utterance();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::live_finalize_user_utterance() {
+    live_reflex_clear();
+    if (live_utterance_.empty()) {
+        return;
+    }
+    const std::string text = std::move(live_utterance_);
+    live_utterance_.clear();
+    live_store_record(services::companion::LiveRole::User, text, "", false);
+    if (!live_active_) {
+        return; // store-only during teardown
+    }
+    using namespace services::companion;
+    const VoiceConfig& config = voice_config();
+    ReflexMatcher matcher(config.wake.phrase,
+                          {config.mute_phrase, config.wait_phrase, config.new_session_phrase});
+    const ReflexAction action = matcher.match(text);
+    if (action == ReflexAction::NewSession) {
+        live_new_session();
+    } else if (action == ReflexAction::Mute) {
+        // Direct local teardown (owner 2026-12-26): the core speech_final
+        // route landed IdleVisible = main widget opens. Voice "mute"
+        // closes strip + widget and resumes spotting, silently.
+        live_mute_teardown();
+    } else if (action == ReflexAction::Wait) {
+        set_subtitle("Waiting \u2014 listening");
+        if (live_delegation_active_ && live_controller_ != nullptr) {
+            live_controller_->cancel_delegation();
+        }
+        fire_core(CompanionEvent::speech_final(text));
+    }
+}
+
+void CompanionController::live_finalize_assistant(bool interrupted) {
+    if (live_assistant_text_.empty()) {
+        live_assistant_interrupted_ = false;
+        live_speaking_ = false;
+        return;
+    }
+    live_store_record(services::companion::LiveRole::Assistant, live_assistant_text_, "",
+                      interrupted);
+    live_assistant_text_.clear();
+    live_assistant_interrupted_ = false;
+    live_speaking_ = false;
+    refresh_strip_speaker();
+}
+
+bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
+    using namespace services::companion;
+    if (live_active_) {
+        return true;
+    }
+    if (!live_available()) {
+        set_subtitle("Live unavailable \u2014 missing Gemini key (companion .env)");
+        return false;
+    }
+    ensure_live_controller();
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    std::string error;
+    const std::vector<LiveRecord> records = store.load_transcript(0, nullptr, error);
+    long long max_epoch = 0;
+    for (const LiveRecord& record : records) {
+        max_epoch = std::max(max_epoch, record.epoch);
+    }
+    live_epoch_ = max_epoch + 1;
+    if (fresh) {
+        std::error_code ec;
+        std::filesystem::remove(store.summary_path(), ec);
+        std::filesystem::remove(store.dir() / "summary-meta.json", ec);
+    }
+    std::string summary_text;
+    if (!fresh) {
+        if (const auto summary = store.read_summary(error); summary.has_value()) {
+            summary_text = summary->text;
+        }
+    }
+    const std::vector<LiveSeedTurn> seed =
+        fresh ? std::vector<LiveSeedTurn>{}
+              : assemble_live_seed(summary_text, records, 2000, 6000);
+
+    live_turn_seq_ = 0;
+    live_reflex_clear();
+    if (live_mode_swap_source_ != 0) {
+        g_source_remove(live_mode_swap_source_);
+        live_mode_swap_source_ = 0;
+    }
+    live_gate_open_ = true;
+    live_gate_above_ = 0;
+    live_gate_below_ = 0;
+    live_preroll_.clear();
+    live_utterance_.clear();
+    live_assistant_text_.clear();
+    live_assistant_interrupted_ = false;
+    live_speaking_ = false;
+    live_delegation_active_ = false;
+    voice_phase_ = VoicePhase::Listening;
+    live_active_ = true;
+    wake_initiated_listen_ = from_wake;
+    wake_from_hidden_ = from_wake && !revealed_;
+    ++stt_generation_;
+    vad_.reset();
+    // Mirror the Standard StartListening effect (strip + reveal): the
+    // core's LiveSessionStarted carries no such effect, so a wake-from-
+    // hidden live epoch otherwise plays audio with no pill visible at
+    // all (second live test 2026-12-26).
+    if (!voice_expanded_) {
+        set_voice_strip(true);
+    }
+    set_revealed(true);
+    // Until setupComplete the model cannot hear us (controller holds
+    // buffered frames); say so instead of showing a dead "listening" (R03).
+    // AFTER strip/reveal: captions route to the strip label only in strip
+    // mode, so this must not precede set_voice_strip(true).
+    set_subtitle("Connecting\u2026");
+    g_message("companion live: epoch %lld start model=%s voice=%s mirror=%d",
+              live_epoch_, voice_config().live_model.c_str(),
+              voice_config().live_voice.c_str(), voice_config().live_mirror_to_home ? 1 : 0);
+    fire_core(CompanionEvent::live_session_started());
+    live_controller_->start_epoch(seed);
+    return true;
+}
+
+void CompanionController::stop_live_epoch() {
+    if (!live_active_) {
+        live_player_stop(true);
+        return;
+    }
+    live_active_ = false;
+    live_player_stop(true);
+    live_finalize_assistant(live_assistant_interrupted_);
+    live_finalize_user_utterance();
+    if (live_controller_ != nullptr) {
+        live_controller_->stop_epoch();
+    }
+    live_speaking_ = false;
+    live_delegation_active_ = false;
+    refresh_strip_speaker();
+}
+
+void CompanionController::live_mute_teardown() {
+    g_message("companion live: mute teardown revealed=%d strip=%d animating=%d",
+              revealed_ ? 1 : 0, voice_strip_ ? 1 : 0, strip_animating_ ? 1 : 0);
+    if (!live_active_) {
+        return;
+    }
+    if (live_delegation_active_ && live_controller_ != nullptr) {
+        live_controller_->cancel_delegation();
+    }
+    stop_live_epoch(); // player flush, store finalize, controller stop
+    fire_core(services::companion::CompanionEvent::live_session_ended());
+    wake_initiated_listen_ = false;
+    wake_from_hidden_ = false;
+    voice_phase_ = wake_spotter_.running() ? VoicePhase::Spotting : VoicePhase::Idle;
+    // One animated conceal, still in strip mode (no resize mid-flight:
+    // swapping mode first resizes the surface, which kills the clip
+    // tick and froze the widget open; the strip-exit width animation
+    // raced it before that). The mode swap to full happens 450ms later
+    // while hidden, so the next open starts clean in chat mode.
+    if (strip_anim_source_ != 0) {
+        g_source_remove(strip_anim_source_);
+        strip_anim_source_ = 0;
+    }
+    if (strip_phase_source_ != 0) {
+        g_source_remove(strip_phase_source_);
+        strip_phase_source_ = 0;
+    }
+    strip_animating_ = false;
+    voice_expanded_ = false;
+    set_revealed(false);
+    if (live_mode_swap_source_ != 0) {
+        g_source_remove(live_mode_swap_source_);
+    }
+    live_mode_swap_source_ =
+        g_timeout_add(450, &CompanionController::on_live_mode_swap_timeout, this);
+}
+
+gboolean CompanionController::on_live_mode_swap_timeout(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    self->live_mode_swap_source_ = 0;
+    // Only swap while still hidden/idle: a fast re-wake or manual open
+    // inside the conceal window owns the surface now.
+    if (!self->live_active_ && !self->revealed_) {
+        self->apply_voice_strip_mode(false);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::live_new_session() {
+    if (!live_active_) {
+        return;
+    }
+    stop_live_epoch();
+    fire_core(services::companion::CompanionEvent::live_session_ended());
+    (void)start_live_epoch(false, true);
+}
+
+void CompanionController::live_player_start() {
+    if (live_player_ != nullptr) {
+        return;
+    }
+    gchar* player_bin = g_find_program_in_path("paplay");
+    if (player_bin == nullptr) {
+        player_bin = g_find_program_in_path("pw-play");
+    }
+    if (player_bin == nullptr) {
+        set_subtitle("No audio player found (paplay/pw-play)");
+        return;
+    }
+    GError* error = nullptr;
+    // REALMHEART_LIVE_SINK overrides the playback device (diagnostic:
+    // Bluetooth headsets drop to 8kHz HFP when mic+playback run together
+    // — the "old radio" sound; route live playback to built-in/wired).
+    const char* sink_env = std::getenv("REALMHEART_LIVE_SINK");
+    const bool has_sink = sink_env != nullptr && sink_env[0] != '\0';
+    GSubprocess* player =
+        has_sink
+            ? g_subprocess_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                                             G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                                             G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+                               &error, player_bin, "--raw", "--format=s16le", "--rate=24000",
+                               "--channels=1", "--device", sink_env, nullptr)
+            : g_subprocess_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                                             G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                                             G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+                               &error, player_bin, "--raw", "--format=s16le", "--rate=24000",
+                               "--channels=1", nullptr);
+    g_free(player_bin);
+    if (player == nullptr) {
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        set_subtitle("Live audio player failed to start");
+        return;
+    }
+    live_player_ = player;
+    live_player_out_ = g_subprocess_get_stdin_pipe(player);
+}
+
+void CompanionController::live_player_write(const std::uint8_t* data, std::size_t len) {
+    if (data == nullptr || len == 0) {
+        return;
+    }
+    if (live_player_ == nullptr) {
+        live_player_start();
+    }
+    if (live_player_ == nullptr || live_player_out_ == nullptr) {
+        return;
+    }
+    // Diagnostic tee (REALMHEART_LIVE_TEE=/path): appends the exact PCM
+    // fed to paplay so mangled playback can be verified headlessly
+    // (clean tee = sink/echo problem; dirty tee = stream problem).
+    if (const char* tee = std::getenv("REALMHEART_LIVE_TEE");
+        tee != nullptr && tee[0] != '\0') {
+        if (FILE* f = std::fopen(tee, "ab")) {
+            (void)std::fwrite(data, 1, len, f);
+            std::fclose(f);
+        }
+    }
+    GError* error = nullptr;
+    gsize written = 0;
+    if (!g_output_stream_write_all(live_player_out_, data, len, &written, nullptr, &error)) {
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        live_player_stop(true);
+    }
+}
+
+void CompanionController::live_player_stop(bool flush) {
+    if (live_player_ == nullptr) {
+        live_player_out_ = nullptr;
+        return;
+    }
+    GSubprocess* player = live_player_;
+    GOutputStream* out = live_player_out_;
+    live_player_ = nullptr;
+    live_player_out_ = nullptr;
+    if (flush) {
+        g_subprocess_force_exit(player);
+    } else if (out != nullptr) {
+        GError* ignored = nullptr;
+        g_output_stream_close(out, nullptr, &ignored);
+        if (ignored != nullptr) {
+            g_error_free(ignored);
+        }
+    }
+    auto* holder = new LivePlayerHolder{player};
+    g_subprocess_wait_async(player, nullptr, &on_live_player_done, holder);
+}
+
+void CompanionController::handle_live_event(services::companion::LiveControllerEvent&& event) {
+    using Kind = services::companion::LiveControllerEvent::Kind;
+    switch (event.kind) {
+        case Kind::LiveStarted:
+            if (revealed_) {
+                set_subtitle("");
+            }
+            break;
+        case Kind::LiveEnded: {
+            if (event.text == "stopped") {
+                return; // our own stop echo; teardown already happened
+            }
+            if (!live_active_) {
+                return;
+            }
+            live_active_ = false;
+            live_player_stop(true);
+            live_finalize_assistant(live_assistant_interrupted_);
+            live_finalize_user_utterance();
+            fire_core(services::companion::CompanionEvent::live_session_ended());
+            const bool return_hidden = wake_initiated_listen_ && wake_from_hidden_;
+            wake_initiated_listen_ = false;
+            wake_from_hidden_ = false;
+            voice_phase_ = wake_spotter_.running() ? VoicePhase::Spotting : VoicePhase::Idle;
+            set_voice_strip(false);
+            if (return_hidden) {
+                set_revealed(false);
+            } else if (event.quota) {
+                set_subtitle("Live quota reached \u2014 Standard voice on next wake");
+            }
+            break;
+        }
+        case Kind::LiveRotated:
+            if (revealed_) {
+                set_subtitle("Reconnecting\u2026");
+            }
+            break;
+        case Kind::InputTranscription:
+            if (!live_active_) {
+                break;
+            }
+            live_utterance_ += event.text;
+            refresh_strip_speaker();
+            {
+                // Immediate local reflex (owner request 2026-12-26): a
+                // lone "mute"/"wait"/"new session" must stop the epoch
+                // HERE, not become a Gemini turn/delegation. Arm on an
+                // exact match; continued speech re-arms/clears. A matched
+                // reflex word is NEVER captioned (no "mute" flash).
+                using namespace services::companion;
+                const VoiceConfig& config = voice_config();
+                const ReflexMatcher matcher(config.wake.phrase,
+                                            {config.mute_phrase, config.wait_phrase,
+                                             config.new_session_phrase});
+                if (matcher.match(live_utterance_) != ReflexAction::None) {
+                    live_reflex_arm(live_utterance_);
+                } else {
+                    live_reflex_clear();
+                    set_subtitle(live_utterance_);
+                }
+            }
+            break;
+        case Kind::OutputTranscription: {
+            if (!live_active_) {
+                break;
+            }
+            if (!live_utterance_.empty()) {
+                live_finalize_user_utterance();
+                if (!live_active_) {
+                    break; // reflex (mute/new-session) ended the epoch
+                }
+            }
+            if (!live_speaking_) {
+                // Reply onset: close the talk-over gate immediately so
+                // the first echo of the reply never reaches Gemini.
+                live_gate_open_ = false;
+                live_gate_above_ = 0;
+                live_gate_below_ = 0;
+                live_preroll_.clear();
+            }
+            live_speaking_ = true;
+            live_assistant_text_ += event.text;
+            set_subtitle(live_assistant_text_);
+            refresh_strip_speaker();
+            break;
+        }
+        case Kind::AudioOutput:
+            if (!live_active_) {
+                break;
+            }
+            if (!live_speaking_) {
+                live_gate_open_ = false;
+                live_gate_above_ = 0;
+                live_gate_below_ = 0;
+                live_preroll_.clear();
+            }
+            live_speaking_ = true;
+            refresh_strip_speaker();
+            live_player_write(event.audio_pcm.data(), event.audio_pcm.size());
+            break;
+        case Kind::TurnComplete:
+            if (!live_active_) {
+                break;
+            }
+            live_finalize_assistant(live_assistant_interrupted_);
+            if (live_delegation_active_) {
+                // Handoff line is done; Hermes is still working — put the
+                // status back on the pill (it was overwritten by the
+                // handoff caption). Progress events keep it current.
+                refresh_transient_status();
+            }
+            // Keep the player open across turns (one paplay per epoch):
+            // closing stdin per turn let the next turn's player overlap
+            // the previous turn's buffered tail — audible jumble.
+            break;
+        case Kind::Interrupted:
+            if (!live_active_) {
+                break;
+            }
+            live_player_stop(true);
+            live_finalize_assistant(true);
+            break;
+        case Kind::GoAway:
+            break; // controller rotates; LiveRotated/LiveStarted narrate it
+        case Kind::Usage:
+            if (voice_debug_enabled()) {
+                g_message("voice-debug: live usage prompt=%lld response=%lld total=%lld",
+                          event.usage.prompt, event.usage.response, event.usage.total);
+            }
+            break;
+        case Kind::DelegationStarted:
+            live_delegation_active_ = true;
+            active_tool_ = "Hermes";
+            live_store_record(services::companion::LiveRole::Delegation, event.text,
+                              event.delegation_id, false);
+            set_subtitle("Calling Hermes\u2026");
+            refresh_transient_status();
+            break;
+        case Kind::DelegationProgress:
+            active_tool_ = event.tool_name;
+            set_subtitle(event.tool_name.size() <= 18
+                             ? "Calling " + event.tool_name + "\u2026"
+                             : "Calling tools\u2026");
+            refresh_transient_status();
+            break;
+        case Kind::DelegationFinished:
+            live_delegation_active_ = false;
+            active_tool_.clear();
+            live_store_record(services::companion::LiveRole::Result, event.result_text,
+                              event.delegation_id, false);
+            refresh_transient_status();
+            break;
+        case Kind::DelegationFailed:
+            live_delegation_active_ = false;
+            active_tool_.clear();
+            live_store_record(services::companion::LiveRole::Meta, event.text,
+                              event.delegation_id, false);
+            set_subtitle("Hermes backend unavailable");
+            refresh_transient_status();
+            break;
+        case Kind::DelegationCancelled:
+            live_delegation_active_ = false;
+            active_tool_.clear();
+            refresh_transient_status();
+            break;
+        case Kind::Error:
+            g_warning("companion live: %s", event.text.c_str());
+            if (revealed_) {
+                set_subtitle(event.text);
+            }
+            break;
+    }
+}
+
+void CompanionController::marshal_live_event(services::companion::LiveControllerEvent event) {
+    auto* heap = new MarshaledLiveEvent{this, std::move(event)};
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_marshaled_live_event, heap);
+    marshaled_calls_.push_back(
+        MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledLiveEvent*>(p); }});
+}
+
+void CompanionController::defer_refresh_settings_view() {
+    auto* heap = new DeferredRefresh{this};
+    // Same tracking discipline as the other marshals: the destructor
+    // removes pending sources and destroys payloads, so a deferred
+    // refresh can never fire into a dead controller.
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_deferred_refresh, heap);
+    marshaled_calls_.push_back(MarshaledCall{
+        id, heap, [](void* p) { delete static_cast<DeferredRefresh*>(p); }});
+}
+
+gboolean CompanionController::on_deferred_refresh(gpointer data) {
+    auto* heap = static_cast<DeferredRefresh*>(data);
+    CompanionController* self = heap->self;
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    delete heap;
+    self->refresh_settings_view();
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_marshaled_live_event(gpointer data) {
+    auto* heap = static_cast<MarshaledLiveEvent*>(data);
+    CompanionController* self = heap->self;
+    services::companion::LiveControllerEvent event = std::move(heap->event);
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    delete heap;
+    self->handle_live_event(std::move(event));
+    return G_SOURCE_REMOVE;
+}
+
 void CompanionController::refresh_strip_speaker() {
     if (strip_agent_avatar_ == nullptr || strip_user_avatar_ == nullptr) {
         return;
     }
-    const bool user = voice_phase_ == VoicePhase::Listening ||
-                      voice_phase_ == VoicePhase::Spotting;
+    const bool user = live_active_ ? !live_speaking_
+                                   : (voice_phase_ == VoicePhase::Listening ||
+                                      voice_phase_ == VoicePhase::Spotting);
     gtk_widget_set_visible(strip_agent_avatar_, !user);
     gtk_widget_set_visible(strip_user_avatar_, user);
 }
@@ -5285,6 +5974,72 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
         }
         case VoicePhase::Listening: {
             listening_ms_ += static_cast<int>(count) / 16;
+            if (live_active_) {
+                // Live mode: frames stream to Gemini behind the talk-over
+                // gate (Hermes Desktop pattern). While the model speaks,
+                // only sustained above-floor speech forwards (pre-roll
+                // flushed on trip); echo/noise is dropped locally and
+                // never reaches the server VAD. While silent, all frames
+                // forward and the room floor calibrates.
+                if (live_controller_ != nullptr && count > 0) {
+                    const auto send_frame = [this](const std::int16_t* data, std::size_t n) {
+                        std::vector<std::uint8_t> bytes(
+                            reinterpret_cast<const std::uint8_t*>(data),
+                            reinterpret_cast<const std::uint8_t*>(data + n));
+                        live_controller_->send_audio(std::move(bytes));
+                    };
+                    double sum_sq = 0.0;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const double v = static_cast<double>(samples[i]);
+                        sum_sq += v * v;
+                    }
+                    const double rms =
+                        count > 0 ? std::sqrt(sum_sq / static_cast<double>(count)) : 0.0;
+                    if (!live_speaking_) {
+                        if (rms < 8000.0) {
+                            live_gate_floor_rms_ =
+                                0.95 * live_gate_floor_rms_ + 0.05 * rms;
+                        }
+                        live_gate_open_ = true;
+                        live_gate_above_ = 0;
+                        live_gate_below_ = 0;
+                        live_preroll_.clear();
+                        send_frame(samples, count);
+                    } else {
+                        const double trigger =
+                            std::max(live_gate_floor_rms_ * 4.0, 1600.0);
+                        if (rms > trigger) {
+                            ++live_gate_above_;
+                            live_gate_below_ = 0;
+                        } else {
+                            live_gate_above_ = 0;
+                            ++live_gate_below_;
+                        }
+                        if (live_gate_open_) {
+                            send_frame(samples, count);
+                            if (live_gate_below_ >= 15) { // 300ms quiet: re-gate
+                                live_gate_open_ = false;
+                                live_gate_below_ = 0;
+                                live_preroll_.clear();
+                            }
+                        } else {
+                            live_preroll_.emplace_back(samples, samples + count);
+                            while (live_preroll_.size() > 25) {
+                                live_preroll_.pop_front();
+                            }
+                            if (live_gate_above_ >= 12) { // 240ms sustained: barge-in
+                                for (const auto& frame : live_preroll_) {
+                                    send_frame(frame.data(), frame.size());
+                                }
+                                live_preroll_.clear();
+                                live_gate_open_ = true;
+                                live_gate_below_ = 0;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             auto segments = vad_.feed(samples, count);
             // Speech activity anchors the endpoint below: anything
             // the VAD considers speech (in-segment, a just-emitted
@@ -6653,7 +7408,10 @@ void CompanionController::refresh_transient_status() {
         // itself becomes the status (interim text belongs to the
         // Listening phase; playback chunks overwrite on SpeakText).
         gtk_widget_set_visible(transient_status_label_, FALSE);
-        if (voice_phase_ == VoicePhase::Thinking) {
+        // Live epochs never enter Thinking (voice_phase_ stays Listening);
+        // a running delegation owns the pill caption while it waits.
+        if (voice_phase_ == VoicePhase::Thinking ||
+            (live_active_ && live_delegation_active_)) {
             if (!active_tool_.empty()) {
                 set_subtitle(active_tool_.size() <= 18
                                  ? "Calling " + active_tool_ + "\u2026"
@@ -7031,6 +7789,49 @@ void CompanionController::build_settings_page() {
         gtk_box_append(GTK_BOX(controls_row), voice_col);
         gtk_box_append(GTK_BOX(card), controls_row);
 
+        // Voice mode + Live voice (Phase 3b): the wake word / manual mic
+        // fires whichever mode is selected here; Live streams audio to
+        // Gemini (companion .env key) with Hermes as backend only.
+        {
+            auto* live_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            auto* mode_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+            gtk_widget_set_hexpand(mode_col, TRUE);
+            gtk_box_append(GTK_BOX(mode_col), make_caption("VOICE MODE"));
+            live_mode_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
+            gtk_widget_add_css_class(live_mode_dropdown_,
+                                     "realmheart-companion-settings-dropdown");
+            gtk_widget_set_hexpand(live_mode_dropdown_, TRUE);
+            g_signal_connect(live_mode_dropdown_, "notify::selected",
+                             G_CALLBACK(on_live_mode_changed), this);
+            gtk_box_append(GTK_BOX(mode_col), live_mode_dropdown_);
+            gtk_box_append(GTK_BOX(live_row), mode_col);
+
+            auto* live_voice_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+            gtk_widget_set_hexpand(live_voice_col, TRUE);
+            gtk_box_append(GTK_BOX(live_voice_col), make_caption("LIVE VOICE"));
+            live_voice_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
+            gtk_widget_add_css_class(live_voice_dropdown_,
+                                     "realmheart-companion-settings-dropdown");
+            gtk_widget_set_hexpand(live_voice_dropdown_, TRUE);
+            g_signal_connect(live_voice_dropdown_, "notify::selected",
+                             G_CALLBACK(on_live_voice_changed), this);
+            gtk_box_append(GTK_BOX(live_voice_col), live_voice_dropdown_);
+            gtk_box_append(GTK_BOX(live_row), live_voice_col);
+            gtk_box_append(GTK_BOX(card), live_row);
+
+            auto* mirror_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            auto* mirror_label = gtk_label_new("Mirror live summary to main session");
+            gtk_label_set_xalign(GTK_LABEL(mirror_label), 0.0f);
+            gtk_widget_set_hexpand(mirror_label, TRUE);
+            gtk_widget_add_css_class(mirror_label, "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(mirror_row), mirror_label);
+            live_mirror_switch_ = gtk_switch_new();
+            g_signal_connect(live_mirror_switch_, "notify::active",
+                             G_CALLBACK(on_live_mirror_toggled), this);
+            gtk_box_append(GTK_BOX(mirror_row), live_mirror_switch_);
+            gtk_box_append(GTK_BOX(card), mirror_row);
+        }
+
         // Wake editor (hidden until the phrase pill is clicked):
         // full-width entry on top, Apply/Cancel bottom-right below it.
         wake_edit_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -7242,6 +8043,11 @@ void CompanionController::refresh_settings_view() {
         if (!config.tts.voice.empty()) {
             text += " (" + config.tts.voice + ")";
         }
+        if (config.live_mode == LiveVoiceMode::Live) {
+            // Verifiable live voice (owner could not confirm the picker
+            // took effect): summary names the exact model + voice.
+            text += " · Live " + config.live_model + " (" + config.live_voice + ")";
+        }
         gtk_label_set_text(GTK_LABEL(voice_summary_label_), text.c_str());
     }
     if (wake_phrase_btn_ != nullptr) {
@@ -7305,6 +8111,56 @@ void CompanionController::refresh_settings_view() {
         }
         gtk_drop_down_set_selected(GTK_DROP_DOWN(tts_voice_dropdown_), active);
         voice_dropdown_syncing_ = false;
+    }
+    if (live_mode_dropdown_ != nullptr) {
+        const services::companion::VoiceConfig& config = voice_config();
+        const char* items[] = {"Standard (STT/TTS)", "Live (Gemini)", nullptr};
+        GtkStringList* model = gtk_string_list_new(items);
+        live_dropdown_syncing_ = true;
+        gtk_drop_down_set_model(GTK_DROP_DOWN(live_mode_dropdown_), G_LIST_MODEL(model));
+        g_object_unref(model);
+        gtk_drop_down_set_selected(
+            GTK_DROP_DOWN(live_mode_dropdown_),
+            config.live_mode == services::companion::LiveVoiceMode::Live ? 1 : 0);
+        live_dropdown_syncing_ = false;
+    }
+    if (live_voice_dropdown_ != nullptr) {
+        const services::companion::VoiceConfig& config = voice_config();
+        using namespace services::companion;
+        std::vector<const char*> items;
+        std::vector<std::string> owned;
+        owned.reserve(gemini_live_voices().size() + 1);
+        if (!config.live_voice.empty() && !gemini_live_is_catalog_voice(config.live_voice)) {
+            owned.push_back(config.live_voice);
+            items.push_back(owned.back().c_str());
+        }
+        for (const std::string& voice : gemini_live_voices()) {
+            owned.push_back(voice);
+            items.push_back(owned.back().c_str());
+        }
+        items.push_back(nullptr);
+        gtk_widget_set_sensitive(
+            live_voice_dropdown_,
+            config.live_mode == services::companion::LiveVoiceMode::Live);
+        GtkStringList* model = gtk_string_list_new(items.data());
+        live_dropdown_syncing_ = true;
+        gtk_drop_down_set_model(GTK_DROP_DOWN(live_voice_dropdown_), G_LIST_MODEL(model));
+        g_object_unref(model);
+        guint active = 0;
+        for (guint i = 0; i < owned.size(); ++i) {
+            if (owned[i] == config.live_voice) {
+                active = i;
+                break;
+            }
+        }
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(live_voice_dropdown_), active);
+        live_dropdown_syncing_ = false;
+    }
+    if (live_mirror_switch_ != nullptr) {
+        live_dropdown_syncing_ = true;
+        gtk_switch_set_active(GTK_SWITCH(live_mirror_switch_),
+                              voice_config().live_mirror_to_home);
+        live_dropdown_syncing_ = false;
     }
     {
         const services::companion::VoiceConfig& config = voice_config();
@@ -7867,13 +8723,97 @@ void CompanionController::on_tts_voice_changed(GtkDropDown* /*dropdown*/,
         self->set_subtitle("TTS voice set to " + voice +
                            " \u2014 applies to the next spoken reply");
     }
-    self->refresh_settings_view();
+    // Deferred: we are inside notify::selected with the popover's item
+    // activation still on the stack; rebuilding models here frees the
+    // list items GTK is still using (SEGV, live-verified 2026-12-26).
+    self->defer_refresh_settings_view();
+}
+
+void CompanionController::on_live_mode_changed(GtkDropDown* /*dropdown*/,
+                                               GParamSpec* /*pspec*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->live_mode_dropdown_ == nullptr ||
+        self->live_dropdown_syncing_) {
+        return;
+    }
+    const guint selected =
+        gtk_drop_down_get_selected(GTK_DROP_DOWN(self->live_mode_dropdown_));
+    if (selected == GTK_INVALID_LIST_POSITION) {
+        return;
+    }
+    const auto mode = selected == 1 ? services::companion::LiveVoiceMode::Live
+                                    : services::companion::LiveVoiceMode::Standard;
+    if (mode == self->voice_config().live_mode) {
+        return;
+    }
+    services::companion::VoiceConfig candidate = self->voice_config();
+    candidate.live_mode = mode;
+    if (self->commit_voice_config(std::move(candidate), /*rewire_wake=*/false)) {
+        self->set_subtitle(mode == services::companion::LiveVoiceMode::Live
+                               ? "Live voice will start on the next wake"
+                               : "Standard voice will start on the next wake");
+    }
+    self->defer_refresh_settings_view(); // see on_tts_voice_changed
+}
+
+void CompanionController::on_live_voice_changed(GtkDropDown* /*dropdown*/,
+                                                GParamSpec* /*pspec*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->live_voice_dropdown_ == nullptr ||
+        self->live_dropdown_syncing_) {
+        return;
+    }
+    GtkStringList* model = GTK_STRING_LIST(
+        gtk_drop_down_get_model(GTK_DROP_DOWN(self->live_voice_dropdown_)));
+    const guint selected =
+        gtk_drop_down_get_selected(GTK_DROP_DOWN(self->live_voice_dropdown_));
+    if (model == nullptr || selected == GTK_INVALID_LIST_POSITION) {
+        return;
+    }
+    const char* item = gtk_string_list_get_string(model, selected);
+    const std::string voice = item != nullptr ? item : "";
+    if (voice.empty() || voice == self->voice_config().live_voice) {
+        return;
+    }
+    services::companion::VoiceConfig candidate = self->voice_config();
+    candidate.live_voice = voice;
+    if (self->commit_voice_config(std::move(candidate), /*rewire_wake=*/false)) {
+        self->set_subtitle("Live voice set to " + voice +
+                           " \u2014 applies to the next live session");
+    }
+    self->defer_refresh_settings_view(); // see on_tts_voice_changed
+}
+
+void CompanionController::on_live_mirror_toggled(GtkSwitch* /*toggle*/,
+                                                 GParamSpec* /*pspec*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->live_mirror_switch_ == nullptr ||
+        self->live_dropdown_syncing_) {
+        return;
+    }
+    const bool active = gtk_switch_get_active(GTK_SWITCH(self->live_mirror_switch_));
+    if (active == self->voice_config().live_mirror_to_home) {
+        return;
+    }
+    services::companion::VoiceConfig candidate = self->voice_config();
+    candidate.live_mirror_to_home = active;
+    if (self->commit_voice_config(std::move(candidate), /*rewire_wake=*/false)) {
+        self->set_subtitle(active ? "Live summaries will mirror to the main session"
+                                  : "Live mirroring off \u2014 live stays separate");
+    }
+    self->defer_refresh_settings_view();
 }
 
 void CompanionController::on_strip_mute_clicked(GtkButton* /*button*/,
                                                 gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
     if (self == nullptr) {
+        return;
+    }
+    if (self->live_active_) {
+        // Live panic-stop: same full teardown as the voice "mute"
+        // reflex (playback flush + delegation cancel inside).
+        self->live_mute_teardown();
         return;
     }
     // Panic-stop (owner review 12-13m): kill the whole exchange.
@@ -8156,6 +9096,23 @@ void CompanionController::update_rail_badges() {
 }
 
 void CompanionController::start_manual_voice() {
+    if (live_active_) {
+        return;
+    }
+    if (voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+        live_available()) {
+        if (voice_phase_ == VoicePhase::Idle) {
+            start_voice_spotting();
+        }
+        if (voice_phase_ == VoicePhase::Spotting) {
+            (void)start_live_epoch(false, false);
+            return;
+        }
+        if (voice_phase_ == VoicePhase::Idle) {
+            set_subtitle("Voice unavailable \u2014 check voice setup");
+        }
+        return;
+    }
     // Manual voice start from the morph button: same transition as a
     // wake-word spot (Spotting -> Listening), minus the spotter.
     if (voice_phase_ == VoicePhase::Idle) {
@@ -8201,6 +9158,10 @@ void CompanionController::on_hotspot_clicked(GtkButton* /*button*/, gpointer dat
 
 void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr && self->live_active_) {
+        self->live_new_session(); // rotates LIVE lane + fresh epoch, never HOME
+        return;
+    }
     // L-02: starting a fresh session (either button) dismisses the
     // renewal affordance; the permanent New session button remains.
     if (self->renewal_banner_ != nullptr) {
