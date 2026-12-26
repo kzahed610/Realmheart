@@ -96,6 +96,39 @@ bool parse_voice_backend(const std::string& text, VoiceBackend& out) {
     return false;
 }
 
+const char* live_voice_mode_name(LiveVoiceMode mode) {
+    return mode == LiveVoiceMode::Live ? "live" : "standard";
+}
+
+bool parse_live_voice_mode(const std::string& text, LiveVoiceMode& out) {
+    if (text == "live") {
+        out = LiveVoiceMode::Live;
+        return true;
+    }
+    if (text == "standard") {
+        out = LiveVoiceMode::Standard;
+        return true;
+    }
+    return false;
+}
+
+const std::vector<std::string>& gemini_live_voices() {
+    static const std::vector<std::string> voices = {
+        "Puck",       "Kore",       "Charon",    "Fenrir",    "Aoede",
+        "Leda",       "Orus",       "Zephyr",    "Callirrhoe", "Autonoe",
+        "Enceladus",  "Iapetus",    "Umbriel",   "Algieba",   "Despina",
+        "Erinome",    "Algenib",    "Rasalgethi", "Laomedeia", "Achernar",
+        "Alnilam",    "Schedar",    "Gacrux",    "Pulcherrima", "Achird",
+        "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat",
+    };
+    return voices;
+}
+
+bool gemini_live_is_catalog_voice(const std::string& voice) {
+    const std::vector<std::string>& voices = gemini_live_voices();
+    return std::find(voices.begin(), voices.end(), voice) != voices.end();
+}
+
 bool parse_voice_engine(const std::string& text, VoiceEngineKind& out) {
     if (text == "wake") {
         out = VoiceEngineKind::Wake;
@@ -212,6 +245,12 @@ std::string VoiceConfig::to_json() const {
     reflex_json.emplace_back("wait", JsonValue(wait_phrase));
     reflex_json.emplace_back("new_session", JsonValue(new_session_phrase));
     root.emplace_back("reflex_phrases", JsonValue(std::move(reflex_json)));
+    JsonObject live_json;
+    live_json.emplace_back("mode", JsonValue(live_voice_mode_name(live_mode)));
+    live_json.emplace_back("model", JsonValue(live_model));
+    live_json.emplace_back("voice", JsonValue(live_voice));
+    live_json.emplace_back("mirror_to_home", JsonValue(live_mirror_to_home));
+    root.emplace_back("live", JsonValue(std::move(live_json)));
     return JsonValue(std::move(root)).dump();
 }
 
@@ -287,6 +326,44 @@ bool VoiceConfig::from_json(const std::string& text, std::string& error) {
         next.tts.local_command.find("english_18m_2026-10") != std::string::npos &&
         next.tts.local_command.find("--max-tokens") == std::string::npos) {
         next.tts.local_command += " --max-tokens 500";
+    }
+    // Live-mode section: absent keeps Standard defaults (pre-Live configs
+    // must not silently start streaming audio to a cloud live model).
+    if (const JsonValue* live = parsed->find("live"); live != nullptr) {
+        if (!live->is_object()) {
+            error = "invalid voice live section";
+            return false;
+        }
+        if (const JsonValue* mode_field = live->find("mode"); mode_field != nullptr) {
+            if (!mode_field->is_string() ||
+                !parse_live_voice_mode(mode_field->as_string(), next.live_mode)) {
+                error = "voice live.mode must be \"standard\" or \"live\"";
+                return false;
+            }
+        }
+        const auto live_str_field = [&](const char* key, std::string& target) {
+            const JsonValue* field = live->find(key);
+            if (field == nullptr) {
+                return true;
+            }
+            if (!field->is_string() || field->as_string().empty()) {
+                error = std::string("voice live.") + key + " must be a non-empty string";
+                return false;
+            }
+            target = field->as_string();
+            return true;
+        };
+        if (!live_str_field("model", next.live_model) ||
+            !live_str_field("voice", next.live_voice)) {
+            return false;
+        }
+        if (const JsonValue* mirror = live->find("mirror_to_home"); mirror != nullptr) {
+            if (!mirror->is_bool()) {
+                error = "voice live.mirror_to_home must be a boolean";
+                return false;
+            }
+            next.live_mirror_to_home = mirror->as_bool();
+        }
     }
     if (const JsonValue* enabled_field = parsed->find("enabled"); enabled_field != nullptr) {
         if (!enabled_field->is_bool()) {

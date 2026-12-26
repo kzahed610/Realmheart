@@ -215,7 +215,37 @@ void test_reply_arrives_while_widget_closed() {
     require_state(core, CompanionState::IdleHidden, "closed mid-think");
     const auto effects = core.handle(CompanionEvent::reply_completed("late answer", token));
     require_state(core, CompanionState::IdleVisible, "background reply auto-opens (§3.2)");
-    require(has(effects, EffectKind::ShowWidget), "background reply shows widget");
+    const Effect* show = find_kind(effects, EffectKind::ShowWidget);
+    require(show != nullptr, "background reply shows widget");
+    require(show != nullptr && show->user_initiated,
+            "typed reply surfacing is user-initiated (pause-exempt)");
+    require(!has(effects, EffectKind::SpeakText), "typed reply is never spoken");
+}
+
+// A voice-origin turn whose widget was closed mid-thinking still SPEAKS
+// its reply on completion (origin routes surfacing, not the closed
+// surface's exited voice flag): ShowWidget first, then SpeakText.
+void test_voice_reply_speaks_after_widget_closed() {
+    BehaviourCore core = listening_core();
+    auto effects = core.handle(CompanionEvent::speech_final("what time is it"));
+    const std::string token = token_of(effects, EffectKind::SendPrompt);
+    require(!token.empty(), "voice turn sent");
+    require_state(core, CompanionState::Thinking, "voice turn thinking");
+
+    core.handle(CompanionEvent::user_closed_widget());
+    require_state(core, CompanionState::IdleHidden, "voice turn closed mid-think");
+    require(!core.voice_active(), "close exits voice (turn itself is kept)");
+
+    effects = core.handle(CompanionEvent::reply_completed("it is noon", token));
+    require_state(core, CompanionState::Speaking, "voice-origin reply speaks after close");
+    const Effect* show = find_kind(effects, EffectKind::ShowWidget);
+    const Effect* speak = find_kind(effects, EffectKind::SpeakText);
+    require(show != nullptr && show->user_initiated,
+            "voice reply surfacing is user-initiated (pause-exempt)");
+    require(speak != nullptr && speak->text == "it is noon", "voice reply spoken text");
+    require(!effects.empty() && effects.front().kind == EffectKind::ShowWidget &&
+                effects.size() > 1 && effects[1].kind == EffectKind::SpeakText,
+            "show precedes speak so the surface is up before audio starts");
 }
 
 // A text submit while IdleHidden must never be silently dropped: the
@@ -1484,6 +1514,7 @@ int main() {
     test_enable_gateway_lifecycle();
     test_open_close_and_text_turn();
     test_reply_arrives_while_widget_closed();
+    test_voice_reply_speaks_after_widget_closed();
     test_hidden_submit_is_implicit_open();
     test_quiet_handshake_no_reply_then_exit_nudge();
     test_quiet_handshake_urgent_round1_surfaces_on_exit();

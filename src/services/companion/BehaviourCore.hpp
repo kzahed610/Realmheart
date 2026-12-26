@@ -99,6 +99,11 @@ struct Effect {
     int timeout_ms = 0;
     std::uint64_t generation = 0; // ScheduleTimeout arming generation (stale fires are dropped)
     bool gateway_reachable = false;
+    // ShowWidget only: this reveal surfaces the reply to a turn the user
+    // themselves initiated (typed or spoken), so it must not be suppressed
+    // by the proactivity pause sentinel — that gate is for proactive
+    // surfacing, never for answers to the user's own messages.
+    bool user_initiated = false;
 
     bool operator==(const Effect&) const = default;
 };
@@ -267,7 +272,7 @@ private:
     // Cancel (+delete for quiet) any in-flight turn generations before teardown.
     void emit_outstanding_cancels(std::vector<Effect>& effects, bool include_normal);
     void enter_listening(std::vector<Effect>& effects, bool show_widget);
-    void send_now(std::vector<Effect>& effects, const std::string& text);
+    void send_now(std::vector<Effect>& effects, const std::string& text, bool from_voice);
     void handle_speech_final(std::vector<Effect>& effects, const std::string& text);
     void handle_reply_completed(std::vector<Effect>& effects, const std::string& text,
                                 const std::string& token, bool failed);
@@ -282,6 +287,11 @@ private:
     QuietReason quiet_reason_ = QuietReason::None;
 
     std::string outstanding_normal_token_; // token of the in-flight user prompt, "" if none
+    // Origin of the in-flight turn (spoken vs typed), stamped at send_now.
+    // Completion surfacing routes by ORIGINAL channel even if the widget
+    // was closed mid-thinking (which exits voice): voice turns speak,
+    // typed turns slide the full widget down.
+    bool outstanding_from_voice_ = false;
     std::string last_sent_text_; // prompt stashed at send_now for ReplyFailed entry-restore
     std::string held_reply_text_;          // withheld reply text while QuietHeld (voice resume)
     std::uint64_t turn_seq_ = 0;
@@ -297,6 +307,7 @@ private:
     std::uint64_t annotation_generation_ = 0; // completions must match the active mark
     bool has_held_text_ = false;
     std::string held_text_;
+    bool held_from_voice_ = false; // origin of held_text_ (annotation gate)
     std::vector<std::string> pending_attachments_;
 
     // Quiet handshake (§6.3).

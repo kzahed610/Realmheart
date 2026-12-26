@@ -9,6 +9,27 @@ namespace realmheart::services::companion {
 enum class VoiceBackend { Local, Cloud };
 enum class VoiceEngineKind { Wake, Stt, Tts };
 
+// Voice conversation mode (Settings → Voice). Standard = the chained
+// wake→STT→Hermes→TTS pipeline; Live = Gemini Live speech-to-speech with
+// Realmheart-owned audio/memory (PLAN-2026-12-25-live-duplex). The wake
+// word fires whichever mode is selected; Standard is the default until
+// the user explicitly opts into Live (key/profile disclosure lives in
+// the widget Settings, Phase 3).
+enum class LiveVoiceMode { Standard, Live };
+
+[[nodiscard]] const char* live_voice_mode_name(LiveVoiceMode mode);
+[[nodiscard]] bool parse_live_voice_mode(const std::string& text, LiveVoiceMode& out);
+
+// Gemini Live defaults (gemini-3.8-live, plan D3). The model string is
+// user-configurable for later migrations (e.g. gemini-4-live).
+inline constexpr const char* kGeminiLiveDefaultModel = "gemini-3.8-live";
+inline constexpr const char* kGeminiLiveDefaultVoice = "Kore";
+// The 30 prebuilt voices for gemini-3.8-live (Google capabilities table;
+// same catalog Hermes ships). Free text stays allowed via config for
+// newly released voices; this catalog drives the Settings dropdown.
+[[nodiscard]] const std::vector<std::string>& gemini_live_voices();
+[[nodiscard]] bool gemini_live_is_catalog_voice(const std::string& voice);
+
 [[nodiscard]] const char* voice_backend_name(VoiceBackend backend);
 [[nodiscard]] const char* voice_engine_name(VoiceEngineKind kind);
 [[nodiscard]] bool parse_voice_backend(const std::string& text, VoiceBackend& out);
@@ -43,6 +64,13 @@ struct VoiceConfig {
     std::string mute_phrase = "mute";
     std::string wait_phrase = "wait";
     std::string new_session_phrase; // empty = canonical forms only
+    // Live-mode settings (persisted; absent section = Standard defaults).
+    LiveVoiceMode live_mode = LiveVoiceMode::Standard;
+    std::string live_model = kGeminiLiveDefaultModel;
+    std::string live_voice = kGeminiLiveDefaultVoice;
+    // Mirror the epoch-end summary pointer note into HOME (plan §15).
+    // Default on per owner decision; user-toggleable in Settings.
+    bool live_mirror_to_home = true;
 
     [[nodiscard]] const VoiceEngineConfig& for_kind(VoiceEngineKind kind) const;
     VoiceEngineConfig& for_kind(VoiceEngineKind kind);

@@ -1575,14 +1575,18 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
     for (const auto& effect : effects) {
         switch (effect.kind) {
             case EffectKind::ShowWidget:
-                if (!proactivity_paused()) {
+                if (!proactivity_paused() || effect.user_initiated) {
                     flush_inflight_reply(); // hidden-streamed text lands before reveal
                 }
                 // Global proactivity pause sentinel gates EVERY open
                 // path (wake word, urgent notices, nudges), not just
                 // user gestures. Already-revealed widgets are left
                 // alone (don't yank UI mid-interaction).
-                if (!revealed_ && proactivity_paused() && !wake_initiated_listen_) {
+                // A reply to the user's own typed/spoken turn is not
+                // proactive surfacing: it always surfaces (full widget
+                // for typed, spoken for voice — the core routes it).
+                if (!revealed_ && proactivity_paused() && !wake_initiated_listen_ &&
+                    !effect.user_initiated) {
                     // Suppress the reveal; after this batch, drive
                     // core back to IdleHidden so the two never desync.
                     // Wake-initiated listens are exempt: the user said

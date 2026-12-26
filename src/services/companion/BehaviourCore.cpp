@@ -263,6 +263,7 @@ void BehaviourCore::clear_annotation_state() {
     // from before the clear can never collide with the next mark.
     has_held_text_ = false;
     held_text_.clear();
+    held_from_voice_ = false;
     pending_attachments_.clear();
 }
 
@@ -380,7 +381,8 @@ void BehaviourCore::enter_listening(std::vector<Effect>& effects, bool show_widg
     arm_listen_timeout(effects, TimeoutKind::SilenceAfterWake);
 }
 
-void BehaviourCore::send_now(std::vector<Effect>& effects, const std::string& text) {
+void BehaviourCore::send_now(std::vector<Effect>& effects, const std::string& text,
+                             bool from_voice) {
     if (trim_copy(text).empty()) {
         return; // defense in depth: callers guard ingress, never send empty prompts
     }
@@ -392,7 +394,9 @@ void BehaviourCore::send_now(std::vector<Effect>& effects, const std::string& te
     pending_attachments_.clear();
     has_held_text_ = false;
     held_text_.clear();
+    held_from_voice_ = false;
     outstanding_normal_token_ = send.token;
+    outstanding_from_voice_ = from_voice;
     last_sent_text_ = text;
     effects.push_back(std::move(send));
 }
@@ -519,6 +523,7 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
     if (annotation_active_) {
         held_text_ = text;
         has_held_text_ = true;
+        held_from_voice_ = true;
         disarm_listen_timeout(effects);
         Effect status;
         status.kind = EffectKind::SendHeldStatus;
@@ -528,7 +533,7 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
     }
 
     disarm_listen_timeout(effects);
-    send_now(effects, text);
+    send_now(effects, text, true);
     state_ = CompanionState::Thinking;
 }
 
@@ -538,7 +543,14 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
 
     // Normal user turn: route strictly by outstanding token.
     if (!token.empty() && token == outstanding_normal_token_) {
+        // Origin decides surfacing: a voice turn speaks its reply and a
+        // typed turn slides the full widget down — even when the widget
+        // was closed mid-thinking (which exits voice but never cancels
+        // the turn). Typed turns only ever exist on the HOME/Standard
+        // lane; there is no typed-Live path.
+        const bool from_voice = outstanding_from_voice_;
         outstanding_normal_token_.clear();
+        outstanding_from_voice_ = false;
         const std::string sent_text = last_sent_text_;
         last_sent_text_.clear();
         if (failed) {
@@ -570,6 +582,10 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                 arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
             } else {
                 state_ = CompanionState::IdleVisible;
+                Effect show;
+                show.kind = EffectKind::ShowWidget;
+                show.user_initiated = true;
+                effects.push_back(std::move(show));
             }
             return;
         }
@@ -583,10 +599,15 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                 start.kind = EffectKind::StartListening;
                 effects.push_back(std::move(start));
                 arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+            } else if (from_voice) {
+                // Voice turn whose widget was closed mid-flight: an empty
+                // completion surfaces nothing and must not reopen the mic.
+                state_ = CompanionState::IdleHidden;
             } else {
                 state_ = CompanionState::IdleVisible;
                 Effect show;
                 show.kind = EffectKind::ShowWidget;
+                show.user_initiated = true;
                 effects.push_back(std::move(show));
             }
             return;
@@ -608,8 +629,17 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
             return;
         }
 
-        if (voice_active_) {
+        if (voice_active_ || from_voice) {
             state_ = CompanionState::Speaking;
+            if (!voice_active_) {
+                // Widget was closed mid-thinking (voice exited, turn kept):
+                // surface first, then speak — the reply is heard, not
+                // silently buffered behind a hidden surface.
+                Effect show;
+                show.kind = EffectKind::ShowWidget;
+                show.user_initiated = true;
+                effects.push_back(std::move(show));
+            }
             Effect speak;
             speak.kind = EffectKind::SpeakText;
             speak.text = text;
@@ -620,6 +650,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
         state_ = CompanionState::IdleVisible;
         Effect show;
         show.kind = EffectKind::ShowWidget;
+        show.user_initiated = true;
         effects.push_back(std::move(show));
         return;
     }
@@ -647,6 +678,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                         state_ = CompanionState::IdleVisible;
                         Effect show;
                         show.kind = EffectKind::ShowWidget;
+                        show.user_initiated = true;
                         effects.push_back(std::move(show));
                     }
                     flush_queued_cards(effects);
@@ -683,6 +715,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                     state_ = CompanionState::IdleVisible;
                     Effect show;
                     show.kind = EffectKind::ShowWidget;
+                    show.user_initiated = true;
                     effects.push_back(std::move(show));
                 }
                 flush_queued_cards(effects);
@@ -1113,7 +1146,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             if (state_ == CompanionState::Listening) {
                 disarm_listen_timeout(effects);
             }
-            send_now(effects, text);
+            send_now(effects, text, held_from_voice_);
             state_ = CompanionState::Thinking;
         } else if (ack_flush) {
             Effect dropped_status;
@@ -1134,6 +1167,11 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         // lands IdleVisible now that voice_active_ is false.
         const bool was_speaking = state_ == CompanionState::Speaking;
         exit_voice(effects, was_speaking);
+        // Capture death (unlike a widget close) demotes the in-flight turn
+        // to text surfacing: the mic is gone, so the completion must not
+        // route to Speaking by origin. ReplyFailed entry-restore and the
+        // visible landing below still apply.
+        outstanding_from_voice_ = false;
         if (state_ == CompanionState::Listening || state_ == CompanionState::Speaking) {
             state_ = CompanionState::IdleVisible;
         }
@@ -1177,6 +1215,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 // the disconnect is dropped here; transcript seeding on
                 // reconnect recovers it.
                 outstanding_normal_token_.clear();
+                outstanding_from_voice_ = false;
                 const std::string sent_text = last_sent_text_;
                 last_sent_text_.clear();
                 if (event.failed) {
@@ -1219,12 +1258,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 if (annotation_active_) {
                     held_text_ = event.text;
                     has_held_text_ = true;
+                    held_from_voice_ = false;
                     Effect status;
                     status.kind = EffectKind::SendHeldStatus;
                     status.text = "Waiting for you to mark before thinking";
                     effects.push_back(std::move(status));
                 } else {
-                    send_now(effects, event.text);
+                    send_now(effects, event.text, false);
                     state_ = CompanionState::Thinking;
                 }
             } else if (event.kind == CompanionEvent::Kind::WakeWordDetected && !quiet_active_) {
@@ -1250,12 +1290,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 if (annotation_active_) {
                     held_text_ = event.text;
                     has_held_text_ = true;
+                    held_from_voice_ = false;
                     Effect status;
                     status.kind = EffectKind::SendHeldStatus;
                     status.text = "Waiting for you to mark before thinking";
                     effects.push_back(std::move(status));
                 } else {
-                    send_now(effects, event.text);
+                    send_now(effects, event.text, false);
                     state_ = CompanionState::Thinking;
                 }
             } else if (event.kind == CompanionEvent::Kind::ReplyCompleted) {
@@ -1286,6 +1327,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                 if (annotation_active_) {
                     held_text_ = event.text;
                     has_held_text_ = true;
+                    held_from_voice_ = false;
                     disarm_listen_timeout(effects);
                     Effect status;
                     status.kind = EffectKind::SendHeldStatus;
@@ -1293,7 +1335,7 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                     effects.push_back(std::move(status));
                 } else {
                     disarm_listen_timeout(effects);
-                    send_now(effects, event.text);
+                    send_now(effects, event.text, false);
                     state_ = CompanionState::Thinking;
                 }
             } else if (event.kind == CompanionEvent::Kind::UserClosedWidget) {
