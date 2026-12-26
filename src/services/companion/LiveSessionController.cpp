@@ -1,0 +1,883 @@
+#include "services/companion/LiveSessionController.hpp"
+
+#include <algorithm>
+#include <sstream>
+
+namespace realmheart::services::companion {
+namespace {
+
+using JsonObject = JsonValue::Object;
+
+[[nodiscard]] std::string collapse_ws(const std::string& text) {
+    std::istringstream in(text);
+    std::ostringstream out;
+    std::string word;
+    bool first = true;
+    while (in >> word) {
+        if (!first) {
+            out << ' ';
+        }
+        out << word;
+        first = false;
+    }
+    return out.str();
+}
+
+[[nodiscard]] std::vector<std::string> split_sentences(const std::string& text) {
+    std::vector<std::string> sentences;
+    std::string current;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        current.push_back(text[i]);
+        const char c = text[i];
+        if ((c == '.' || c == '!' || c == '?') &&
+            (i + 1 >= text.size() || text[i + 1] == ' ')) {
+            const std::string trimmed = collapse_ws(current);
+            if (!trimmed.empty()) {
+                sentences.push_back(trimmed);
+            }
+            current.clear();
+            while (i + 1 < text.size() && text[i + 1] == ' ') {
+                ++i;
+            }
+        }
+    }
+    const std::string tail = collapse_ws(current);
+    if (!tail.empty()) {
+        sentences.push_back(tail);
+    }
+    return sentences;
+}
+
+[[nodiscard]] std::size_t word_count(const std::string& text) {
+    std::istringstream in(text);
+    std::size_t count = 0;
+    std::string word;
+    while (in >> word) {
+        ++count;
+    }
+    return count;
+}
+
+[[nodiscard]] std::string json_string_field(const JsonValue& object, const char* key) {
+    const JsonValue* field = object.find(key);
+    return field != nullptr ? field->as_string() : std::string{};
+}
+
+[[nodiscard]] JsonValue object_of(std::initializer_list<std::pair<std::string, JsonValue>> items) {
+    JsonObject object;
+    for (auto& [key, value] : items) {
+        object.emplace_back(key, std::move(value));
+    }
+    return JsonValue(std::move(object));
+}
+
+} // namespace
+
+std::string live_clean_spoken_reply(const std::string& text) {
+    std::string stripped;
+    stripped.reserve(text.size());
+    for (const char c : text) {
+        if (c == '`' || c == '*') {
+            continue;
+        }
+        stripped.push_back(c);
+    }
+    // Drop leading markdown markers per line (#, >, -, +).
+    std::string cleaned;
+    std::istringstream lines(stripped);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::size_t begin = 0;
+        while (begin < line.size() && line[begin] == ' ') {
+            ++begin;
+        }
+        if (begin < line.size() &&
+            (line[begin] == '#' || line[begin] == '>' || line[begin] == '-' ||
+             line[begin] == '+')) {
+            ++begin;
+            while (begin < line.size() && line[begin] == ' ') {
+                ++begin;
+            }
+        }
+        cleaned += line.substr(begin);
+        cleaned.push_back('\n');
+    }
+    cleaned = collapse_ws(cleaned);
+    if (word_count(cleaned) <= 90) {
+        return cleaned;
+    }
+    const std::vector<std::string> sentences = split_sentences(cleaned);
+    std::string kept;
+    std::size_t kept_words = 0;
+    for (const std::string& sentence : sentences) {
+        const std::size_t words = word_count(sentence);
+        if (!kept.empty() && kept_words + words > 60) {
+            break;
+        }
+        if (kept.empty() && words > 60) {
+            std::istringstream in(sentence);
+            std::string word;
+            std::size_t taken = 0;
+            while (taken < 60 && (in >> word)) {
+                if (!kept.empty()) {
+                    kept.push_back(' ');
+                }
+                kept += word;
+                ++taken;
+            }
+            kept += "…";
+            break;
+        }
+        if (!kept.empty()) {
+            kept.push_back(' ');
+        }
+        kept += sentence;
+        kept_words += words;
+    }
+    // No chat surface exists in live mode (owner 2026-12-26): never
+    // refer the user to one.
+    std::string out = kept + " That's the short version.";
+    if (!sentences.empty() && sentences.back().ends_with('?') &&
+        kept.find(sentences.back()) == std::string::npos) {
+        out += " " + sentences.back();
+    }
+    return out;
+}
+
+LiveSessionController::LiveSessionController(LiveControllerConfig config, Callback callback)
+    : config_(std::move(config)), callback_(std::move(callback)) {
+    worker_ = std::thread([this] { worker_loop(); });
+}
+
+LiveSessionController::~LiveSessionController() {
+    shutdown();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+void LiveSessionController::enqueue(Command command) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutdown_) {
+            return;
+        }
+        commands_.push_back(std::move(command));
+    }
+    cv_.notify_all();
+}
+
+void LiveSessionController::start_epoch(std::vector<LiveSeedTurn> seed_turns) {
+    Command command;
+    command.kind = Command::Kind::Start;
+    command.seed_turns = std::move(seed_turns);
+    enqueue(std::move(command));
+}
+
+void LiveSessionController::stop_epoch() {
+    Command command;
+    command.kind = Command::Kind::Stop;
+    enqueue(std::move(command));
+}
+
+void LiveSessionController::send_audio(std::vector<std::uint8_t> pcm16) {
+    Command command;
+    command.kind = Command::Kind::Audio;
+    command.audio = std::move(pcm16);
+    enqueue(std::move(command));
+}
+
+void LiveSessionController::send_text_turn(std::string text) {
+    Command command;
+    command.kind = Command::Kind::TextTurn;
+    command.text = std::move(text);
+    enqueue(std::move(command));
+}
+
+void LiveSessionController::send_client_note(std::string text) {
+    Command command;
+    command.kind = Command::Kind::ClientNote;
+    command.text = std::move(text);
+    enqueue(std::move(command));
+}
+
+void LiveSessionController::cancel_delegation() {
+    Command command;
+    command.kind = Command::Kind::CancelDelegation;
+    enqueue(std::move(command));
+}
+
+void LiveSessionController::shutdown() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutdown_) {
+            return;
+        }
+        shutdown_ = true;
+        Command command;
+        command.kind = Command::Kind::Shutdown;
+        commands_.push_back(std::move(command));
+    }
+    cv_.notify_all();
+}
+
+void LiveSessionController::emit(LiveControllerEvent event) {
+    if (callback_) {
+        callback_(event);
+    }
+}
+
+void LiveSessionController::append_context(bool from_user, const std::string& fragment) {
+    if (fragment.empty()) {
+        return;
+    }
+    if (!recent_.empty() && recent_.back().from_user == from_user) {
+        recent_.back().text += fragment;
+    } else {
+        recent_.push_back(SpokenTurn{from_user, fragment});
+    }
+    while (recent_.size() > 200) {
+        recent_.pop_front();
+    }
+}
+
+std::string LiveSessionController::context_tail(std::size_t max_chars) const {
+    std::vector<std::string> lines;
+    std::size_t total = 0;
+    for (auto it = recent_.rbegin(); it != recent_.rend(); ++it) {
+        std::string line = std::string(it->from_user ? "User: " : "Assistant: ") + it->text;
+        if (!lines.empty() && total + 1 + line.size() > max_chars) {
+            break;
+        }
+        if (lines.empty() && line.size() > max_chars) {
+            line = line.substr(line.size() - max_chars);
+        }
+        total += line.size() + 1;
+        lines.push_back(std::move(line));
+    }
+    std::reverse(lines.begin(), lines.end());
+    std::string out;
+    for (const std::string& line : lines) {
+        if (!out.empty()) {
+            out.push_back('\n');
+        }
+        out += line;
+    }
+    return out;
+}
+
+std::vector<LiveSeedTurn> LiveSessionController::reseed_turns() const {
+    std::vector<LiveSeedTurn> turns;
+    std::size_t remaining = 6000;
+    std::vector<LiveSeedTurn> picked;
+    for (auto it = recent_.rbegin(); it != recent_.rend(); ++it) {
+        const std::size_t cost = live_estimate_tokens(it->text);
+        if (cost > remaining) {
+            break;
+        }
+        remaining -= cost;
+        picked.push_back(LiveSeedTurn{it->from_user, it->text});
+        if (picked.size() >= 24) {
+            break;
+        }
+    }
+    std::reverse(picked.begin(), picked.end());
+    return picked;
+}
+
+bool LiveSessionController::connect_gemini(const std::string& resume_handle,
+                                           std::string& error) {
+    GeminiLiveConfig gemini_config = config_.gemini;
+    gemini_config.resume_handle = resume_handle;
+    gemini_ = std::make_unique<GeminiLiveClient>(
+        gemini_config, [this](const GeminiLiveEvent& event) { on_gemini_event(event); },
+        config_.gemini_transport_factory, config_.gemini_poster);
+    return gemini_->mint_and_connect(config_.api_key, error);
+}
+
+bool LiveSessionController::ensure_bridge(std::string& error) {
+    if (bridge_ != nullptr && bridge_->connected() && !bridge_->session_id().empty()) {
+        return true;
+    }
+    if (std::chrono::steady_clock::now() < next_bridge_retry_) {
+        error = "LIVE backend reconnect pending";
+        return false;
+    }
+    if (bridge_ == nullptr) {
+        bridge_ = std::make_unique<SessionBridge>(
+            config_.bridge, [this](const BridgeEvent& event) { on_bridge_event(event); });
+    }
+    bool ok = bridge_->connected() || bridge_->connect(error);
+    if (ok && bridge_->session_id().empty()) {
+        ok = bridge_->bind_session(error);
+    }
+    if (!ok) {
+        next_bridge_retry_ = std::chrono::steady_clock::now() +
+                             std::chrono::seconds(bridge_backoff_s_);
+        bridge_backoff_s_ = std::min(bridge_backoff_s_ * 2, 60);
+        return false;
+    }
+    bridge_backoff_s_ = 5;
+    return true;
+}
+
+void LiveSessionController::handle_start(const std::vector<LiveSeedTurn>& seed_turns) {
+    if (live_active_) {
+        return;
+    }
+    seed_pending_ = seed_turns;
+    recent_.clear();
+    started_emitted_ = false;
+    // Gemini connects FIRST (fast); the LIVE bridge attaches lazily in the
+    // worker loop once idle (attach subprocess takes seconds, must not
+    // delay the user-facing live start).
+    next_bridge_retry_ = std::chrono::steady_clock::now();
+    std::string error;
+    if (!connect_gemini("", error)) {
+        live_active_ = false;
+        gemini_.reset();
+        LiveControllerEvent event;
+        event.kind = LiveControllerEvent::Kind::LiveEnded;
+        event.text = error;
+        event.quota = error.find("quota") != std::string::npos ||
+                      error.find("rate limit") != std::string::npos;
+        emit(std::move(event));
+        return;
+    }
+    live_active_ = true;
+}
+
+void LiveSessionController::handle_stop() {
+    const bool was_active = live_active_;
+    if (gemini_ != nullptr) {
+        gemini_->close();
+        gemini_.reset();
+    }
+    live_active_ = false;
+    started_emitted_ = false;
+    gemini_busy_ = false;
+    relay_open_ = false;
+    rotation_pending_ = false;
+    delegation_ack_pending_ = false;
+    pending_relay_.reset();
+    seed_pending_.clear();
+    recent_.clear();
+    if (was_active) {
+        LiveControllerEvent event;
+        event.kind = LiveControllerEvent::Kind::LiveEnded;
+        event.text = "stopped";
+        emit(std::move(event));
+    }
+}
+
+void LiveSessionController::rotate_now() {
+    rotation_pending_ = false;
+    started_emitted_ = false; // next SetupComplete re-emits LiveStarted (ready cue)
+    const std::string handle = gemini_ != nullptr ? gemini_->resume_handle() : std::string{};
+    if (gemini_ != nullptr) {
+        gemini_->close();
+        gemini_.reset();
+    }
+    gemini_busy_ = false;
+    relay_open_ = false;
+    std::string error;
+    bool ok = connect_gemini(handle, error);
+    if (!ok && !handle.empty()) {
+        // RAM handle refused/expired: fresh seed rotation is the mechanism.
+        ok = connect_gemini("", error);
+        if (ok) {
+            seed_pending_ = reseed_turns();
+        }
+    }
+    if (!ok) {
+        live_active_ = false;
+        started_emitted_ = false;
+        LiveControllerEvent event;
+        event.kind = LiveControllerEvent::Kind::LiveEnded;
+        event.text = error;
+        emit(std::move(event));
+        return;
+    }
+    LiveControllerEvent event;
+    event.kind = LiveControllerEvent::Kind::LiveRotated;
+    emit(std::move(event));
+}
+
+void LiveSessionController::flush_delegation_ack() {
+    if (!delegation_ack_pending_ || !live_active_ || gemini_ == nullptr || gemini_busy_) {
+        return;
+    }
+    if (std::chrono::steady_clock::now() < delegation_ack_deadline_) {
+        return;
+    }
+    delegation_ack_pending_ = false;
+    std::string ignored;
+    // Model-generated filler (owner direction 2026-12-26): the live model
+    // itself acknowledges, in its own voice, via a text turn — same
+    // channel as the [Task result] relay. Never a synthesized clip.
+    gemini_->send_text_turn(
+        "[Task status] You handed the user's request to the agent but have not "
+        "acknowledged it yet. Say one short sentence that you are checking on "
+        "it (in your own words), then stop and wait silently for the result. "
+        "Do not guess or answer the request yourself.",
+        ignored);
+}
+
+void LiveSessionController::flush_pending_relay() {
+    if (!pending_relay_.has_value() || gemini_ == nullptr || !live_active_ || gemini_busy_) {
+        return;
+    }
+    if (std::chrono::steady_clock::now() - last_input_at_ < std::chrono::milliseconds(900)) {
+        return;
+    }
+    std::string error;
+    if (gemini_->send_text_turn("[Task result] " + pending_relay_->spoken, error)) {
+        relay_open_ = true;
+        pending_relay_.reset();
+    }
+}
+
+void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
+                                              const std::string& request,
+                                              const std::string& receipt_name,
+                                              const std::string& receipt_status) {
+    if (delegation_.has_value() && !delegation_->cancelled && !delegation_->superseded) {
+        std::string ignored;
+        gemini_->send_tool_response(
+            gemini_call_id, receipt_name,
+            object_of({{"status", JsonValue("busy")},
+                       {"note", JsonValue("The task already running was NOT replaced and "
+                                      "this request was NOT started. If it changes the "
+                                      "running task call steer_hermes; otherwise wait "
+                                      "for it to finish.")}}),
+            "SILENT", ignored);
+        return;
+    }
+    std::string error;
+    if (!ensure_bridge(error)) {
+        std::string ignored;
+        gemini_->send_tool_response(
+            gemini_call_id, receipt_name,
+            object_of({{"error", JsonValue("Hermes backend unreachable: " + error)}}), "", ignored);
+        LiveControllerEvent event;
+        event.kind = LiveControllerEvent::Kind::DelegationFailed;
+        event.request_text = request;
+        event.text = error;
+        emit(std::move(event));
+        return;
+    }
+    const std::string token = "live-del-" + std::to_string(++delegation_seq_);
+    const auto outcome = bridge_->submit_prompt(token, request, "", false, {}, "voice-live",
+                                                context_tail(6000));
+    if (!outcome.ok) {
+        std::string ignored;
+        if (outcome.error.find("already outstanding") != std::string::npos) {
+            // A previous turn is still running in Hermes (e.g. its tool
+            // call was cancelled model-side but the agent turn lives on).
+            // Same contract as the local busy path: silent receipt, no
+            // failure surfaced to the user (first live test 2026-12-26).
+            gemini_->send_tool_response(
+                gemini_call_id, receipt_name,
+                object_of({{"status", JsonValue("busy")},
+                           {"note", JsonValue("A task is already running; it was not "
+                                              "replaced. Wait for it to finish.")}}),
+                "SILENT", ignored);
+            return;
+        }
+        gemini_->send_tool_response(
+            gemini_call_id, receipt_name,
+            object_of({{"error", JsonValue(outcome.error)}}), "", ignored);
+        LiveControllerEvent event;
+        event.kind = LiveControllerEvent::Kind::DelegationFailed;
+        event.request_text = request;
+        event.text = outcome.error;
+        emit(std::move(event));
+        return;
+    }
+    delegation_ = Delegation{gemini_call_id, token, outcome.admission_id, request, "", false,
+                             false};
+    // Arm the acknowledgement nudge: cleared by any model speech; if
+    // Gemini stays silent (tool-call-only turn), the worker prompts it
+    // to speak a checking sentence in its own voice.
+    delegation_ack_pending_ = true;
+    delegation_ack_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    std::string ignored;
+    gemini_->send_tool_response(gemini_call_id, receipt_name,
+                                object_of({{"status", JsonValue(receipt_status)}}), "SILENT",
+                                ignored);
+    LiveControllerEvent event;
+    event.kind = LiveControllerEvent::Kind::DelegationStarted;
+    event.text = request;
+    event.request_text = request;
+    event.delegation_id = token;
+    emit(std::move(event));
+}
+
+void LiveSessionController::steer_delegation(const std::string& gemini_call_id,
+                                             const std::string& message) {
+    if (!delegation_.has_value() || delegation_->cancelled || delegation_->superseded) {
+        std::string ignored;
+        gemini_->send_tool_response(
+            gemini_call_id, "steer_hermes",
+            object_of({{"error", JsonValue("No task is running; call ask_hermes to start one.")}}),
+            "", ignored);
+        return;
+    }
+    delegation_->superseded = true;
+    const std::string old_admission = delegation_->admission_id;
+    if (!old_admission.empty() && bridge_ != nullptr) {
+        std::string ignored;
+        bridge_->cancel_prompt(old_admission, ignored); // completion flush swallows via flag
+    }
+    delegation_.reset();
+    pending_relay_.reset();
+    // Stale-result guard: anything already being read aloud is cut, and a
+    // silent note tells the model the pending result predates the change.
+    if (relay_open_) {
+        relay_open_ = false;
+        std::string ignored;
+        gemini_->send_client_note(
+            "[Task status] Stop reading that result: it was produced before the user's "
+            "latest change and does not include it. Never say it was updated. The updated "
+            "result follows when Hermes finishes.",
+            ignored);
+    }
+    submit_delegation(gemini_call_id, message, "steer_hermes", "steered");
+}
+
+void LiveSessionController::cancel_delegation_internal() {
+    delegation_ack_pending_ = false;
+    if (!delegation_.has_value()) {
+        return;
+    }
+    delegation_->cancelled = true;
+    const Delegation finished = *delegation_;
+    if (!finished.admission_id.empty() && bridge_ != nullptr) {
+        std::string ignored;
+        bridge_->cancel_prompt(finished.admission_id, ignored);
+    }
+    delegation_.reset();
+    pending_relay_.reset();
+    LiveControllerEvent event;
+    event.kind = LiveControllerEvent::Kind::DelegationCancelled;
+    event.delegation_id = finished.token;
+    event.request_text = finished.request;
+    emit(std::move(event));
+}
+
+void LiveSessionController::on_gemini_event(const GeminiLiveEvent& event) {
+    using Kind = GeminiLiveEvent::Kind;
+    switch (event.kind) {
+        case Kind::SetupComplete: {
+            if (live_active_ && !started_emitted_) {
+                started_emitted_ = true;
+                LiveControllerEvent out;
+                out.kind = LiveControllerEvent::Kind::LiveStarted;
+                emit(std::move(out));
+            }
+            std::string ignored;
+            for (const LiveSeedTurn& turn : seed_pending_) {
+                gemini_->send_client_content(turn.text, false,
+                                             turn.from_user ? "user" : "model", ignored);
+            }
+            seed_pending_.clear();
+            break;
+        }
+        case Kind::InputTranscription:
+            last_input_at_ = std::chrono::steady_clock::now();
+            append_context(true, event.text);
+            {
+                LiveControllerEvent out;
+                out.kind = LiveControllerEvent::Kind::InputTranscription;
+                out.text = event.text;
+                emit(std::move(out));
+            }
+            break;
+        case Kind::OutputTranscription:
+            delegation_ack_pending_ = false; // model acknowledged in its own voice
+            gemini_busy_ = true;
+            append_context(false, event.text);
+            {
+                LiveControllerEvent out;
+                out.kind = LiveControllerEvent::Kind::OutputTranscription;
+                out.text = event.text;
+                emit(std::move(out));
+            }
+            break;
+        case Kind::AudioOutput:
+            delegation_ack_pending_ = false;
+            gemini_busy_ = true;
+            {
+                LiveControllerEvent out;
+                out.kind = LiveControllerEvent::Kind::AudioOutput;
+                out.audio_pcm = event.audio_pcm;
+                emit(std::move(out));
+            }
+            break;
+        case Kind::TurnComplete: {
+            gemini_busy_ = false;
+            relay_open_ = false;
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::TurnComplete;
+            emit(std::move(out));
+            if (rotation_pending_) {
+                rotate_now();
+            }
+            break;
+        }
+        case Kind::Interrupted:
+            gemini_busy_ = false;
+            if (relay_open_) {
+                relay_open_ = false;
+                pending_relay_.reset();
+                std::string ignored;
+                gemini_->send_client_note(
+                    "[Task status] Stop reading that result: it was produced before the "
+                    "user's latest change and does not include it. Never say it was "
+                    "updated. The updated result follows when Hermes finishes.",
+                    ignored);
+            }
+            {
+                LiveControllerEvent out;
+                out.kind = LiveControllerEvent::Kind::Interrupted;
+                emit(std::move(out));
+            }
+            break;
+        case Kind::GoAway: {
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::GoAway;
+            out.text = event.text;
+            emit(std::move(out));
+            if (gemini_busy_) {
+                rotation_pending_ = true;
+            } else {
+                rotate_now();
+            }
+            break;
+        }
+        case Kind::Usage: {
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::Usage;
+            out.usage = event.usage;
+            emit(std::move(out));
+            break;
+        }
+        case Kind::ErrorFrame: {
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::Error;
+            out.text = event.text;
+            emit(std::move(out));
+            break;
+        }
+        case Kind::SessionResumption:
+            break; // client retains the RAM handle; nothing to forward
+        case Kind::ToolCallCancellation: {
+            if (delegation_.has_value() &&
+                std::find(event.cancelled_ids.begin(), event.cancelled_ids.end(),
+                          delegation_->gemini_call_id) != event.cancelled_ids.end()) {
+                cancel_delegation_internal();
+            }
+            break;
+        }
+        case Kind::ToolCall: {
+            if (event.tool_name == "ask_hermes") {
+                submit_delegation(event.tool_id, json_string_field(event.tool_args, "request"));
+            } else if (event.tool_name == "steer_hermes") {
+                std::string message = json_string_field(event.tool_args, "message");
+                if (message.empty()) {
+                    message = json_string_field(event.tool_args, "request");
+                }
+                steer_delegation(event.tool_id, message);
+            } else if (event.tool_name == "cancel_hermes") {
+                cancel_delegation_internal();
+                std::string ignored;
+                gemini_->send_tool_response(
+                    event.tool_id, "cancel_hermes",
+                    object_of({{"status", JsonValue("cancelled")}}), "SILENT", ignored);
+            } else {
+                std::string ignored;
+                gemini_->send_tool_response(
+                    event.tool_id, event.tool_name,
+                    object_of({{"error", JsonValue("Unknown tool: " + event.tool_name)}}), "",
+                    ignored);
+            }
+            break;
+        }
+    }
+}
+
+void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
+    using Kind = BridgeEvent::Kind;
+    if (event.kind == Kind::ReplyCompleted && delegation_.has_value() &&
+        event.core_token == delegation_->token) {
+        if (delegation_->cancelled || delegation_->superseded) {
+            return; // settled by the cancel/steer path; never relayed
+        }
+        const Delegation finished = *delegation_;
+        delegation_.reset();
+        if (event.status != "complete") {
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::DelegationFailed;
+            out.delegation_id = finished.token;
+            out.request_text = finished.request;
+            out.text = event.text;
+            emit(std::move(out));
+            if (gemini_ != nullptr && live_active_) {
+                std::string ignored;
+                gemini_->send_client_note("[Task status] Hermes task failed to complete.",
+                                          ignored);
+            }
+            return;
+        }
+        const std::string spoken = live_clean_spoken_reply(event.text);
+        pending_relay_ = PendingRelay{spoken, event.text, finished.request, finished.token};
+        LiveControllerEvent out;
+        out.kind = LiveControllerEvent::Kind::DelegationFinished;
+        out.delegation_id = finished.token;
+        out.request_text = finished.request;
+        out.result_text = event.text;
+        out.text = spoken;
+        emit(std::move(out));
+        flush_pending_relay();
+        return;
+    }
+    if (!delegation_.has_value() || event.core_token != delegation_->token) {
+        return;
+    }
+    switch (event.kind) {
+        case Kind::ReplyDelta:
+            delegation_->accumulated += event.text;
+            break;
+        case Kind::ToolStarted: {
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::DelegationProgress;
+            out.delegation_id = delegation_->token;
+            out.tool_name = event.tool_name;
+            emit(std::move(out));
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_status_note_at_ >= std::chrono::seconds(12) &&
+                gemini_ != nullptr && live_active_) {
+                last_status_note_at_ = now;
+                std::string ignored;
+                gemini_->send_client_note(
+                    "[Task status] still working, nothing is finished yet; now running " +
+                        event.tool_name + ".",
+                    ignored);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void LiveSessionController::worker_loop() {
+    std::deque<std::vector<std::uint8_t>> audio_out;
+    while (true) {
+        std::vector<Command> batch;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait_for(lock, std::chrono::milliseconds(5),
+                         [this] { return shutdown_ || !commands_.empty(); });
+            if (shutdown_ && commands_.empty()) {
+                break;
+            }
+            batch.assign(commands_.begin(), commands_.end());
+            commands_.clear();
+        }
+        bool stop = false;
+        for (Command& command : batch) {
+            switch (command.kind) {
+                case Command::Kind::Start:
+                    handle_start(command.seed_turns);
+                    break;
+                case Command::Kind::Stop:
+                    handle_stop();
+                    break;
+                case Command::Kind::Audio:
+                    audio_out.push_back(std::move(command.audio));
+                    while (audio_out.size() > 500) {
+                        audio_out.pop_front(); // bounded: drop oldest, never block capture
+                    }
+                    break;
+                case Command::Kind::TextTurn:
+                    if (gemini_ != nullptr && live_active_) {
+                        std::string ignored;
+                        gemini_->send_text_turn(command.text, ignored);
+                    }
+                    break;
+                case Command::Kind::ClientNote:
+                    if (gemini_ != nullptr && live_active_) {
+                        std::string ignored;
+                        gemini_->send_client_note(command.text, ignored);
+                    }
+                    break;
+                case Command::Kind::CancelDelegation:
+                    cancel_delegation_internal();
+                    break;
+                case Command::Kind::Shutdown:
+                    stop = true;
+                    break;
+            }
+        }
+        if (stop) {
+            break;
+        }
+        if (gemini_ != nullptr && live_active_) {
+            // Pump BEFORE draining audio: frames captured during connect
+            // must not be sent until setupComplete (first live-mic test
+            // 2026-12-26: pre-setup frames were dropped server-side, the
+            // model heard only a fragment and answered in Spanish).
+            // Pump also delivers SetupComplete, which flushes seed turns
+            // ahead of the buffered user audio.
+            if (!gemini_->pump(5)) {
+                LiveControllerEvent event;
+                event.kind = LiveControllerEvent::Kind::LiveEnded;
+                event.text = gemini_->last_error();
+                event.quota = event.text.find("quota") != std::string::npos;
+                gemini_.reset();
+                live_active_ = false;
+                started_emitted_ = false;
+                gemini_busy_ = false;
+                relay_open_ = false;
+                emit(std::move(event));
+            } else if (started_emitted_) {
+                // Setup complete: drain buffered capture in order, paced
+                // (~2 frames/loop ≈ 4-8x realtime catch-up; steady-state
+                // arrivals are 1 frame/20ms so the cap never lags). Pre-
+                // setup frames stay queued (bounded drop-oldest at
+                // ingest) — never sent early. A pure burst made the
+                // server's VAD clip utterance heads ("ist" for "test",
+                // live test 2026-12-26).
+                std::string ignored;
+                int budget = 2;
+                while (!audio_out.empty() && budget-- > 0) {
+                    gemini_->send_audio_pcm16(audio_out.front().data(),
+                                              audio_out.front().size(), ignored);
+                    audio_out.pop_front();
+                }
+            }
+        } else {
+            audio_out.clear();
+        }
+        if (bridge_ != nullptr) {
+            bridge_->pump(5);
+        }
+        if (live_active_ && (bridge_ == nullptr || bridge_->session_id().empty()) &&
+            !gemini_busy_) {
+            std::string ignored;
+            (void)ensure_bridge(ignored); // lazy attach while idle
+        }
+        flush_pending_relay();
+        flush_delegation_ack();
+        if (rotation_pending_ && !gemini_busy_) {
+            rotate_now();
+        }
+    }
+    handle_stop();
+    if (bridge_ != nullptr) {
+        bridge_->disconnect();
+    }
+}
+
+} // namespace realmheart::services::companion

@@ -199,7 +199,7 @@ int main() {
     {
         const VoiceConfig config = VoiceConfig::suggested_defaults();
         require(config.live_mode == LiveVoiceMode::Standard, "default live mode is Standard");
-        require(config.live_model == "gemini-3.8-live", "default live model is 3.8-live");
+        require(config.live_model == "gemini-4-live", "default live model is 4-live");
         require(config.live_voice == "Kore", "default live voice is Kore");
         require(config.live_mirror_to_home, "mirror defaults on");
         require(gemini_live_voices().size() == 30, "gemini live catalog has 30 voices");

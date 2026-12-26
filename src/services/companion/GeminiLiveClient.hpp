@@ -25,7 +25,7 @@ namespace realmheart::services::companion {
 // future widget live worker). No internal thread, no GTK.
 
 struct GeminiLiveConfig {
-    std::string model = "gemini-3.8-live";
+    std::string model = "gemini-4-live";
     std::string voice = "Kore";
     std::string system_instruction; // persona + profile (built by caller)
     long long compression_trigger_tokens = 30000;
@@ -139,6 +139,9 @@ public:
     bool send_audio_stream_end(std::string& error);
     bool send_text_turn(const std::string& text, std::string& error);
     bool send_client_note(const std::string& text, std::string& error);
+    // Full clientContent control (seed turns with explicit roles).
+    bool send_client_content(const std::string& text, bool turn_complete,
+                             const std::string& role, std::string& error);
     bool send_tool_response(const std::string& id, const std::string& name,
                             const JsonValue& response, const std::string& scheduling,
                             std::string& error);

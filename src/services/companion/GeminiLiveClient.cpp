@@ -66,7 +66,7 @@ using JsonObject = JsonValue::Object;
 [[nodiscard]] std::string normalize_model(const std::string& model) {
     const std::string stripped =
         model.starts_with("models/") ? model.substr(7) : model;
-    return stripped.empty() ? std::string("gemini-3.8-live") : stripped;
+    return stripped.empty() ? std::string("gemini-4-live") : stripped;
 }
 
 [[nodiscard]] bool contains_case_insensitive(const std::string& haystack,
@@ -332,6 +332,11 @@ JsonValue gemini_tool_declarations() {
             parameters.emplace_back("required", JsonValue(std::move(required)));
             decl.emplace_back("parameters", JsonValue(std::move(parameters)));
         }
+        // Explicit async (owner direction + Live API async function
+        // calling): the model keeps speaking (handoff/filler) while
+        // Hermes works in the background; results return via
+        // [Task result] turns, never by blocking the voice turn.
+        decl.emplace_back("behavior", JsonValue("NON_BLOCKING"));
         return JsonValue(std::move(decl));
     };
     JsonValue::Array declarations;
@@ -413,12 +418,25 @@ JsonValue build_gemini_live_setup(const GeminiLiveConfig& config) {
         setup.emplace_back("sessionResumption", JsonValue(JsonObject{}));
     }
     const std::string mode = config.turn_detection;
-    if (mode == "patient" || mode == "snappy") {
+    if (mode == "patient" || mode == "snappy" || mode == "gated") {
         JsonObject detection;
-        detection.emplace_back("endOfSpeechSensitivity",
-                               JsonValue(mode == "patient" ? "END_SENSITIVITY_LOW" : "END_SENSITIVITY_HIGH"));
-        detection.emplace_back("silenceDurationMs",
-                               JsonValue(static_cast<long long>(mode == "patient" ? 900 : 350)));
+        // Patient/gated lower START sensitivity: room noise / speaker
+        // echo must not barge in over the model (live test 2026-12-26:
+        // constant false interruptions on the built-in mic).
+        // "gated" (Realmheart live default): the widget talk-over gate
+        // now guards speech-overlap, so turn END goes back to HIGH +
+        // 400ms — patient END_LOW/900ms added ~0.5s perceived lag.
+        detection.emplace_back(
+            "startOfSpeechSensitivity",
+            JsonValue(mode == "snappy" ? "START_SENSITIVITY_HIGH" : "START_SENSITIVITY_LOW"));
+        detection.emplace_back(
+            "endOfSpeechSensitivity",
+            JsonValue(mode == "patient" ? "END_SENSITIVITY_LOW" : "END_SENSITIVITY_HIGH"));
+        detection.emplace_back(
+            "silenceDurationMs",
+            JsonValue(static_cast<long long>(mode == "patient" ? 900
+                                       : mode == "gated" ? 400
+                                                         : 350)));
         JsonObject automatic;
         automatic.emplace_back("automaticActivityDetection", JsonValue(std::move(detection)));
         setup.emplace_back("realtimeInputConfig", JsonValue(std::move(automatic)));
@@ -889,6 +907,18 @@ void GeminiLiveClient::dispatch_message(const std::string& text) {
                 if (encoded.empty() || !mime.starts_with("audio/pcm")) {
                     continue;
                 }
+                {
+                    // Playback assumes 24kHz s16le (all Live models per
+                    // docs); warn once if the server ever says otherwise.
+                    static bool rate_warned = false;
+                    if (!rate_warned && mime.find("rate=") != std::string::npos &&
+                        mime.find("rate=24000") == std::string::npos) {
+                        rate_warned = true;
+                        g_warning("companion live: unexpected output audio mime '%s' "
+                                  "(playback assumes audio/pcm;rate=24000)",
+                                  mime.c_str());
+                    }
+                }
                 gsize decoded_len = 0;
                 guchar* decoded = g_base64_decode(encoded.c_str(), &decoded_len);
                 if (decoded == nullptr) {
@@ -927,6 +957,11 @@ bool GeminiLiveClient::send_text_turn(const std::string& text, std::string& erro
 
 bool GeminiLiveClient::send_client_note(const std::string& text, std::string& error) {
     return send_text_frame(gemini_client_content_frame(text, false), error);
+}
+
+bool GeminiLiveClient::send_client_content(const std::string& text, bool turn_complete,
+                                           const std::string& role, std::string& error) {
+    return send_text_frame(gemini_client_content_frame(text, turn_complete, role), error);
 }
 
 bool GeminiLiveClient::send_tool_response(const std::string& id, const std::string& name,

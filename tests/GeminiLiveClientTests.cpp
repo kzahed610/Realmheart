@@ -287,7 +287,7 @@ void test_setup_builder() {
     config.system_instruction = "You are helpful.";
     const JsonValue setup = build_gemini_live_setup(config);
     require(setup.is_object(), "setup is object");
-    require(field_str(setup, "model") == "models/gemini-3.8-live", "setup model namespaced");
+    require(field_str(setup, "model") == "models/gemini-4-live", "setup model namespaced");
     const JsonValue* generation = field_ptr(setup, "generationConfig");
     require(generation != nullptr && generation->is_object(), "generationConfig present");
     if (generation != nullptr) {
@@ -311,6 +311,32 @@ void test_setup_builder() {
                     field_ptr(*sliding, "targetTokens")->as_int(0) == 12000,
                 "compression target 12000");
     }
+    {
+        GeminiLiveConfig patient = config;
+        patient.turn_detection = "patient";
+        const JsonValue psetup = build_gemini_live_setup(patient);
+        const JsonValue* realtime = field_ptr(psetup, "realtimeInputConfig");
+        const JsonValue* automatic =
+            realtime != nullptr ? field_ptr(*realtime, "automaticActivityDetection") : nullptr;
+        require(automatic != nullptr &&
+                    field_str(*automatic, "startOfSpeechSensitivity") == "START_SENSITIVITY_LOW" &&
+                    field_str(*automatic, "endOfSpeechSensitivity") == "END_SENSITIVITY_LOW" &&
+                    field_ptr(*automatic, "silenceDurationMs") != nullptr &&
+                    field_ptr(*automatic, "silenceDurationMs")->as_int(0) == 900,
+                "patient VAD low sensitivities + 900ms silence");
+        GeminiLiveConfig gated = config;
+        gated.turn_detection = "gated";
+        const JsonValue gsetup = build_gemini_live_setup(gated);
+        const JsonValue* grealtime = field_ptr(gsetup, "realtimeInputConfig");
+        const JsonValue* gautomatic =
+            grealtime != nullptr ? field_ptr(*grealtime, "automaticActivityDetection") : nullptr;
+        require(gautomatic != nullptr &&
+                    field_str(*gautomatic, "startOfSpeechSensitivity") == "START_SENSITIVITY_LOW" &&
+                    field_str(*gautomatic, "endOfSpeechSensitivity") == "END_SENSITIVITY_HIGH" &&
+                    field_ptr(*gautomatic, "silenceDurationMs") != nullptr &&
+                    field_ptr(*gautomatic, "silenceDurationMs")->as_int(0) == 400,
+                "gated VAD low start, high end, 400ms silence");
+    }
     const JsonValue* tools = field_ptr(setup, "tools");
     require(tools != nullptr && tools->is_array() && tools->as_array()->size() == 1,
             "only the function-declaration tool entry (no search)");
@@ -321,6 +347,10 @@ void test_setup_builder() {
                 "exactly three function declarations");
         if (decls != nullptr && decls->is_array() && decls->as_array()->size() == 3) {
             require(field_str((*decls->as_array())[0], "name") == "ask_hermes", "decl 0 ask");
+            require(field_str((*decls->as_array())[0], "behavior") == "NON_BLOCKING",
+                    "decl 0 async non-blocking");
+            require(field_str((*decls->as_array())[1], "behavior") == "NON_BLOCKING",
+                    "decl 1 async non-blocking");
             require(field_str((*decls->as_array())[1], "name") == "steer_hermes", "decl 1 steer");
             require(field_str((*decls->as_array())[2], "name") == "cancel_hermes", "decl 2 cancel");
             const JsonValue* params = field_ptr((*decls->as_array())[0], "parameters");
@@ -426,7 +456,7 @@ void test_mint_with_fake_poster() {
         require(field_ptr(*body, "uses") != nullptr && field_ptr(*body, "uses")->as_int(0) == 1,
                 "mint body uses=1");
         const JsonValue* setup = field_ptr(*body, "bidiGenerateContentSetup");
-        require(setup != nullptr && field_str(*setup, "model") == "models/gemini-3.8-live",
+        require(setup != nullptr && field_str(*setup, "model") == "models/gemini-4-live",
                 "mint body locks setup");
     }
 

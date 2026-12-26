@@ -338,6 +338,7 @@ add_library(realmheart_ui STATIC
     src/services/companion/WakeSpotter.cpp
     src/services/companion/LiveMemoryStore.cpp
     src/services/companion/GeminiLiveClient.cpp
+    src/services/companion/LiveSessionController.cpp
     src/ui/companion/CompanionAnnotation.cpp
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
@@ -1797,6 +1798,19 @@ if(BUILD_TESTING)
         src/core/Command.cpp)
     target_link_libraries(realmheart_gemini_live_tests PRIVATE PkgConfig::GIO Threads::Threads)
     realmheart_register_test(realmheart_gemini_live_tests)
+
+    add_executable(realmheart_live_session_tests
+        tests/LiveSessionControllerTests.cpp
+        src/services/companion/LiveSessionController.cpp
+        src/services/companion/GeminiLiveClient.cpp
+        src/services/companion/LiveMemoryStore.cpp
+        src/services/companion/SessionBridge.cpp
+        src/services/companion/VoiceEngines.cpp
+        src/services/companion/VoiceConfig.cpp
+        src/services/companion/GatewayProtocol.cpp
+        src/core/Command.cpp)
+    target_link_libraries(realmheart_live_session_tests PRIVATE PkgConfig::GIO Threads::Threads)
+    realmheart_register_test(realmheart_live_session_tests)
 
     add_executable(realmheart_notification_tests tests/NotificationsTests.cpp src/services/Notifications.cpp)
     realmheart_register_test(realmheart_notification_tests)

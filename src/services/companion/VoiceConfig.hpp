@@ -20,11 +20,14 @@ enum class LiveVoiceMode { Standard, Live };
 [[nodiscard]] const char* live_voice_mode_name(LiveVoiceMode mode);
 [[nodiscard]] bool parse_live_voice_mode(const std::string& text, LiveVoiceMode& out);
 
-// Gemini Live defaults (gemini-3.8-live, plan D3). The model string is
-// user-configurable for later migrations (e.g. gemini-4-live).
-inline constexpr const char* kGeminiLiveDefaultModel = "gemini-3.8-live";
+// Gemini Live defaults. Owner-switched 2026-12-26 (first live-mic test:
+// gemini-3.8-live responded slowly and in the wrong language after the
+// pre-setup audio loss; gemini-4-live is the drop-in replacement on the
+// same endpoint with lower first-audio latency). Kore remains a valid
+// core voice on 4-live. The model string stays user-configurable.
+inline constexpr const char* kGeminiLiveDefaultModel = "gemini-4-live";
 inline constexpr const char* kGeminiLiveDefaultVoice = "Kore";
-// The 30 prebuilt voices for gemini-3.8-live (Google capabilities table;
+// The 30 prebuilt voices for gemini-4-live (Google capabilities table;
 // same catalog Hermes ships). Free text stays allowed via config for
 // newly released voices; this catalog drives the Settings dropdown.
 [[nodiscard]] const std::vector<std::string>& gemini_live_voices();
