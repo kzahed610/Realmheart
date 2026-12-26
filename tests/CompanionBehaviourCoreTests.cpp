@@ -294,6 +294,19 @@ void test_live_session_lifecycle() {
     BehaviourCore disabled;
     effects = disabled.handle(CompanionEvent::live_session_started());
     require(effects.empty() && !disabled.live_active(), "live start while disabled is a no-op");
+
+    // Stray Standard-mode silence clock must never kill a live epoch.
+    BehaviourCore timed = landed();
+    timed.handle(CompanionEvent::live_session_started());
+    effects = timed.handle(CompanionEvent::timeout_fired(TimeoutKind::FollowupSilence, 1));
+    require_state(timed, CompanionState::Listening, "timeout during live is ignored");
+    require(timed.live_active(), "timeout during live keeps epoch");
+
+    // UI new-session during live stops live only — never rotates HOME.
+    effects = timed.handle(CompanionEvent::user_requested_new_session());
+    require(has(effects, EffectKind::StopLiveSession), "new-session during live stops live");
+    require(!has(effects, EffectKind::StartNewSession), "new-session during live never touches HOME");
+    require(!timed.live_active() && !timed.voice_active(), "new-session during live clears flags");
 }
 
 // A text submit while IdleHidden must never be silently dropped: the

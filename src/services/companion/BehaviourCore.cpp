@@ -484,7 +484,7 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
         }
         // Listening (or any other voice-active state): just stay
         // listening with a fresh silence window; nothing to stop.
-        if (voice_active_) {
+        if (voice_active_ && !live_active_) {
             arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
             Effect note;
             note.kind = EffectKind::ShowSubtitle;
@@ -996,6 +996,13 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (event.kind == CompanionEvent::Kind::TimeoutFired) {
+        if (live_active_) {
+            // Live epochs have no trailing-silence abort: the server's
+            // inactivity timeout and explicit Mute/close own ending it.
+            // A stray Standard-mode clock must never kill a live session.
+            listen_timer_armed_ = false;
+            return effects;
+        }
         if (state_ == CompanionState::Listening && listen_timer_armed_ &&
             event.timeout_kind == listen_timer_kind_ && event.generation == listen_generation_) {
             // Trailing-silence abort: no LLM call, no surface noise (§7.1).
@@ -1029,6 +1036,20 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
     }
 
     if (event.kind == CompanionEvent::Kind::UserRequestedNewSession) {
+        if (live_active_) {
+            // Live new-session rotates the LIVE lane, never HOME: stop the
+            // live epoch only. The widget intercepts its button in live
+            // mode and starts the fresh epoch itself; this is the backstop
+            // for any other producer of the event.
+            Effect stop_live;
+            stop_live.kind = EffectKind::StopLiveSession;
+            effects.push_back(std::move(stop_live));
+            live_active_ = false;
+            voice_active_ = false;
+            clear_annotation_state();
+            state_ = CompanionState::IdleVisible;
+            return effects;
+        }
         // UI button: abandon the current turn/session state entirely and
         // start fresh through the bridge renewal path.
         if (!outstanding_normal_token_.empty()) {
