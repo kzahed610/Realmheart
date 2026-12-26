@@ -82,6 +82,7 @@ enum class EffectKind {
     DismissCard,      // token: notice id (durable dismissal record is bridge-side)
     QueueContextTrace, // text: one-line trace for the next LLM call (§7.3)
     StartNewSession,
+    StopLiveSession,     // end the Gemini live session (widget live worker)
     RecommendSessionRenewal,
     SetGatewayStatus, // gateway_reachable + text: reason
     SendHeldStatus,   // text: status line shown while a send waits on annotation
@@ -142,6 +143,8 @@ struct CompanionEvent {
         UserRequestedNewSession, // UI button: cancel current turn state, start fresh
         ProactivityPaused,       // global pause sentinel appeared (widget-side detection)
         PanelPresented,          // a detached panel was shown: it takes focus, the widget slides back
+        LiveSessionStarted,      // widget started a Gemini live epoch (wake/manual)
+        LiveSessionEnded,        // live session ended (spontaneous: quota/drop/close echo)
     };
 
     Kind kind = Kind::ComponentEnabled;
@@ -176,6 +179,8 @@ struct CompanionEvent {
                                            NoticeSource source, Urgency urgency);
     static CompanionEvent voice_setup_finished(std::string engine, bool ok, std::string detail);
     static CompanionEvent voice_capture_failed();
+    static CompanionEvent live_session_started();
+    static CompanionEvent live_session_ended();
     static CompanionEvent quiet_context_changed(bool active, QuietReason reason);
     static CompanionEvent wake_word_detected();
     static CompanionEvent speech_interim(std::string text);
@@ -236,6 +241,7 @@ public:
 
     [[nodiscard]] CompanionState state() const { return state_; }
     [[nodiscard]] bool voice_active() const { return voice_active_; }
+    [[nodiscard]] bool live_active() const { return live_active_; }
     [[nodiscard]] bool quiet_active() const { return quiet_active_; }
     [[nodiscard]] QuietReason quiet_reason() const { return quiet_reason_; }
 
@@ -283,6 +289,12 @@ private:
 
     CompanionState state_ = CompanionState::Disabled;
     bool voice_active_ = false;
+    // Live-mode epoch (Gemini speech-to-speech): orthogonal to voice_active_
+    // like the voice overlay itself. While set, the core sits in Listening
+    // for the whole epoch; mic audio streams to Gemini, and only reflex
+    // utterances (Mute/Wait/New session, fired by the widget from assembled
+    // input transcriptions) enter handle_speech_final.
+    bool live_active_ = false;
     bool quiet_active_ = false;
     QuietReason quiet_reason_ = QuietReason::None;
 

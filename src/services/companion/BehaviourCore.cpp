@@ -176,6 +176,14 @@ CompanionEvent CompanionEvent::user_requested_new_session() {
     return simple(Kind::UserRequestedNewSession);
 }
 
+CompanionEvent CompanionEvent::live_session_started() {
+    return simple(Kind::LiveSessionStarted);
+}
+
+CompanionEvent CompanionEvent::live_session_ended() {
+    return simple(Kind::LiveSessionEnded);
+}
+
 // --- BehaviourCore ------------------------------------------------------------
 
 BehaviourCore::BehaviourCore(CompanionConfig config)
@@ -302,6 +310,16 @@ void BehaviourCore::exit_voice(std::vector<Effect>& effects, bool stop_speech) {
     // Annotation teardown is unconditional: non-voice close/exit paths route
     // through here too and must not leak pending marks into later prompts.
     clear_annotation_state();
+    if (live_active_) {
+        // Every voice exit ends the live epoch with it (mute, close,
+        // pause, disable, panel-present) — the widget stops its live
+        // worker on this effect. In-flight LIVE delegations are the
+        // controller's concern, never cancelled by a surface close.
+        Effect stop_live;
+        stop_live.kind = EffectKind::StopLiveSession;
+        effects.push_back(std::move(stop_live));
+        live_active_ = false;
+    }
     if (!voice_active_) {
         return;
     }
@@ -517,6 +535,13 @@ void BehaviourCore::handle_speech_final(std::vector<Effect>& effects, const std:
         trace.text = ReflexMatcher::trace_line(ReflexAction::NewSession);
         effects.push_back(std::move(trace));
         arm_listen_timeout(effects, TimeoutKind::FollowupSilence);
+        return;
+    }
+
+    if (live_active_) {
+        // Live utterances never become core prompts: Gemini owns the
+        // conversation turn, delegations route through the live
+        // controller. Only reflexes (handled above) enter here.
         return;
     }
 
@@ -1155,6 +1180,46 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                                   std::to_string(pending_attachments_.size()) +
                                   " held — send when ready";
             effects.push_back(std::move(dropped_status));
+        }
+        return effects;
+    }
+
+    if (event.kind == CompanionEvent::Kind::LiveSessionStarted) {
+        // Enter the live epoch from hidden/visible: Listening for the whole
+        // epoch (no silence-abort clock — the server's inactivity timeout
+        // and the user's Mute/close own ending it). Already-live or busy
+        // states ignore re-starts (idempotent).
+        if ((state_ == CompanionState::IdleHidden || state_ == CompanionState::IdleVisible) &&
+            !live_active_) {
+            const bool from_hidden = state_ == CompanionState::IdleHidden;
+            state_ = CompanionState::Listening;
+            voice_active_ = true;
+            live_active_ = true;
+            if (from_hidden) {
+                Effect show;
+                show.kind = EffectKind::ShowWidget;
+                show.user_initiated = true;
+                effects.push_back(std::move(show));
+            }
+            Effect start;
+            start.kind = EffectKind::StartListening;
+            effects.push_back(std::move(start));
+        }
+        return effects;
+    }
+
+    if (event.kind == CompanionEvent::Kind::LiveSessionEnded) {
+        // Spontaneous end (quota/drop/rotation failure) resync: the widget
+        // already tore its surface down; just clear flags so core and
+        // surface agree. Explicit ends arrive here after exit_voice has
+        // already cleared live_active_ — then this is a no-op.
+        if (live_active_) {
+            live_active_ = false;
+            voice_active_ = false;
+            clear_annotation_state();
+            if (state_ == CompanionState::Listening) {
+                state_ = CompanionState::IdleHidden;
+            }
         }
         return effects;
     }

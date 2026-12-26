@@ -1867,6 +1867,14 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     effect_hook_(effect);
                 }
                 break;
+            case EffectKind::StopLiveSession:
+                // Phase 3b wires this to the live controller stop; until
+                // then the sibling StopListening effect has already torn
+                // the voice phase down.
+                if (effect_hook_) {
+                    effect_hook_(effect);
+                }
+                break;
             case EffectKind::StartNewSession:
                 clear_attachment_strip(true);
                 enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::NewSession, "", "", "", false});

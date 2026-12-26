@@ -248,6 +248,54 @@ void test_voice_reply_speaks_after_widget_closed() {
             "show precedes speak so the surface is up before audio starts");
 }
 
+// Live epoch lifecycle (Phase 3a): start from hidden enters Listening with
+// live+voice flags and no silence clock; mute/close funnel through
+// exit_voice's StopLiveSession; spontaneous end resyncs to IdleHidden;
+// non-reflex utterances never become core prompts while live.
+void test_live_session_lifecycle() {
+    BehaviourCore core = landed();
+    require_state(core, CompanionState::IdleHidden, "live: precondition hidden");
+    auto effects = core.handle(CompanionEvent::live_session_started());
+    require_state(core, CompanionState::Listening, "live start enters listening");
+    require(core.live_active() && core.voice_active(), "live start sets live+voice flags");
+    const Effect* show = find_kind(effects, EffectKind::ShowWidget);
+    require(show != nullptr && show->user_initiated, "live start from hidden shows (user-initiated)");
+    require(has(effects, EffectKind::StartListening), "live start starts listening");
+    require(!has(effects, EffectKind::ScheduleTimeout), "live start arms no silence clock");
+
+    effects = core.handle(CompanionEvent::live_session_started());
+    require(effects.empty() && core.live_active(), "double live start is idempotent");
+
+    effects = core.handle(CompanionEvent::speech_final("what is the weather"));
+    require_state(core, CompanionState::Listening, "non-reflex live utterance ignored by core");
+    require(!has(effects, EffectKind::SendPrompt), "live utterance never becomes a core prompt");
+
+    effects = core.handle(CompanionEvent::speech_final("mute"));
+    require_state(core, CompanionState::IdleVisible, "mute during live lands visible");
+    require(!core.live_active() && !core.voice_active(), "mute clears live+voice");
+    require(has(effects, EffectKind::StopLiveSession), "mute stops the live session");
+    require(has(effects, EffectKind::StopListening), "mute stops listening");
+
+    BehaviourCore closer = landed();
+    closer.handle(CompanionEvent::live_session_started());
+    effects = closer.handle(CompanionEvent::user_closed_widget());
+    require_state(closer, CompanionState::IdleHidden, "close during live hides");
+    require(!closer.live_active(), "close clears live");
+    require(has(effects, EffectKind::StopLiveSession), "close stops the live session");
+
+    BehaviourCore spontaneous = landed();
+    spontaneous.handle(CompanionEvent::live_session_started());
+    effects = spontaneous.handle(CompanionEvent::live_session_ended());
+    require_state(spontaneous, CompanionState::IdleHidden, "spontaneous end resyncs hidden");
+    require(!spontaneous.live_active() && !spontaneous.voice_active(),
+            "spontaneous end clears flags");
+    require(effects.empty(), "spontaneous end emits no effects");
+
+    BehaviourCore disabled;
+    effects = disabled.handle(CompanionEvent::live_session_started());
+    require(effects.empty() && !disabled.live_active(), "live start while disabled is a no-op");
+}
+
 // A text submit while IdleHidden must never be silently dropped: the
 // entry is only typable while shown, so a submit implies the surface
 // is (or should become) visible. Regression test for the live
@@ -1515,6 +1563,7 @@ int main() {
     test_open_close_and_text_turn();
     test_reply_arrives_while_widget_closed();
     test_voice_reply_speaks_after_widget_closed();
+    test_live_session_lifecycle();
     test_hidden_submit_is_implicit_open();
     test_quiet_handshake_no_reply_then_exit_nudge();
     test_quiet_handshake_urgent_round1_surfaces_on_exit();
