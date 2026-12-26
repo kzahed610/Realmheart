@@ -59,6 +59,8 @@ SUPPORTED_CHECK_TYPES = frozenset(
         "version_probe",
         "runtime_probe",
         "config_parse",
+        "env_key_present",
+        "live_store_state",
         "socket_reachable",
         "process_start_smoke",
     }
@@ -6187,6 +6189,10 @@ class HealthCheckExecutor:
             return self._file_hash_matches(registry, spec, args, timeout_seconds)
         if check_kind == "config_parse":
             return self._config_parse(registry, spec, args, timeout_seconds)
+        if check_kind == "env_key_present":
+            return self._env_key_present(registry, spec, args, timeout_seconds)
+        if check_kind == "live_store_state":
+            return self._live_store_state(registry, spec, args, timeout_seconds)
         if check_kind == "socket_reachable":
             return self._socket_reachable(args, timeout_seconds)
         if check_kind == "version_probe":
@@ -6451,6 +6457,176 @@ class HealthCheckExecutor:
         ):
             return _payload(HealthStatus.FAIL, "config_malformed", detail="config content could not be parsed")
         return _payload(HealthStatus.PASS, "observed", detail="config parsed successfully")
+
+    def _env_key_present(
+        self,
+        registry: ManifestRegistry,
+        spec: object,
+        args: Mapping[str, Any],
+        timeout_seconds: float,
+    ) -> _CheckPayload:
+        key = args.get("key")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key or ""):
+            return _payload(HealthStatus.UNKNOWN, "invalid_check_spec", detail="env key name is invalid")
+        path, _artifact, error = _resolve_check_path(registry, spec, args)
+        if error:
+            return _payload(HealthStatus.UNKNOWN, error, detail="canonical env file path could not be established")
+        if path is None:
+            return _payload(HealthStatus.UNKNOWN, "invalid_artifact_path", detail="canonical env file path could not be established")
+        try:
+            observation = self._observe_path(path, include_sha256=False, timeout_seconds=timeout_seconds)
+            if observation is None:
+                return _payload(HealthStatus.UNKNOWN, "observation_unavailable", detail="path operation returned no valid observation")
+            if not getattr(observation, "exists", False):
+                return _payload(HealthStatus.FAIL, "artifact_missing", detail="env file is absent")
+            content = self._call_operation(
+                self.operations.read_regular_file,
+                path,
+                max_bytes=min(self.max_file_bytes, 65536),
+            )
+            if not isinstance(content, bytes):
+                return _payload(HealthStatus.UNKNOWN, "env_unavailable", detail="file operation returned no byte content")
+            if len(content) > min(self.max_file_bytes, 65536):
+                return _payload(HealthStatus.UNKNOWN, "observation_limit_exceeded", detail="env file exceeds the byte limit")
+        except BaseException as exc:
+            return _operation_failure(exc, default_code="env_unavailable")
+        # Name-only observation: the value itself is never copied into the
+        # result, detail, or value fields.
+        for raw_line in content.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, _, value = line.partition("=")
+            if name.strip() == key and value.strip().strip('"').strip("'").strip():
+                return _payload(HealthStatus.PASS, "observed", detail=f"key {key} present")
+        return _payload(HealthStatus.FAIL, "key_missing", detail=f"key {key} absent or empty")
+
+    def _live_store_state(
+        self,
+        registry: ManifestRegistry,
+        spec: object,
+        args: Mapping[str, Any],
+        timeout_seconds: float,
+    ) -> _CheckPayload:
+        path, _artifact, error = _resolve_check_path(registry, spec, args)
+        if error:
+            return _payload(HealthStatus.UNKNOWN, error, detail="canonical live profile path could not be established")
+        if path is None:
+            return _payload(HealthStatus.UNKNOWN, "invalid_artifact_path", detail="canonical live profile path could not be established")
+        store_dir = Path(path).parent
+
+        def read_bounded(candidate: Path, cap: int) -> bytes | None:
+            try:
+                observation = self._observe_path(candidate, include_sha256=False, timeout_seconds=timeout_seconds)
+                if observation is None or not getattr(observation, "exists", False):
+                    return None
+                content = self._call_operation(
+                    self.operations.read_regular_file,
+                    candidate,
+                    max_bytes=min(self.max_file_bytes, cap),
+                )
+            except BaseException:
+                return None
+            if not isinstance(content, bytes) or len(content) > min(self.max_file_bytes, cap):
+                return None
+            return content
+
+        profile_exists = read_bounded(Path(path), 4 * 1024 * 1024) is not None
+        transcript_raw = read_bounded(store_dir / "transcript.jsonl", 4 * 1024 * 1024)
+        summary_meta_raw = read_bounded(store_dir / "summary-meta.json", 262144)
+        if not profile_exists and transcript_raw is None and summary_meta_raw is None:
+            return _payload(
+                HealthStatus.NOT_APPLICABLE,
+                "live_store_absent",
+                detail="live voice store not initialized",
+            )
+
+        # Profile staleness: hash+size only (mirrors LiveMemoryStore).
+        stale = False
+        if profile_exists:
+            meta_raw = read_bounded(store_dir / "profile-meta.json", 262144)
+            stale = True
+            if meta_raw is not None:
+                try:
+                    meta = json.loads(meta_raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    meta = None
+                sources = meta.get("sources") if isinstance(meta, dict) else None
+                if isinstance(sources, list) and sources:
+                    stale = False
+                    for entry in sources:
+                        if not isinstance(entry, dict):
+                            stale = True
+                            break
+                        source_path = entry.get("path")
+                        if not isinstance(source_path, str):
+                            stale = True
+                            break
+                        data = read_bounded(Path(source_path), 4 * 1024 * 1024)
+                        if data is None:
+                            stale = True
+                            break
+                        digest = 1469598103934665603
+                        for byte in data:
+                            digest ^= byte
+                            digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+                        if len(data) != entry.get("size") or format(digest, "x") != entry.get("hash"):
+                            stale = True
+                            break
+
+        # Summary pending: conversation records after the summary anchor.
+        pending = 0
+        anchor = None
+        summary_epoch = 0
+        if summary_meta_raw is not None:
+            try:
+                summary_meta = json.loads(summary_meta_raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                summary_meta = None
+            if isinstance(summary_meta, dict):
+                candidate = summary_meta.get("last_turn_id")
+                anchor = candidate if isinstance(candidate, str) and candidate else None
+                epoch_value = summary_meta.get("epoch")
+                summary_epoch = epoch_value if isinstance(epoch_value, int) else 0
+        if transcript_raw is not None:
+            records: list[dict] = []
+            for raw_line in transcript_raw.decode("utf-8", errors="replace").splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    parsed = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    records.append(parsed)
+            start = 0
+            if anchor is not None:
+                for index, record in enumerate(records):
+                    if record.get("turn_id") == anchor:
+                        start = index + 1
+                        break
+            pending = sum(
+                1
+                for record in records[start:]
+                if record.get("role") in ("user", "assistant")
+            )
+
+        details: list[str] = []
+        if stale:
+            details.append("profile sources changed since generation")
+        if pending:
+            details.append(f"{pending} conversation record(s) awaiting summary")
+        value = {"profile_stale": stale, "pending_records": pending, "summary_epoch": summary_epoch}
+        if details:
+            code = "live_store_stale" if stale and pending else ("profile_stale" if stale else "summary_pending")
+            return _payload(HealthStatus.WARNING, code, detail="; ".join(details), value=value)
+        return _payload(
+            HealthStatus.PASS,
+            "observed",
+            detail=f"live profile current; summary through epoch {summary_epoch}",
+            value=value,
+        )
 
     def _socket_reachable(self, args: Mapping[str, Any], timeout_seconds: float) -> _CheckPayload:
         endpoint, error = _socket_endpoint(args)

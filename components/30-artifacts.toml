@@ -1198,3 +1198,83 @@ cost = "cheap"
 side_effects = "none"
 timeout_ms = 500
 contexts = ["install_verify", "doctor_background", "doctor_manual"]
+
+# Live voice runtime state (user data; never read for content beyond
+# presence, fingerprints, and counts — env values are never reported).
+[[artifacts]]
+id = "companion.env.file"
+component_id = "hermes-companion"
+path = "$XDG_STATE_HOME/realmheart/companion/.env"
+type = "file"
+required = false
+ownership = "user"
+managed = false
+
+[[artifacts]]
+id = "companion.live.profile"
+component_id = "hermes-companion"
+path = "$XDG_STATE_HOME/realmheart/companion/live/profile.txt"
+type = "file"
+required = false
+ownership = "user"
+managed = false
+
+[[artifacts]]
+id = "companion.pin.home"
+component_id = "hermes-companion"
+path = "$XDG_STATE_HOME/realmheart/companion/session-pin.json"
+type = "file"
+required = false
+ownership = "user"
+managed = false
+
+[[artifacts]]
+id = "companion.pin.live"
+component_id = "hermes-companion"
+path = "$XDG_STATE_HOME/realmheart/companion/session-pin-live.json"
+type = "file"
+required = false
+ownership = "user"
+managed = false
+
+[[health_checks]]
+id = "check.companion.live.env_key"
+component_id = "hermes-companion"
+check = "env_key_present"
+artifact_id = "companion.env.file"
+cost = "cheap"
+side_effects = "none"
+timeout_ms = 500
+contexts = ["doctor_background", "doctor_manual"]
+[health_checks.args]
+key = "GEMINI_API_KEY"
+
+[[health_checks]]
+id = "check.companion.live.store_state"
+component_id = "hermes-companion"
+check = "live_store_state"
+artifact_id = "companion.live.profile"
+cost = "cheap"
+side_effects = "none"
+timeout_ms = 500
+contexts = ["doctor_background", "doctor_manual"]
+
+[[health_checks]]
+id = "check.companion.pin.home.exists"
+component_id = "hermes-companion"
+check = "artifact_exists"
+artifact_id = "companion.pin.home"
+cost = "cheap"
+side_effects = "none"
+timeout_ms = 500
+contexts = ["doctor_background", "doctor_manual"]
+
+[[health_checks]]
+id = "check.companion.pin.live.exists"
+component_id = "hermes-companion"
+check = "artifact_exists"
+artifact_id = "companion.pin.live"
+cost = "cheap"
+side_effects = "none"
+timeout_ms = 500
+contexts = ["doctor_background", "doctor_manual"]
