@@ -513,6 +513,12 @@ struct ParsedUrl {
     }
     GSocketClient* client = g_socket_client_new();
     g_socket_client_set_timeout(client, deadline_ms / 1000 > 0 ? deadline_ms / 1000 : 1);
+    // Built-in TLS: manual GTlsClientConnection wrapping fails against
+    // Google front ends (connection closed mid-handshake, verified
+    // 2026-12-26) while GSocketClient's own TLS path negotiates fine.
+    if (parsed->tls) {
+        g_socket_client_set_tls(client, TRUE);
+    }
     GError* gerror = nullptr;
     GSocketConnection* raw = g_socket_client_connect_to_host(
         client, parsed->host.c_str(), static_cast<guint16>(parsed->port), cancellable, &gerror);
@@ -525,35 +531,7 @@ struct ParsedUrl {
         return finish(std::nullopt);
     }
     GIOStream* stream = G_IO_STREAM(raw);
-    GTlsConnection* tls = nullptr;
-    if (parsed->tls) {
-        GSocketConnectable* identity =
-            g_network_address_new(parsed->host.c_str(), static_cast<guint>(parsed->port));
-        GTlsClientConnection* client_tls =
-            G_TLS_CLIENT_CONNECTION(g_tls_client_connection_new(stream, identity, &gerror));
-        g_object_unref(identity);
-        if (client_tls == nullptr) {
-            error = gerror != nullptr ? gerror->message : "tls connection creation failed";
-            if (gerror != nullptr) {
-                g_error_free(gerror);
-            }
-            g_object_unref(client);
-            g_object_unref(raw);
-            return finish(std::nullopt);
-        }
-        tls = G_TLS_CONNECTION(client_tls);
-        if (!g_tls_connection_handshake(tls, cancellable, &gerror)) {
-            error = gerror != nullptr ? gerror->message : "tls handshake failed";
-            if (gerror != nullptr) {
-                g_error_free(gerror);
-            }
-            g_object_unref(client);
-            g_object_unref(tls);
-            g_object_unref(raw);
-            return finish(std::nullopt);
-        }
-        stream = G_IO_STREAM(tls);
-    }
+    GTlsConnection* tls = nullptr; // built-in TLS: wrapper connection owns it
     std::ostringstream request;
     const bool default_port =
         (!parsed->tls && parsed->port == 80) || (parsed->tls && parsed->port == 443);
@@ -591,10 +569,21 @@ struct ParsedUrl {
         const gssize read = g_input_stream_read(in_stream, buffer, sizeof(buffer),
                                                 cancellable, &gerror);
         if (read < 0) {
-            error = gerror != nullptr ? gerror->message : "read failed";
+            // Some front ends (Google's) close TLS without close_notify
+            // after a complete response: GLib surfaces that as a read
+            // error instead of EOF. If the headers already arrived, treat
+            // it as EOF and let the status/content-length validation
+            // below judge completeness — never discard a whole response
+            // over the transport's goodbye manners.
+            const bool headers_complete = response.find("\r\n\r\n") != std::string::npos;
             if (gerror != nullptr) {
                 g_error_free(gerror);
+                gerror = nullptr;
             }
+            if (headers_complete) {
+                break;
+            }
+            error = "read failed";
             g_object_unref(client);
             if (tls != nullptr) {
                 g_object_unref(tls);
