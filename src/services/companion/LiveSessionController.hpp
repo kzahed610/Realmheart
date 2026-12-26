@@ -66,6 +66,35 @@ struct LiveControllerEvent {
     GeminiLiveUsage usage;
 };
 
+// Rolling 60-second prompt-token window for TPM estimation (Phase 4).
+// Worst-case metering assumption (plan §16 Phase 0 pending): each turn's
+// top-level promptTokenCount counts in full. Pure/testable; timestamps are
+// caller-supplied unix seconds.
+struct LiveTokenWindow {
+    void add(std::int64_t ts_seconds, long long tokens) {
+        if (tokens <= 0) {
+            return;
+        }
+        entries_.push_back({ts_seconds, tokens});
+        const std::int64_t cutoff = ts_seconds - 60;
+        while (!entries_.empty() && entries_.front().first <= cutoff) {
+            entries_.pop_front();
+        }
+    }
+    [[nodiscard]] long long window_tokens(std::int64_t now_seconds) const {
+        long long total = 0;
+        for (const auto& [ts, tokens] : entries_) {
+            if (ts > now_seconds - 60) {
+                total += tokens;
+            }
+        }
+        return total;
+    }
+
+private:
+    std::deque<std::pair<std::int64_t, long long>> entries_;
+};
+
 // Spoken-clean a Hermes delegation result for verbatim relay: strip light
 // markdown, collapse whitespace, cap at ~90 words (opening sentences to
 // ~60 words + pointer, preserving a trailing question). Pure/testable.
@@ -87,11 +116,14 @@ public:
     void send_text_turn(std::string text);
     void send_client_note(std::string text);
     void cancel_delegation();
+    // Proactive rotation (TPM guard): rotate the Gemini session at the
+    // next quiet moment (existing goAway path), ahead of quota failure.
+    void request_rotation();
     void shutdown();
 
 private:
     struct Command {
-        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Shutdown };
+        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, Shutdown };
         Kind kind = Kind::Start;
         std::vector<LiveSeedTurn> seed_turns;
         std::vector<std::uint8_t> audio;

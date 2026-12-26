@@ -372,6 +372,19 @@ private:
     std::vector<std::pair<std::string, JsonValue>> requests_;
 };
 
+void test_token_window() {
+    LiveTokenWindow window;
+    require(window.window_tokens(1000) == 0, "empty window is zero");
+    window.add(1000, 10000);
+    window.add(1030, 20000);
+    require(window.window_tokens(1030) == 30000, "window sums last 60s");
+    require(window.window_tokens(1061) == 20000, "window drops entries older than 60s");
+    require(window.window_tokens(1091) == 0, "window fully drains");
+    window.add(2000, 0);
+    window.add(2000, -5);
+    require(window.window_tokens(2000) == 0, "nonpositive adds ignored");
+}
+
 void test_clean_spoken_reply() {
     require(live_clean_spoken_reply("Short **answer** here.") == "Short answer here.",
             "clean strips markdown markers");
@@ -506,6 +519,7 @@ void test_controller_delegation_roundtrip() {
 
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
+    test_token_window();
     test_clean_spoken_reply();
     test_controller_delegation_roundtrip();
     std::cout << "LiveSessionController tests passed (" << checks << " checks, " << failures

@@ -185,6 +185,13 @@ private:
     std::string live_applied_profile_text_;
     GtkWidget* live_profile_label_ = nullptr;
     GtkWidget* live_profile_refresh_btn_ = nullptr;
+    // TPM estimator (Phase 4): rolling 60s prompt-token window (worst-case
+    // metering) + per-epoch sum; >45k/min requests proactive rotation.
+    GtkWidget* live_usage_label_ = nullptr;
+    services::companion::LiveTokenWindow live_usage_window_;
+    long long live_usage_epoch_prompt_ = 0;
+    bool live_quota_warned_ = false;
+    void update_live_usage_label();
     void maybe_start_live_profile_refresh();
     void handle_live_profile_done(services::companion::LiveProfileOutcome outcome);
     void marshal_live_profile(services::companion::LiveProfileOutcome outcome);

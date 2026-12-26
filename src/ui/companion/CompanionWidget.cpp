@@ -5190,6 +5190,8 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
               : assemble_live_seed(summary_text, records, 2000, 6000);
 
     live_turn_seq_ = 0;
+    live_usage_epoch_prompt_ = 0;
+    live_quota_warned_ = false;
     live_reflex_clear();
     if (live_mode_swap_source_ != 0) {
         g_source_remove(live_mode_swap_source_);
@@ -5538,12 +5540,31 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             break;
         case Kind::GoAway:
             break; // controller rotates; LiveRotated/LiveStarted narrate it
-        case Kind::Usage:
+        case Kind::Usage: {
             if (voice_debug_enabled()) {
                 g_message("voice-debug: live usage prompt=%lld response=%lld total=%lld",
                           event.usage.prompt, event.usage.response, event.usage.total);
             }
+            const std::int64_t now_s = g_get_real_time() / 1000000;
+            live_usage_window_.add(now_s, event.usage.prompt);
+            live_usage_epoch_prompt_ += event.usage.prompt;
+            const long long rate = live_usage_window_.window_tokens(now_s);
+            update_live_usage_label();
+            if (rate > 45000) {
+                if (!live_quota_warned_) {
+                    live_quota_warned_ = true;
+                    if (revealed_) {
+                        set_subtitle("Live quota running high \u2014 rotating soon");
+                    }
+                }
+                if (live_controller_ != nullptr) {
+                    live_controller_->request_rotation();
+                }
+            } else if (rate < 30000) {
+                live_quota_warned_ = false;
+            }
             break;
+        }
         case Kind::DelegationStarted:
             live_delegation_active_ = true;
             active_tool_ = "Hermes";
@@ -5812,6 +5833,18 @@ void CompanionController::on_live_profile_refresh_clicked(GtkButton* /*button*/,
     }
     self->set_subtitle("Refreshing live profile…");
     self->maybe_start_live_profile_refresh();
+}
+
+void CompanionController::update_live_usage_label() {
+    if (live_usage_label_ == nullptr) {
+        return;
+    }
+    const std::int64_t now_s = g_get_real_time() / 1000000;
+    const long long rate = live_usage_window_.window_tokens(now_s);
+    const std::string text = "Live usage (est.): ~" + std::to_string(rate) +
+                             " prompt tok/min · epoch Σ" +
+                             std::to_string(live_usage_epoch_prompt_);
+    gtk_label_set_text(GTK_LABEL(live_usage_label_), text.c_str());
 }
 
 void CompanionController::refresh_strip_speaker() {
@@ -8053,6 +8086,12 @@ void CompanionController::build_settings_page() {
                              G_CALLBACK(on_live_profile_refresh_clicked), this);
             gtk_box_append(GTK_BOX(profile_row), live_profile_refresh_btn_);
             gtk_box_append(GTK_BOX(card), profile_row);
+
+            live_usage_label_ = gtk_label_new("Live usage (est.): —");
+            gtk_label_set_xalign(GTK_LABEL(live_usage_label_), 0.0f);
+            gtk_widget_set_hexpand(live_usage_label_, TRUE);
+            gtk_widget_add_css_class(live_usage_label_, "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(card), live_usage_label_);
         }
 
         // Wake editor (hidden until the phrase pill is clicked):
@@ -8408,6 +8447,7 @@ void CompanionController::refresh_settings_view() {
             gtk_widget_set_sensitive(live_profile_refresh_btn_, !live_profile_inflight_);
         }
     }
+    update_live_usage_label();
     {
         const services::companion::VoiceConfig& config = voice_config();
         const auto sync_entry = [](GtkWidget* entry, const std::string& value) {

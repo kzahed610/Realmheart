@@ -201,6 +201,12 @@ void LiveSessionController::send_client_note(std::string text) {
     enqueue(std::move(command));
 }
 
+void LiveSessionController::request_rotation() {
+    Command command;
+    command.kind = Command::Kind::Rotate;
+    enqueue(std::move(command));
+}
+
 void LiveSessionController::cancel_delegation() {
     Command command;
     command.kind = Command::Kind::CancelDelegation;
@@ -814,6 +820,11 @@ void LiveSessionController::worker_loop() {
                     break;
                 case Command::Kind::CancelDelegation:
                     cancel_delegation_internal();
+                    break;
+                case Command::Kind::Rotate:
+                    if (live_active_) {
+                        rotation_pending_ = true; // loop/TurnComplete rotates when idle
+                    }
                     break;
                 case Command::Kind::Shutdown:
                     stop = true;
