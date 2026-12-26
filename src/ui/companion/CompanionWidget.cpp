@@ -5212,6 +5212,7 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
               voice_config().live_voice.c_str(), voice_config().live_mirror_to_home ? 1 : 0);
     fire_core(CompanionEvent::live_session_started());
     live_controller_->start_epoch(seed);
+    maybe_start_live_summary(); // pending-retry from any failed prior epoch
     return true;
 }
 
@@ -5230,6 +5231,7 @@ void CompanionController::stop_live_epoch() {
     live_speaking_ = false;
     live_delegation_active_ = false;
     refresh_strip_speaker();
+    maybe_start_live_summary(); // epoch-end summary (+ HOME pointer on success)
 }
 
 void CompanionController::live_mute_teardown() {
@@ -5413,6 +5415,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             } else if (event.quota) {
                 set_subtitle("Live quota reached \u2014 Standard voice on next wake");
             }
+            maybe_start_live_summary();
             break;
         }
         case Kind::LiveRotated:
@@ -5602,6 +5605,106 @@ gboolean CompanionController::on_marshaled_live_event(gpointer data) {
     }
     delete heap;
     self->handle_live_event(std::move(event));
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::maybe_start_live_summary() {
+    if (live_summary_inflight_) {
+        return;
+    }
+    live_summary_inflight_ = true;
+    using namespace services::companion;
+    BridgeConfig config;
+    config.attach_timeout_ms = 20000;
+    config.rpc_timeout_ms = 10000;
+    LiveSummaryJob::run_async(
+        companion_voice_dir() / "live", std::move(config),
+        [this](LiveSummaryOutcome outcome) { marshal_live_summary(std::move(outcome)); });
+}
+
+void CompanionController::queue_live_pointer_note(long long through_epoch) {
+    using namespace services::companion;
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    std::string error;
+    const auto summary = store.read_summary(error);
+    if (!summary.has_value()) {
+        return;
+    }
+    const std::string state_dir = g_get_user_state_dir() != nullptr
+                                       ? g_get_user_state_dir()
+                                       : std::string{};
+    std::string live_session_id;
+    if (!state_dir.empty()) {
+        gchar* contents = nullptr;
+        gsize length = 0;
+        if (g_file_get_contents(companion_pin_path_for_lane(state_dir, "live").c_str(),
+                                &contents, &length, nullptr)) {
+            std::string parse_error;
+            if (const auto parsed =
+                    JsonValue::parse(std::string(contents, length), &parse_error);
+                parsed.has_value() && parsed->is_object() &&
+                parsed->find("session_id") != nullptr) {
+                live_session_id = parsed->find("session_id")->as_string();
+            }
+            g_free(contents);
+        }
+    }
+    const std::vector<LiveRecord> records = store.load_transcript(0, nullptr, error);
+    std::vector<LiveRecord> covered;
+    for (const LiveRecord& record : records) {
+        if (record.epoch == through_epoch) {
+            covered.push_back(record);
+        }
+    }
+    const std::string note = build_live_pointer_note(*summary, live_session_id, store.dir(),
+                                                     covered);
+    if (pending_hidden_.size() >= 16) {
+        g_message("companion live: pointer note for epoch %lld skipped (hidden queue full)",
+                  through_epoch);
+        return;
+    }
+    pending_hidden_.emplace_back(note, false);
+    pump_hidden_queue();
+    g_message("companion live: pointer note queued for epoch %lld", through_epoch);
+}
+
+void CompanionController::handle_live_summary_done(services::companion::LiveSummaryOutcome outcome) {
+    live_summary_inflight_ = false;
+    if (outcome.nothing_pending) {
+        return;
+    }
+    if (!outcome.ok) {
+        // Pending-retry at next live start (store state is the queue).
+        g_message("companion live: summary through epoch %lld failed (%s); retries next start",
+                  outcome.through_epoch, outcome.detail.c_str());
+        return;
+    }
+    g_message("companion live: summary through epoch %lld stored", outcome.through_epoch);
+    if (voice_config().live_mirror_to_home) {
+        queue_live_pointer_note(outcome.through_epoch);
+    }
+}
+
+void CompanionController::marshal_live_summary(services::companion::LiveSummaryOutcome outcome) {
+    auto* heap = new MarshaledLiveSummary{this, std::move(outcome)};
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_marshaled_live_summary, heap);
+    marshaled_calls_.push_back(MarshaledCall{
+        id, heap, [](void* p) { delete static_cast<MarshaledLiveSummary*>(p); }});
+}
+
+gboolean CompanionController::on_marshaled_live_summary(gpointer data) {
+    auto* heap = static_cast<MarshaledLiveSummary*>(data);
+    CompanionController* self = heap->self;
+    services::companion::LiveSummaryOutcome outcome = std::move(heap->outcome);
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    delete heap;
+    self->handle_live_summary_done(std::move(outcome));
     return G_SOURCE_REMOVE;
 }
 

@@ -6,6 +6,7 @@
 #include "services/companion/CaptureService.hpp"
 #include "services/companion/LiveMemoryStore.hpp"
 #include "services/companion/LiveSessionController.hpp"
+#include "services/companion/LiveSummaryService.hpp"
 #include "services/companion/CursorEvader.hpp"
 #include "services/companion/PanelDocument.hpp"
 #include "services/companion/SessionBridge.hpp"
@@ -111,6 +112,11 @@ private:
         services::companion::LiveControllerEvent event;
     };
 
+    struct MarshaledLiveSummary {
+        CompanionController* self = nullptr;
+        services::companion::LiveSummaryOutcome outcome;
+    };
+
     struct DeferredRefresh {
         CompanionController* self = nullptr;
     };
@@ -157,6 +163,14 @@ private:
     static gboolean on_deferred_refresh(gpointer data);
     void handle_live_event(services::companion::LiveControllerEvent&& event);
     static gboolean on_marshaled_live_event(gpointer data);
+    // Epoch-end summary loop (Phase 4): async throwaway-session summary +
+    // HOME pointer note (mirror-gated). Pending derives from store state.
+    bool live_summary_inflight_ = false;
+    void maybe_start_live_summary();
+    void queue_live_pointer_note(long long through_epoch);
+    void handle_live_summary_done(services::companion::LiveSummaryOutcome outcome);
+    void marshal_live_summary(services::companion::LiveSummaryOutcome outcome);
+    static gboolean on_marshaled_live_summary(gpointer data);
     void handle_bridge_event(services::companion::BridgeEvent&& event);
     static gboolean on_marshaled_bridge_event(gpointer data);
     static gboolean on_marshaled_core_event(gpointer data);
