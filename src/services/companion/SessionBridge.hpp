@@ -31,6 +31,16 @@ public:
 using ByteStreamFactory =
     std::function<std::unique_ptr<ByteStream>(const std::string& host, int port, std::string& error)>;
 
+// Companion session lanes (Live Duplex plan Phase 1b): each lane is an
+// independent SessionBridge instance with its own pin file, reusing the
+// hardened single-lane pin machinery untouched. HOME = text/Standard
+// session (historic session-pin.json); LIVE = voice delegations only.
+// Unknown lanes yield empty results (pinning disabled) rather than ever
+// aliasing another lane's pin file.
+[[nodiscard]] std::string companion_pin_path_for_lane(const std::string& state_dir,
+                                                      const std::string& lane);
+[[nodiscard]] std::string companion_lane_base_title(const std::string& lane);
+
 struct BridgeConfig {
     std::string hermes_binary; // empty = resolve "hermes" from PATH at connect time
     std::string session_title = "HOME"; // pinned session name (visible in Desktop)
@@ -125,9 +135,15 @@ public:
     // "turn-1" from a later instance collides with the earlier
     // instance's admission (4001 admission_conflict, verified live).
     // Gateway events map back via admission_id, never submission_id.
+    // surface/voice_context: gateway-native live-voice delegation framing
+    // (gateway/session_surface.py). surface must be "" (ordinary turn) or
+    // "voice-live"; voice_context (recent spoken tail, truncated here to
+    // the last 6000 bytes like the gateway) is only accepted with it.
     SubmitOutcome submit_prompt(const std::string& core_token, const std::string& text,
                                 const std::string& api_text, bool hidden_display,
-                                const std::vector<std::pair<std::string, std::string>>& attachments);
+                                const std::vector<std::pair<std::string, std::string>>& attachments,
+                                const std::string& surface = "",
+                                const std::string& voice_context = "");
     bool cancel_prompt(const std::string& admission_id, std::string& error);
     std::pair<std::string, std::string> attach_image_bytes(const std::string& base64_data,
                                                            const std::string& ext, std::string& error);

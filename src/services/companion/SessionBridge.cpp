@@ -1043,6 +1043,26 @@ bool save_session_pin(const std::string& path, const SessionPin& pin,
 
 } // namespace
 
+std::string companion_pin_path_for_lane(const std::string& state_dir, const std::string& lane) {
+    if (lane == "home") {
+        return state_dir + "/realmheart/companion/session-pin.json";
+    }
+    if (lane == "live") {
+        return state_dir + "/realmheart/companion/session-pin-live.json";
+    }
+    return {};
+}
+
+std::string companion_lane_base_title(const std::string& lane) {
+    if (lane == "home") {
+        return "HOME";
+    }
+    if (lane == "live") {
+        return "LIVE";
+    }
+    return {};
+}
+
 bool SessionBridge::bind_session(std::string& error) {
     CallGuard guard(this);
     if (!connected()) {
@@ -1497,7 +1517,8 @@ void SessionBridge::interrupt() {
 
 SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
     const std::string& core_token, const std::string& text, const std::string& api_text, bool hidden_display,
-    const std::vector<std::pair<std::string, std::string>>& attachments) {
+    const std::vector<std::pair<std::string, std::string>>& attachments,
+    const std::string& surface, const std::string& voice_context) {
     CallGuard guard(this);
     SubmitOutcome outcome;
     if (!connected() || session_id_.empty()) {
@@ -1509,6 +1530,33 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
         outcome.error = "empty core token";
         last_error_ = outcome.error;
         return outcome;
+    }
+    // Live-voice delegation framing (gateway session_surface.py): only
+    // "voice-live" is supported here, and voice_context is meaningless
+    // without it (the gateway refuses that shape too). Reject locally
+    // instead of burning an RPC on a guaranteed refusal.
+    if (!surface.empty() && surface != "voice-live") {
+        outcome.error = "unsupported surface: " + surface;
+        last_error_ = outcome.error;
+        return outcome;
+    }
+    if (surface.empty() && !voice_context.empty()) {
+        outcome.error = "voice_context requires surface=voice-live";
+        last_error_ = outcome.error;
+        return outcome;
+    }
+    std::string voice_context_tail;
+    if (!voice_context.empty()) {
+        constexpr std::size_t kVoiceContextMaxBytes = 6000; // gateway tail cap
+        voice_context_tail =
+            voice_context.size() > kVoiceContextMaxBytes
+                ? voice_context.substr(voice_context.size() - kVoiceContextMaxBytes)
+                : voice_context;
+        // Do not split a multi-byte UTF-8 sequence at the cut.
+        while (!voice_context_tail.empty() &&
+               (static_cast<unsigned char>(voice_context_tail.front()) & 0xC0) == 0x80) {
+            voice_context_tail.erase(voice_context_tail.begin());
+        }
     }
     if (!outstanding_token_.empty()) {
         outcome.error = "a turn is already outstanding";
@@ -1531,6 +1579,12 @@ SessionBridge::SubmitOutcome SessionBridge::submit_prompt(
     }
     if (hidden_display) {
         params.emplace_back("display_kind", JsonValue("hidden"));
+    }
+    if (!surface.empty()) {
+        params.emplace_back("surface", JsonValue(surface));
+        if (!voice_context_tail.empty()) {
+            params.emplace_back("voice_context", JsonValue(voice_context_tail));
+        }
     }
     if (!attachments.empty()) {
         JsonValue::Array items;

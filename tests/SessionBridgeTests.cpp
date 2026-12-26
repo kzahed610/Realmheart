@@ -1275,6 +1275,147 @@ void test_attach_interrupt_fast() {
     std::filesystem::remove(script);
 }
 
+// Phase 1b: LIVE lane — independent pin file/title numbering alongside a live
+// HOME bridge, plus gateway-native surface/voice_context submit framing.
+void test_live_lane_and_surface_submit() {
+    require(companion_pin_path_for_lane("/state", "home") ==
+                "/state/realmheart/companion/session-pin.json",
+            "home lane keeps historic pin path");
+    require(companion_pin_path_for_lane("/state", "live") ==
+                "/state/realmheart/companion/session-pin-live.json",
+            "live lane gets its own pin file");
+    require(companion_pin_path_for_lane("/state", "bogus").empty(),
+            "unknown lane never aliases a pin file");
+    require(companion_lane_base_title("home") == "HOME", "home lane title");
+    require(companion_lane_base_title("live") == "LIVE", "live lane title");
+    require(companion_lane_base_title("bogus").empty(), "unknown lane has no title");
+
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "home connect: " + error);
+    require(rig.bridge.bind_session(error), "home bind: " + error);
+    std::ifstream home_pin_in(rig.pin_path_);
+    const std::string home_pin_before{std::istreambuf_iterator<char>(home_pin_in),
+                                      std::istreambuf_iterator<char>()};
+    require(!home_pin_before.empty(), "home pin written");
+
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "live socketpair created");
+    FakeGateway gateway(fds[1]);
+    gateway.start();
+    const std::string live_pin = "/tmp/realmheart-session-pin-live-test-" +
+                                 std::to_string(static_cast<long long>(::getpid())) + ".json";
+    ::unlink(live_pin.c_str());
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.rpc_timeout_ms = 5000;
+    config.session_title = companion_lane_base_title("live");
+    config.pin_path = live_pin;
+    const int client_fd = fds[0];
+    config.transport_factory = [client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(client_fd));
+    };
+    std::vector<BridgeEvent> events;
+    SessionBridge live(std::move(config),
+                       [&events](const BridgeEvent& event) { events.push_back(event); });
+    const auto pump_until = [&](const std::string& token) {
+        for (int i = 0; i < 200; ++i) {
+            live.pump(50);
+            for (const auto& event : events) {
+                if (event.kind == BridgeEvent::Kind::ReplyCompleted &&
+                    event.core_token == token) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const auto submits = [&]() {
+        std::vector<RecordedRequest> out;
+        for (const auto& req : gateway.requests()) {
+            if (req.method == "prompt.submit") {
+                out.push_back(req);
+            }
+        }
+        return out;
+    };
+
+    require(live.connect(error), "live connect: " + error);
+    require(live.bind_session(error), "live bind: " + error);
+    const auto create = gateway.find("session.create");
+    require(create.has_value() && create->params.find("title") != nullptr &&
+                create->params.find("title")->as_string() == "LIVE",
+            "live session titled LIVE");
+
+    // Surface framing rides the wire; completion correlates by token.
+    auto outcome = live.submit_prompt("live-turn-1", "check the doctor", "", false, {},
+                                      "voice-live", "User: check it\nAssistant: on it");
+    require(outcome.ok, "voice-live submit accepted: " + outcome.error);
+    require(pump_until("live-turn-1"), "voice-live turn completes");
+    auto sent = submits();
+    require(sent.size() == 1, "one live submit recorded");
+    if (!sent.empty()) {
+        const JsonValue* surface = sent.back().params.find("surface");
+        const JsonValue* context = sent.back().params.find("voice_context");
+        require(surface != nullptr && surface->as_string() == "voice-live",
+                "surface param sent");
+        require(context != nullptr &&
+                    context->as_string() == "User: check it\nAssistant: on it",
+                "voice_context param sent verbatim");
+    }
+
+    // voice_context tails to the gateway's 6000-byte cap, newest kept.
+    const std::string long_context = std::string(7000, 'a') + "END";
+    outcome = live.submit_prompt("live-turn-2", "again", "", false, {}, "voice-live",
+                                 long_context);
+    require(outcome.ok, "long-context submit accepted: " + outcome.error);
+    require(pump_until("live-turn-2"), "long-context turn completes");
+    sent = submits();
+    require(sent.size() == 2, "second live submit recorded");
+    if (sent.size() == 2) {
+        const JsonValue* context = sent.back().params.find("voice_context");
+        require(context != nullptr && context->as_string().size() == 6000 &&
+                    context->as_string().ends_with("END"),
+                "voice_context tail-capped at 6000 bytes, newest kept");
+    }
+
+    // Rejections are local: no RPC, no outstanding turn stranded.
+    const std::size_t submits_before = submits().size();
+    outcome = live.submit_prompt("live-turn-3", "nope", "", false, {}, "hud", "");
+    require(!outcome.ok && outcome.error.find("unsupported surface") != std::string::npos,
+            "unsupported surface rejected locally");
+    outcome = live.submit_prompt("live-turn-3", "nope", "", false, {}, "", "orphan context");
+    require(!outcome.ok && outcome.error.find("voice_context") != std::string::npos,
+            "voice_context without surface rejected locally");
+    require(submits().size() == submits_before, "rejected submits never reach the gateway");
+    outcome = live.submit_prompt("live-turn-3", "still works", "", false, {});
+    require(outcome.ok, "ordinary submit still works after rejections: " + outcome.error);
+    require(pump_until("live-turn-3"), "ordinary turn completes after rejections");
+
+    // Numbering is per-lane: LIVE-1 successor in the live pin file only.
+    require(live.bind_new_session(error), "live successor binds: " + error);
+    std::ifstream live_pin_in(live_pin);
+    const std::string live_pin_text{std::istreambuf_iterator<char>(live_pin_in),
+                                    std::istreambuf_iterator<char>()};
+    require(live_pin_text.find("\"counter\":1") != std::string::npos ||
+                live_pin_text.find("\"counter\": 1") != std::string::npos,
+            "live pin counter persisted at 1");
+    require(live.is_pinned_session(live.session_id()), "live bound session pinned (live lane)");
+
+    std::ifstream home_pin_after(rig.pin_path_);
+    const std::string home_pin_after_text{std::istreambuf_iterator<char>(home_pin_after),
+                                          std::istreambuf_iterator<char>()};
+    require(home_pin_after_text == home_pin_before,
+            "live lane work never touches the HOME pin file");
+    require(rig.bridge.is_pinned_session(rig.bridge.session_id()),
+            "home bound session still pinned (home lane)");
+
+    ::unlink(live_pin.c_str());
+    ::unlink((live_pin + ".tmp").c_str());
+    ::unlink((live_pin + ".lock").c_str());
+}
+
 } // namespace
 
 int main() {
@@ -1305,6 +1446,7 @@ int main() {
     test_attach_grandchild_holds_stdout();
     test_attach_grandchild_releases_eventually();
     test_attach_interrupt_fast();
+    test_live_lane_and_surface_submit();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;
