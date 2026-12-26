@@ -768,6 +768,11 @@ CompanionController::~CompanionController() {
     stop_quiet_producer(); // H-01: no quiet callbacks past this point
     stop_panel_listener();
     annotation_.reset();
+    if (live_transcript_window_ != nullptr) {
+        gtk_window_destroy(GTK_WINDOW(live_transcript_window_));
+        live_transcript_window_ = nullptr;
+        live_transcript_text_ = nullptr;
+    }
     panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
     live_player_stop(true);
@@ -5847,6 +5852,208 @@ void CompanionController::update_live_usage_label() {
     gtk_label_set_text(GTK_LABEL(live_usage_label_), text.c_str());
 }
 
+void CompanionController::update_live_transcript_label() {
+    if (live_transcript_label_ == nullptr) {
+        return;
+    }
+    using namespace services::companion;
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    std::string error;
+    const std::vector<LiveRecord> records = store.load_transcript(0, nullptr, error);
+    long long turns = 0;
+    long long max_epoch = 0;
+    for (const LiveRecord& record : records) {
+        if (record.role == LiveRole::User || record.role == LiveRole::Assistant) {
+            ++turns;
+        }
+        max_epoch = std::max(max_epoch, record.epoch);
+    }
+    const std::string text =
+        records.empty()
+            ? "Live transcript: empty"
+            : "Live transcript: " + std::to_string(turns) + " turns · epochs up to " +
+                  std::to_string(max_epoch);
+    gtk_label_set_text(GTK_LABEL(live_transcript_label_), text.c_str());
+}
+
+void CompanionController::refresh_live_transcript_view() {
+    if (live_transcript_window_ == nullptr) {
+        auto* window = gtk_window_new();
+        gtk_window_set_title(GTK_WINDOW(window), "Live transcript");
+        gtk_window_set_default_size(GTK_WINDOW(window), 720, 520);
+        if (window_ != nullptr) {
+            gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(window_));
+        }
+        auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        auto* scrolled = gtk_scrolled_window_new();
+        gtk_widget_set_vexpand(scrolled, TRUE);
+        live_transcript_text_ = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(live_transcript_text_), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(live_transcript_text_), GTK_WRAP_WORD_CHAR);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), live_transcript_text_);
+        gtk_box_append(GTK_BOX(box), scrolled);
+        auto* close_btn = gtk_button_new_with_label("Close");
+        g_signal_connect(close_btn, "clicked",
+                         G_CALLBACK(+[](GtkButton*, gpointer data) {
+                             gtk_window_destroy(GTK_WINDOW(data));
+                         }),
+                         window);
+        gtk_box_append(GTK_BOX(box), close_btn);
+        gtk_window_set_child(GTK_WINDOW(window), box);
+        g_signal_connect(window, "destroy",
+                         G_CALLBACK(CompanionController::on_live_transcript_window_destroy),
+                         this);
+        live_transcript_window_ = window;
+    }
+
+    using namespace services::companion;
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    std::string error;
+    const std::vector<LiveRecord> records = store.load_transcript(0, nullptr, error);
+    constexpr std::size_t kMaxShown = 800;
+    const std::size_t begin =
+        records.size() > kMaxShown ? records.size() - kMaxShown : 0;
+    std::string out;
+    if (begin > 0) {
+        out += "(showing latest " + std::to_string(kMaxShown) + " of " +
+               std::to_string(records.size()) + " records)\n\n";
+    }
+    for (std::size_t i = begin; i < records.size(); ++i) {
+        const LiveRecord& record = records[i];
+        std::string stamp;
+        if (record.ts > 0) {
+            if (auto* dt = g_date_time_new_from_unix_local(record.ts)) {
+                if (char* formatted = g_date_time_format(dt, "%H:%M:%S")) {
+                    stamp = formatted;
+                    g_free(formatted);
+                }
+                g_date_time_unref(dt);
+            }
+        }
+        out += "[e" + std::to_string(record.epoch) + " " + stamp + "] ";
+        switch (record.role) {
+            case LiveRole::User:
+                out += "USER: ";
+                break;
+            case LiveRole::Assistant:
+                out += record.interrupted ? "LUMEN (interrupted): " : "LUMEN: ";
+                break;
+            case LiveRole::Delegation:
+                out += "DELEGATION: ";
+                break;
+            case LiveRole::Result:
+                out += "RESULT: ";
+                break;
+            case LiveRole::Meta:
+                out += "META: ";
+                break;
+        }
+        out += record.text;
+        out += "\n";
+    }
+    if (out.empty()) {
+        out = "No live transcript yet — start a live voice session first.";
+    }
+    GtkTextBuffer* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(live_transcript_text_));
+    gtk_text_buffer_set_text(buffer, out.c_str(), -1);
+    gtk_window_present(GTK_WINDOW(live_transcript_window_));
+}
+
+void CompanionController::on_live_transcript_window_destroy(GtkWidget* /*widget*/,
+                                                            gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->live_transcript_window_ = nullptr;
+        self->live_transcript_text_ = nullptr;
+    }
+}
+
+void CompanionController::on_live_transcript_view_clicked(GtkButton* /*button*/,
+                                                          gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self != nullptr) {
+        self->refresh_live_transcript_view();
+    }
+}
+
+void CompanionController::on_live_transcript_prune_clicked(GtkButton* /*button*/,
+                                                           gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    if (self->live_active_) {
+        self->set_subtitle("End the live session first");
+        return;
+    }
+    using namespace services::companion;
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    const std::int64_t cutoff =
+        static_cast<std::int64_t>(g_get_real_time() / 1000000) - 30LL * 86400LL;
+    std::string error;
+    const long long removed = store.prune_transcript_before(cutoff, error);
+    if (removed < 0) {
+        self->set_subtitle("Prune failed: " + error);
+        return;
+    }
+    self->set_subtitle("Pruned " + std::to_string(removed) +
+                       " live record(s) older than 30 days");
+    self->update_live_transcript_label();
+    if (self->live_transcript_window_ != nullptr) {
+        self->refresh_live_transcript_view();
+    }
+}
+
+void CompanionController::on_live_transcript_clear_clicked(GtkButton* /*button*/,
+                                                           gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    if (self->live_active_) {
+        self->set_subtitle("End the live session first");
+        return;
+    }
+    auto* dialog = gtk_alert_dialog_new("Clear live history?");
+    gtk_alert_dialog_set_detail(
+        dialog, "Deletes the live transcript and summary. Your generated "
+                "profile is kept.");
+    const char* buttons[] = {"Cancel", "Clear history", nullptr};
+    gtk_alert_dialog_set_buttons(dialog, buttons);
+    gtk_alert_dialog_set_default_button(dialog, 0);
+    gtk_alert_dialog_choose(dialog, self->window_ != nullptr ? GTK_WINDOW(self->window_)
+                                                              : nullptr,
+                            nullptr, &CompanionController::on_live_transcript_clear_chosen,
+                            self);
+}
+
+void CompanionController::on_live_transcript_clear_chosen(GObject* source,
+                                                          GAsyncResult* result,
+                                                          gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    GError* error = nullptr;
+    const int response = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+    if (error != nullptr) {
+        self->set_subtitle("Clear cancelled");
+        g_error_free(error);
+        return;
+    }
+    if (response != 1 || self == nullptr) {
+        return; // Cancel (default button)
+    }
+    using namespace services::companion;
+    LiveMemoryStore store(companion_voice_dir() / "live");
+    std::error_code ec;
+    std::filesystem::remove(store.transcript_path(), ec);
+    std::filesystem::remove(store.summary_path(), ec);
+    std::filesystem::remove(store.dir() / "summary-meta.json", ec);
+    self->set_subtitle("Live history cleared (profile kept)");
+    self->update_live_transcript_label();
+    if (self->live_transcript_window_ != nullptr) {
+        self->refresh_live_transcript_view();
+    }
+}
+
 void CompanionController::refresh_strip_speaker() {
     if (strip_agent_avatar_ == nullptr || strip_user_avatar_ == nullptr) {
         return;
@@ -8092,6 +8299,30 @@ void CompanionController::build_settings_page() {
             gtk_widget_set_hexpand(live_usage_label_, TRUE);
             gtk_widget_add_css_class(live_usage_label_, "realmheart-companion-list-detail");
             gtk_box_append(GTK_BOX(card), live_usage_label_);
+
+            auto* transcript_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            live_transcript_label_ = gtk_label_new("Live transcript: —");
+            gtk_label_set_xalign(GTK_LABEL(live_transcript_label_), 0.0f);
+            gtk_widget_set_hexpand(live_transcript_label_, TRUE);
+            gtk_widget_add_css_class(live_transcript_label_,
+                                     "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(transcript_row), live_transcript_label_);
+            auto* view_btn = gtk_button_new_with_label("View");
+            gtk_widget_add_css_class(view_btn, "realmheart-companion-list-detail");
+            g_signal_connect(view_btn, "clicked",
+                             G_CALLBACK(on_live_transcript_view_clicked), this);
+            gtk_box_append(GTK_BOX(transcript_row), view_btn);
+            auto* prune_btn = gtk_button_new_with_label("Prune 30d");
+            gtk_widget_add_css_class(prune_btn, "realmheart-companion-list-detail");
+            g_signal_connect(prune_btn, "clicked",
+                             G_CALLBACK(on_live_transcript_prune_clicked), this);
+            gtk_box_append(GTK_BOX(transcript_row), prune_btn);
+            auto* clear_btn = gtk_button_new_with_label("Clear");
+            gtk_widget_add_css_class(clear_btn, "realmheart-companion-list-detail");
+            g_signal_connect(clear_btn, "clicked",
+                             G_CALLBACK(on_live_transcript_clear_clicked), this);
+            gtk_box_append(GTK_BOX(transcript_row), clear_btn);
+            gtk_box_append(GTK_BOX(card), transcript_row);
         }
 
         // Wake editor (hidden until the phrase pill is clicked):
@@ -8448,6 +8679,7 @@ void CompanionController::refresh_settings_view() {
         }
     }
     update_live_usage_label();
+    update_live_transcript_label();
     {
         const services::companion::VoiceConfig& config = voice_config();
         const auto sync_entry = [](GtkWidget* entry, const std::string& value) {

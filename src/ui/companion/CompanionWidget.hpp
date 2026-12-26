@@ -185,6 +185,19 @@ private:
     std::string live_applied_profile_text_;
     GtkWidget* live_profile_label_ = nullptr;
     GtkWidget* live_profile_refresh_btn_ = nullptr;
+    // Live transcript UI (Phase 4): count label + viewer window +
+    // prune/clear (blocked mid-epoch; clear keeps the profile).
+    GtkWidget* live_transcript_label_ = nullptr;
+    GtkWidget* live_transcript_window_ = nullptr;
+    GtkWidget* live_transcript_text_ = nullptr;
+    void update_live_transcript_label();
+    void refresh_live_transcript_view();
+    static void on_live_transcript_view_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_live_transcript_prune_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_live_transcript_clear_clicked(GtkButton* /*button*/, gpointer data);
+    static void on_live_transcript_clear_chosen(GObject* source, GAsyncResult* result,
+                                                gpointer data);
+    static void on_live_transcript_window_destroy(GtkWidget* /*widget*/, gpointer data);
     // TPM estimator (Phase 4): rolling 60s prompt-token window (worst-case
     // metering) + per-epoch sum; >45k/min requests proactive rotation.
     GtkWidget* live_usage_label_ = nullptr;
