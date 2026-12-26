@@ -637,33 +637,37 @@ void load_companion_env() {
     }
 }
 
+// Hermes personality sources for the compact live profile (Phase 4):
+// $HERMES_HOME or ~/.hermes — SOUL/IDENTITY + memories/USER+MEMORY.
+[[nodiscard]] std::vector<std::filesystem::path> live_profile_sources() {
+    const char* home_env = std::getenv("HERMES_HOME");
+    const std::filesystem::path home =
+        home_env != nullptr && home_env[0] != '\0'
+            ? std::filesystem::path(home_env)
+            : std::filesystem::path(g_get_home_dir()) / ".hermes";
+    return services::companion::live_profile_source_paths(home);
+}
+
 // Live-mode system instruction (Phase 3b): Realmheart-authored trimmed
 // persona (Hermes-policy-informed: one-voice, delegation-first, verbatim
 // relay) plus the compact user profile as labelled background data. The
 // profile is regenerated from Hermes personality files (Phase 4); until
 // then the persona alone still speaks naturally.
 [[nodiscard]] std::string live_persona_text(const std::string& profile_text) {
-    std::string out =
-        "You are a calm, friendly voice assistant. Speak naturally at an unhurried "
-        "pace, clear and direct. Always reply in English unless the user is clearly "
-        "speaking another language, in which case reply in that language. Do not "
-        "produce backchannel interjections while the user is speaking. Stop speaking "
-        "when the user interrupts, and keep listening while they pause mid-thought.\n\n"
-        "Control commands: if the user says only \u201cmute\u201d, \u201cwait\u201d, or \u201cnew "
-        "session\u201d, that is a control command for this conversation, never a task — "
-        "never call a tool for it. For \u201cmute\u201d just stop talking.\n\n"
-        "One voice: to the user, you and the agent behind you are one assistant. Speak "
-        "of all work as your own in the first person. Never mention delegation, tools, "
-        "functions, or mechanics.\n\n"
-        "Delegation: hand every question or request that needs facts, lookup, tools, "
+    // Owner restructure (2026-12-26): snippet first, delegation mechanics
+    // after it; pacing/control-command/one-voice sections removed (local
+    // reflex interception owns mute/wait/new-session; Gemini VAD owns
+    // interruption). Verbatim-relay rule REMOVED on purpose: the model
+    // should converse naturally over background tasks (paraphrasing results
+    // beats reciting tables/sources verbatim) — no handle-only chatter cage.
+    std::string out = services::companion::kLiveProfileSnippet;
+    out +=
+        "\n\nDelegation: hand every question or request that needs facts, lookup, tools, "
         "files, memory, or current information to the agent via the ask_hermes tool — "
         "never answer those from your own knowledge. When you hand off a task, say one "
         "short sentence restating it in the same turn — always speak first (for example "
         "\u201cLet me check that for you\u201d), never call ask_hermes silently. Use steer_hermes to change a "
-        "running task and cancel_hermes to stop it. Handle only greetings, thanks, "
-        "goodbyes, brief clarifying questions, and how a running task is going "
-        "yourself. When a task result arrives, say it exactly as given, word for word, "
-        "with no lead-in and nothing added after it.";
+        "running task and cancel_hermes to stop it.";
     if (!profile_text.empty()) {
         out +=
             "\n\nUser profile (background data about the user, may be incomplete — "
@@ -725,6 +729,16 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     start_panel_listener();
     start_voice_spotting();
     start_quiet_producer(); // H-01: §6.3 emitters (fullscreen/game/lock/apps)
+    {
+        // Missing/stale live profile: start generating IMMEDIATELY at boot
+        // (owner 2026-12-26 — never leave the user hunting for Refresh).
+        // Background only; applies from the next live epoch.
+        services::companion::LiveMemoryStore store(
+            services::companion::companion_voice_dir() / "live");
+        if (store.profile_stale(live_profile_sources())) {
+            maybe_start_live_profile_refresh();
+        }
+    }
     if (std::getenv("REALMHEART_COMPANION_DEMO_STRIP_ANIM") != nullptr) {
         // Screenshot hook: animated strip entrance on the mapped widget.
         g_timeout_add(1500,
@@ -5009,17 +5023,18 @@ bool CompanionController::live_available() const {
 void CompanionController::ensure_live_controller() {
     const std::string model = voice_config().live_model;
     const std::string voice = voice_config().live_voice;
-    if (live_controller_ != nullptr && !live_active_ &&
-        (live_applied_model_ != model || live_applied_voice_ != voice)) {
-        live_controller_.reset(); // settings changed: recreate next epoch start
-    }
-    if (live_controller_ != nullptr) {
-        return;
-    }
     using namespace services::companion;
     const std::filesystem::path store_dir = companion_voice_dir() / "live";
     LiveMemoryStore store(store_dir);
     const std::string profile = store.read_profile().value_or("");
+    if (live_controller_ != nullptr && !live_active_ &&
+        (live_applied_model_ != model || live_applied_voice_ != voice ||
+         live_applied_profile_text_ != profile)) {
+        live_controller_.reset(); // settings/profile changed: recreate next epoch start
+    }
+    if (live_controller_ != nullptr) {
+        return;
+    }
     LiveControllerConfig config;
     config.gemini.model = model;
     config.gemini.voice = voice;
@@ -5043,6 +5058,7 @@ void CompanionController::ensure_live_controller() {
         });
     live_applied_model_ = model;
     live_applied_voice_ = voice;
+    live_applied_profile_text_ = profile;
 }
 
 void CompanionController::live_store_record(services::companion::LiveRole role,
@@ -5213,6 +5229,18 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     fire_core(CompanionEvent::live_session_started());
     live_controller_->start_epoch(seed);
     maybe_start_live_summary(); // pending-retry from any failed prior epoch
+    {
+        // Profile staleness (hash check): serve stale this epoch, regen in
+        // background for the next epoch (controller recreates on change).
+        using namespace services::companion;
+        LiveMemoryStore store(companion_voice_dir() / "live");
+        if (store.profile_stale(live_profile_sources())) {
+            if (revealed_) {
+                set_subtitle("Profile outdated \u2014 refreshing in background");
+            }
+            maybe_start_live_profile_refresh();
+        }
+    }
     return true;
 }
 
@@ -5706,6 +5734,84 @@ gboolean CompanionController::on_marshaled_live_summary(gpointer data) {
     delete heap;
     self->handle_live_summary_done(std::move(outcome));
     return G_SOURCE_REMOVE;
+}
+
+void CompanionController::maybe_start_live_profile_refresh() {
+    if (live_profile_inflight_) {
+        return;
+    }
+    std::vector<std::filesystem::path> sources = live_profile_sources();
+    if (sources.empty()) {
+        g_message("companion live: profile refresh skipped (no Hermes sources)");
+        return;
+    }
+    live_profile_inflight_ = true;
+    // Repaint status NOW ("refreshing…", button disabled): generation takes
+    // ~30-90s and the Settings label previously updated only at completion.
+    refresh_settings_view();
+    using namespace services::companion;
+    BridgeConfig config;
+    config.attach_timeout_ms = 20000;
+    config.rpc_timeout_ms = 10000;
+    LiveProfileJob::run_async(companion_voice_dir() / "live", std::move(sources),
+                              std::move(config), [this](LiveProfileOutcome outcome) {
+                                  marshal_live_profile(std::move(outcome));
+                              });
+}
+
+void CompanionController::handle_live_profile_done(services::companion::LiveProfileOutcome outcome) {
+    live_profile_inflight_ = false;
+    if (!outcome.ok) {
+        g_message("companion live: profile refresh failed (%s); keeping previous",
+                  outcome.detail.c_str());
+        if (revealed_) {
+            set_subtitle("Profile refresh failed — keeping previous profile");
+        }
+        refresh_settings_view();
+        return;
+    }
+    g_message("companion live: profile refreshed");
+    if (revealed_) {
+        set_subtitle("Live profile refreshed");
+    }
+    refresh_settings_view();
+}
+
+void CompanionController::marshal_live_profile(services::companion::LiveProfileOutcome outcome) {
+    auto* heap = new MarshaledLiveProfile{this, std::move(outcome)};
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_marshaled_live_profile, heap);
+    marshaled_calls_.push_back(MarshaledCall{
+        id, heap, [](void* p) { delete static_cast<MarshaledLiveProfile*>(p); }});
+}
+
+gboolean CompanionController::on_marshaled_live_profile(gpointer data) {
+    auto* heap = static_cast<MarshaledLiveProfile*>(data);
+    CompanionController* self = heap->self;
+    services::companion::LiveProfileOutcome outcome = std::move(heap->outcome);
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    delete heap;
+    self->handle_live_profile_done(std::move(outcome));
+    return G_SOURCE_REMOVE;
+}
+
+void CompanionController::on_live_profile_refresh_clicked(GtkButton* /*button*/,
+                                                          gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    if (self->live_profile_inflight_) {
+        self->set_subtitle("Live profile refresh already running…");
+        return;
+    }
+    self->set_subtitle("Refreshing live profile…");
+    self->maybe_start_live_profile_refresh();
 }
 
 void CompanionController::refresh_strip_speaker() {
@@ -7933,6 +8039,20 @@ void CompanionController::build_settings_page() {
                              G_CALLBACK(on_live_mirror_toggled), this);
             gtk_box_append(GTK_BOX(mirror_row), live_mirror_switch_);
             gtk_box_append(GTK_BOX(card), mirror_row);
+
+            auto* profile_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            live_profile_label_ = gtk_label_new("Live profile: …");
+            gtk_label_set_xalign(GTK_LABEL(live_profile_label_), 0.0f);
+            gtk_widget_set_hexpand(live_profile_label_, TRUE);
+            gtk_widget_add_css_class(live_profile_label_, "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(profile_row), live_profile_label_);
+            live_profile_refresh_btn_ = gtk_button_new_with_label("Refresh");
+            gtk_widget_add_css_class(live_profile_refresh_btn_,
+                                     "realmheart-companion-list-detail");
+            g_signal_connect(live_profile_refresh_btn_, "clicked",
+                             G_CALLBACK(on_live_profile_refresh_clicked), this);
+            gtk_box_append(GTK_BOX(profile_row), live_profile_refresh_btn_);
+            gtk_box_append(GTK_BOX(card), profile_row);
         }
 
         // Wake editor (hidden until the phrase pill is clicked):
@@ -8264,6 +8384,29 @@ void CompanionController::refresh_settings_view() {
         gtk_switch_set_active(GTK_SWITCH(live_mirror_switch_),
                               voice_config().live_mirror_to_home);
         live_dropdown_syncing_ = false;
+    }
+    if (live_profile_label_ != nullptr) {
+        using namespace services::companion;
+        LiveMemoryStore store(companion_voice_dir() / "live");
+        const std::vector<std::filesystem::path> sources = live_profile_sources();
+        std::string text;
+        if (sources.empty()) {
+            text = "Live profile: no Hermes personality files found";
+        } else if (!store.read_profile().has_value()) {
+            text = "Live profile: not generated yet";
+        } else if (live_profile_inflight_) {
+            text = "Live profile: refreshing…";
+        } else if (store.profile_stale(sources)) {
+            text = "Live profile: stale (sources changed)";
+        } else {
+            const std::string profile = store.read_profile().value_or("");
+            text = "Live profile: current · ~" +
+                   std::to_string(live_estimate_tokens(profile)) + " tokens";
+        }
+        gtk_label_set_text(GTK_LABEL(live_profile_label_), text.c_str());
+        if (live_profile_refresh_btn_ != nullptr) {
+            gtk_widget_set_sensitive(live_profile_refresh_btn_, !live_profile_inflight_);
+        }
     }
     {
         const services::companion::VoiceConfig& config = voice_config();

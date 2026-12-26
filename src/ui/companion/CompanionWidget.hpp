@@ -6,6 +6,7 @@
 #include "services/companion/CaptureService.hpp"
 #include "services/companion/LiveMemoryStore.hpp"
 #include "services/companion/LiveSessionController.hpp"
+#include "services/companion/LiveProfileService.hpp"
 #include "services/companion/LiveSummaryService.hpp"
 #include "services/companion/CursorEvader.hpp"
 #include "services/companion/PanelDocument.hpp"
@@ -117,6 +118,11 @@ private:
         services::companion::LiveSummaryOutcome outcome;
     };
 
+    struct MarshaledLiveProfile {
+        CompanionController* self = nullptr;
+        services::companion::LiveProfileOutcome outcome;
+    };
+
     struct DeferredRefresh {
         CompanionController* self = nullptr;
     };
@@ -171,6 +177,19 @@ private:
     void handle_live_summary_done(services::companion::LiveSummaryOutcome outcome);
     void marshal_live_summary(services::companion::LiveSummaryOutcome outcome);
     static gboolean on_marshaled_live_summary(gpointer data);
+    // Live profile generation/refresh (Phase 4): hash-stale check at epoch
+    // start triggers a background throwaway-session regen; Settings shows
+    // status + a manual Refresh button. Applied from the NEXT epoch (the
+    // running epoch keeps serving the stale profile per plan).
+    bool live_profile_inflight_ = false;
+    std::string live_applied_profile_text_;
+    GtkWidget* live_profile_label_ = nullptr;
+    GtkWidget* live_profile_refresh_btn_ = nullptr;
+    void maybe_start_live_profile_refresh();
+    void handle_live_profile_done(services::companion::LiveProfileOutcome outcome);
+    void marshal_live_profile(services::companion::LiveProfileOutcome outcome);
+    static gboolean on_marshaled_live_profile(gpointer data);
+    static void on_live_profile_refresh_clicked(GtkButton* /*button*/, gpointer data);
     void handle_bridge_event(services::companion::BridgeEvent&& event);
     static gboolean on_marshaled_bridge_event(gpointer data);
     static gboolean on_marshaled_core_event(gpointer data);

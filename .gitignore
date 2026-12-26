@@ -21,6 +21,18 @@ __pycache__/
 # Private documentation and session notes (never publish)
 /docs/
 
+# Live-voice runtime stores: PRIVATE user data (transcripts, distilled
+# memory/profile, session pins). They live in the XDG state dir, never
+# in the repo — these patterns are a safety net so a stray copy can
+# never be committed to this public repo.
+profile.txt
+summary.txt
+transcript.jsonl
+summary-meta.json
+profile-meta.json
+session-pin*.json
+*-session-pin-*.json
+
 # CTest transient output
 /Testing/
 .devprefix/
