@@ -68,6 +68,12 @@ pkg_check_modules(GTK4_LAYER_SHELL REQUIRED IMPORTED_TARGET gtk4-layer-shell-0)
 pkg_check_modules(GDK_PIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
 pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
 pkg_check_modules(HYPRLAND QUIET IMPORTED_TARGET hyprland)
+# Optional WebRTC AEC/NS/AGC for live capture (echo cancellation on the
+# built-in speaker+mic route). Off unless the library is present AND the
+# option is on; builds without it are unchanged.
+pkg_check_modules(WEAUDIO_APM QUIET IMPORTED_TARGET webrtc-audio-processing-1)
+option(REALMHEART_ENABLE_WEAUDIO_AEC "Enable WebRTC AEC/NS for live capture when available"
+       ${WEAUDIO_APM_FOUND})
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 
 set(REALMHEART_WARNING_FLAGS
@@ -374,6 +380,13 @@ target_link_libraries(realmheart_ui PRIVATE
     PkgConfig::EPOXY
     Threads::Threads
 )
+if(REALMHEART_ENABLE_WEAUDIO_AEC AND WEAUDIO_APM_FOUND)
+    target_link_libraries(realmheart_ui PRIVATE PkgConfig::WEAUDIO_APM)
+    target_compile_definitions(realmheart_ui PRIVATE REALMHEART_HAVE_WEAUDIO_AEC)
+    message(STATUS "Realmheart: WebRTC AEC/NS for live capture ENABLED")
+else()
+    message(STATUS "Realmheart: WebRTC AEC/NS for live capture disabled (library or option off)")
+endif()
 
 target_link_libraries(realmheart PRIVATE
     realmheart_ui

@@ -20,6 +20,10 @@
 
 #include <gtk/gtk.h>
 
+#ifdef REALMHEART_HAVE_WEAUDIO_AEC
+#include <modules/audio_processing/include/audio_processing.h>
+#endif
+
 #include <atomic>
 #include <deque>
 #include <future>
@@ -222,8 +226,11 @@ private:
     GtkWidget* live_usage_label_ = nullptr;
     services::companion::LiveTokenWindow live_usage_window_;
     long long live_usage_epoch_prompt_ = 0;
+    long long live_usage_turns_ = 0;
     bool live_quota_warned_ = false;
     void update_live_usage_label();
+    // Append this epoch's usage totals to live/usage.jsonl (seed tuning data).
+    void persist_live_usage();
     void maybe_start_live_profile_refresh();
     void handle_live_profile_done(services::companion::LiveProfileOutcome outcome);
     void marshal_live_profile(services::companion::LiveProfileOutcome outcome);
@@ -681,8 +688,14 @@ private:
     // floor calibrates from RMS while the model is silent.
     double live_gate_floor_rms_ = 250.0;
     bool live_gate_open_ = true;
-    int live_gate_above_ = 0;
     int live_gate_below_ = 0;
+    // Majority window (Hermes pattern): trip when >=8 of the last 10
+    // frames exceed the trigger — a consecutive counter never trips on
+    // short words ("Wait." bursts only ~9 frames above threshold).
+    std::array<bool, 10> live_gate_ring_{};
+    std::size_t live_gate_ring_pos_ = 0;
+    int live_gate_ring_above_ = 0;
+    void live_gate_reset_ring();
     std::deque<std::vector<std::int16_t>> live_preroll_;
     // Immediate-reflex debounce: input-transcription fragments that
     // exactly match a reflex arm a 450 ms check; if the utterance has
@@ -713,6 +726,22 @@ private:
     void live_player_start();
     void live_player_write(const std::uint8_t* data, std::size_t len);
     void live_player_stop(bool flush);
+    // WebRTC AEC/NS/AGC on live capture (optional, build-time): render
+    // (playback) PCM resampled 24k->16k feeds the echo canceller so the
+    // built-in speaker+mic route doesn't self-interrupt. No-op without
+    // the library (REALMHEART_HAVE_WEAUDIO_AEC undefined).
+    std::vector<std::int16_t> live_render_buf_;
+    bool live_apm_tried_ = false;
+    guint live_render_timer_source_ = 0;
+    gint64 live_last_rotation_us_ = 0;
+    static gboolean on_live_render_tick(gpointer data);
+#ifdef REALMHEART_HAVE_WEAUDIO_AEC
+    std::unique_ptr<webrtc::AudioProcessing> live_apm_;
+    webrtc::StreamConfig live_apm_config_{16000, 1, false};
+#endif
+    void live_apm_init();
+    void live_apm_process_capture(std::int16_t* samples, std::size_t count);
+    void live_apm_feed_render(const std::uint8_t* data, std::size_t len);
     services::companion::VoiceCapture voice_capture_;
     services::companion::WakeSpotter wake_spotter_;
     services::companion::VadSegmenter vad_;

@@ -777,6 +777,10 @@ CompanionController::~CompanionController() {
     stop_bridge_worker(); // joins the worker; no new marshals after this
     live_player_stop(true);
     live_reflex_clear(); // no reflex timeout may fire into teardown
+    if (live_render_timer_source_ != 0) {
+        g_source_remove(live_render_timer_source_);
+        live_render_timer_source_ = 0;
+    }
     if (live_prep_timeout_source_ != 0) {
         g_source_remove(live_prep_timeout_source_);
         live_prep_timeout_source_ = 0;
@@ -5282,6 +5286,7 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
 
     live_turn_seq_ = 0;
     live_usage_epoch_prompt_ = 0;
+    live_usage_turns_ = 0;
     live_quota_warned_ = false;
     live_reflex_clear();
     if (live_mode_swap_source_ != 0) {
@@ -5289,7 +5294,7 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
         live_mode_swap_source_ = 0;
     }
     live_gate_open_ = true;
-    live_gate_above_ = 0;
+    live_gate_reset_ring();
     live_gate_below_ = 0;
     live_preroll_.clear();
     live_utterance_.clear();
@@ -5353,6 +5358,7 @@ void CompanionController::stop_live_epoch() {
     live_delegation_active_ = false;
     refresh_strip_speaker();
     live_pointer_pending_ = true; // lazy prefix on next Standard send
+    persist_live_usage();
     maybe_start_live_summary(); // epoch-end summary generation
 }
 
@@ -5465,6 +5471,7 @@ void CompanionController::live_player_write(const std::uint8_t* data, std::size_
     if (live_player_ == nullptr || live_player_out_ == nullptr) {
         return;
     }
+    live_apm_feed_render(data, len); // AEC far-end reference (24k playback PCM)
     // Diagnostic tee (REALMHEART_LIVE_TEE=/path): appends the exact PCM
     // fed to paplay so mangled playback can be verified headlessly
     // (clean tee = sink/echo problem; dirty tee = stream problem).
@@ -5538,10 +5545,15 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 set_subtitle("Live quota reached \u2014 Standard voice on next wake");
             }
             live_pointer_pending_ = true;
+            persist_live_usage();
             maybe_start_live_summary();
             break;
         }
         case Kind::LiveRotated:
+            // Server context reset: the TPM window must reset with it or
+            // the >45k check re-requests rotation every turn (loop-hit).
+            live_usage_window_ = services::companion::LiveTokenWindow{};
+            live_quota_warned_ = false;
             if (revealed_) {
                 set_subtitle("Reconnecting\u2026");
             }
@@ -5585,7 +5597,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 // Reply onset: close the talk-over gate immediately so
                 // the first echo of the reply never reaches Gemini.
                 live_gate_open_ = false;
-                live_gate_above_ = 0;
+                live_gate_reset_ring();
                 live_gate_below_ = 0;
                 live_preroll_.clear();
             }
@@ -5601,7 +5613,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             }
             if (!live_speaking_) {
                 live_gate_open_ = false;
-                live_gate_above_ = 0;
+                live_gate_reset_ring();
                 live_gate_below_ = 0;
                 live_preroll_.clear();
             }
@@ -5641,6 +5653,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             const std::int64_t now_s = g_get_real_time() / 1000000;
             live_usage_window_.add(now_s, event.usage.prompt);
             live_usage_epoch_prompt_ += event.usage.prompt;
+            ++live_usage_turns_;
             const long long rate = live_usage_window_.window_tokens(now_s);
             update_live_usage_label();
             if (rate > 45000) {
@@ -5650,7 +5663,10 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                         set_subtitle("Live quota running high \u2014 rotating soon");
                     }
                 }
-                if (live_controller_ != nullptr) {
+                const gint64 now_us = g_get_monotonic_time();
+                if (now_us - live_last_rotation_us_ > 60LL * 1000000LL &&
+                    live_controller_ != nullptr) {
+                    live_last_rotation_us_ = now_us;
                     live_controller_->request_rotation();
                 }
             } else if (rate < 30000) {
@@ -5986,6 +6002,135 @@ void CompanionController::on_live_profile_refresh_clicked(GtkButton* /*button*/,
     }
     self->set_subtitle("Refreshing live profile…");
     self->maybe_start_live_profile_refresh();
+}
+
+void CompanionController::persist_live_usage() {
+    if (live_epoch_ <= 0 || live_usage_turns_ <= 0) {
+        return;
+    }
+    using namespace services::companion;
+    JsonValue::Object row;
+    row.emplace_back("epoch", JsonValue(static_cast<long long>(live_epoch_)));
+    row.emplace_back("ts", JsonValue(static_cast<long long>(g_get_real_time() / 1000000)));
+    row.emplace_back("prompt_sum", JsonValue(static_cast<long long>(live_usage_epoch_prompt_)));
+    row.emplace_back("turns", JsonValue(static_cast<long long>(live_usage_turns_)));
+    const std::filesystem::path path = companion_voice_dir() / "live" / "usage.jsonl";
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) {
+        return;
+    }
+    const std::string line = JsonValue(std::move(row)).dump() + "\n";
+    (void)::write(fd, line.data(), line.size());
+    ::close(fd);
+}
+
+void CompanionController::live_apm_init() {
+    if (live_apm_tried_) {
+        return;
+    }
+    live_apm_tried_ = true;
+#ifdef REALMHEART_HAVE_WEAUDIO_AEC
+    webrtc::AudioProcessing::Config config;
+    config.echo_canceller.enabled = true;
+    config.noise_suppression.enabled = true;
+    config.noise_suppression.level =
+        webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;
+    config.high_pass_filter.enabled = true;
+    config.gain_controller2.enabled = true;
+    // adaptive_digital deliberately OFF: AGC pumping raised echo/residual
+    // levels into the VAD (worse self-interruption live-hit 2026-12-27).
+    live_apm_.reset(webrtc::AudioProcessingBuilder().Create());
+    if (live_apm_ != nullptr) {
+        live_apm_->ApplyConfig(config);
+    }
+    if (live_apm_ != nullptr) {
+        const int rc = live_apm_->Initialize(16000, 16000, 16000, webrtc::AudioProcessing::kMono,
+                                             webrtc::AudioProcessing::kMono,
+                                             webrtc::AudioProcessing::kMono);
+        if (rc == 0) {
+            // paplay+PipeWire pipeline latency guess; AEC3's estimator
+            // adapts around it (tune after live speaker test).
+            live_apm_->set_stream_delay_ms(80);
+            g_message("companion live: WebRTC AEC/NS/AGC enabled (delay 80ms)");
+            if (live_render_timer_source_ == 0) {
+                live_render_timer_source_ =
+                    g_timeout_add(10, &CompanionController::on_live_render_tick, this);
+            }
+        } else {
+            g_warning("companion live: WebRTC APM initialize failed rc=%d", rc);
+            live_apm_.reset();
+        }
+    }
+#endif
+}
+
+void CompanionController::live_apm_process_capture(std::int16_t* samples, std::size_t count) {
+#ifdef REALMHEART_HAVE_WEAUDIO_AEC
+    live_apm_init();
+    if (live_apm_ == nullptr) {
+        return;
+    }
+    for (std::size_t off = 0; off + 160 <= count; off += 160) {
+        (void)live_apm_->ProcessStream(samples + off, live_apm_config_, live_apm_config_,
+                                       samples + off);
+    }
+#else
+    (void)samples;
+    (void)count;
+#endif
+}
+
+void CompanionController::live_apm_feed_render(const std::uint8_t* data, std::size_t len) {
+    // Enqueue only: the 10ms timer feeds ProcessReverseStream realtime-paced.
+    // Burst-feeding whole playback chunks time-warps the render signal
+    // ahead of the capture by up to a chunk duration and defeats AEC3's
+    // delay estimator (live-hit: worse self-interruption, 2026-12-27).
+    if (data == nullptr || len < 2) {
+        return;
+    }
+    const auto* pcm = reinterpret_cast<const std::int16_t*>(data);
+    live_render_buf_.insert(live_render_buf_.end(), pcm, pcm + len / 2);
+    if (live_render_buf_.size() > 24000) { // bound: drop oldest beyond ~0.5s
+        live_render_buf_.erase(live_render_buf_.begin(),
+                               live_render_buf_.begin() +
+                                   (live_render_buf_.size() - 24000));
+    }
+}
+
+gboolean CompanionController::on_live_render_tick(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+#ifdef REALMHEART_HAVE_WEAUDIO_AEC
+    if (self->live_apm_ != nullptr && self->live_render_buf_.size() >= 240) {
+        std::array<std::int16_t, 160> block{};
+        std::array<std::int16_t, 160> scratch{};
+        for (std::size_t i = 0; i < block.size(); ++i) {
+            const double pos = static_cast<double>(i) * 1.5;
+            const std::size_t idx = static_cast<std::size_t>(pos);
+            const double frac = pos - static_cast<double>(idx);
+            const double a = static_cast<double>(self->live_render_buf_[idx]);
+            const double b = static_cast<double>(self->live_render_buf_[idx + 1]);
+            block[i] = static_cast<std::int16_t>(a + (b - a) * frac);
+        }
+        (void)self->live_apm_->ProcessReverseStream(block.data(), self->live_apm_config_,
+                                                    self->live_apm_config_, scratch.data());
+        self->live_render_buf_.erase(self->live_render_buf_.begin(),
+                                     self->live_render_buf_.begin() + 240);
+    }
+#endif
+    if (!self->live_active_) {
+        self->live_render_timer_source_ = 0;
+        self->live_render_buf_.clear();
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+void CompanionController::live_gate_reset_ring() {
+    live_gate_ring_.fill(false);
+    live_gate_ring_pos_ = 0;
+    live_gate_ring_above_ = 0;
 }
 
 void CompanionController::update_live_usage_label() {
@@ -6585,52 +6730,83 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
                             reinterpret_cast<const std::uint8_t*>(data + n));
                         live_controller_->send_audio(std::move(bytes));
                     };
+                    // AEC/NS/AGC first for the SEND path; gate detection
+                    // uses RAW level too: AEC3 suppresses near-end speech
+                    // for ~200ms at double-talk onset, so processed RMS
+                    // trips late ("have to shout over it" live-hit). Raw
+                    // false-trips from echo are harmless — forwarded audio
+                    // is AEC-cleaned before Gemini hears it.
+                    std::vector<std::int16_t> frame(samples, samples + count);
+                    double raw_sum_sq = 0.0;
+                    for (std::size_t i = 0; i < frame.size(); ++i) {
+                        const double v = static_cast<double>(frame[i]);
+                        raw_sum_sq += v * v;
+                    }
+                    const double raw_rms =
+                        !frame.empty() ? std::sqrt(raw_sum_sq / static_cast<double>(frame.size())) : 0.0;
+                    live_apm_process_capture(frame.data(), frame.size());
                     double sum_sq = 0.0;
-                    for (std::size_t i = 0; i < count; ++i) {
-                        const double v = static_cast<double>(samples[i]);
+                    for (std::size_t i = 0; i < frame.size(); ++i) {
+                        const double v = static_cast<double>(frame[i]);
                         sum_sq += v * v;
                     }
                     const double rms =
-                        count > 0 ? std::sqrt(sum_sq / static_cast<double>(count)) : 0.0;
+                        !frame.empty() ? std::sqrt(sum_sq / static_cast<double>(frame.size())) : 0.0;
                     if (!live_speaking_) {
-                        if (rms < 8000.0) {
+                        // Calibrate from QUIET frames only (Hermes pattern):
+                        // learning from user speech raised the floor to
+                        // speech level within ~400ms and the gate then
+                        // never tripped again ("Wait." inaudible live-hit).
+                        if (raw_rms < 1200.0) {
                             live_gate_floor_rms_ =
-                                0.95 * live_gate_floor_rms_ + 0.05 * rms;
+                                0.95 * live_gate_floor_rms_ + 0.05 * raw_rms;
                         }
                         live_gate_open_ = true;
-                        live_gate_above_ = 0;
+                        live_gate_reset_ring();
                         live_gate_below_ = 0;
                         live_preroll_.clear();
-                        send_frame(samples, count);
+                        send_frame(frame.data(), frame.size());
                     } else {
                         const double trigger =
                             std::max(live_gate_floor_rms_ * 4.0, 1600.0);
-                        if (rms > trigger) {
-                            ++live_gate_above_;
+                        const bool above = rms > trigger || raw_rms > trigger;
+                        if (live_gate_ring_[live_gate_ring_pos_]) {
+                            --live_gate_ring_above_;
+                        }
+                        live_gate_ring_[live_gate_ring_pos_] = above;
+                        if (above) {
+                            ++live_gate_ring_above_;
+                        }
+                        live_gate_ring_pos_ = (live_gate_ring_pos_ + 1) % live_gate_ring_.size();
+                        if (above) {
                             live_gate_below_ = 0;
                         } else {
-                            live_gate_above_ = 0;
                             ++live_gate_below_;
                         }
                         if (live_gate_open_) {
-                            send_frame(samples, count);
+                            send_frame(frame.data(), frame.size());
                             if (live_gate_below_ >= 15) { // 300ms quiet: re-gate
                                 live_gate_open_ = false;
                                 live_gate_below_ = 0;
+                                live_gate_reset_ring();
                                 live_preroll_.clear();
                             }
                         } else {
-                            live_preroll_.emplace_back(samples, samples + count);
+                            live_preroll_.emplace_back(frame.begin(), frame.end());
                             while (live_preroll_.size() > 25) {
                                 live_preroll_.pop_front();
                             }
-                            if (live_gate_above_ >= 12) { // 240ms sustained: barge-in
+                            // Majority trip: >=8 of last 10 frames above.
+                            // A consecutive counter never trips on short
+                            // words ("Wait." bursts ~9 frames — live-hit).
+                            if (live_gate_ring_above_ >= 8) { // barge-in
                                 for (const auto& frame : live_preroll_) {
                                     send_frame(frame.data(), frame.size());
                                 }
                                 live_preroll_.clear();
                                 live_gate_open_ = true;
                                 live_gate_below_ = 0;
+                                live_gate_reset_ring();
                             }
                         }
                     }
