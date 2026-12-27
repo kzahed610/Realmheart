@@ -194,6 +194,16 @@ private:
     guint live_prep_timeout_source_ = 0;
     bool live_std_context_inflight_ = false;
     [[nodiscard]] std::string build_pending_live_pointer_prefix();
+    // Proactivity desk (owner design 2026-12-27): spoken proactive items
+    // route to the live model when Live is active/selected instead of
+    // Standard TTS — one core engine, mode-aware delivery at the widget.
+    std::string live_proactive_pending_;
+    bool live_initiated_proactive_ = false;
+    gint64 live_last_user_ts_us_ = 0;
+    guint live_idle_watch_source_ = 0;
+    bool panel_primer_sent_ = false;
+    bool live_deliver_proactive_speech(const std::string& text);
+    static gboolean on_live_idle_watch(gpointer data);
     void maybe_start_live_standard_context();
     void maybe_release_live_prep();
     static gboolean on_live_prep_timeout(gpointer data);

@@ -201,6 +201,13 @@ void LiveSessionController::send_client_note(std::string text) {
     enqueue(std::move(command));
 }
 
+void LiveSessionController::note_proactive_context(std::string text) {
+    Command command;
+    command.kind = Command::Kind::ProactiveContext;
+    command.text = std::move(text);
+    enqueue(std::move(command));
+}
+
 void LiveSessionController::request_rotation() {
     Command command;
     command.kind = Command::Kind::Rotate;
@@ -365,6 +372,7 @@ void LiveSessionController::handle_stop() {
     relay_open_ = false;
     rotation_pending_ = false;
     delegation_ack_pending_ = false;
+    pending_proactive_context_.clear();
     pending_relay_.reset();
     seed_pending_.clear();
     recent_.clear();
@@ -473,8 +481,31 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
         return;
     }
     const std::string token = "live-del-" + std::to_string(++delegation_seq_);
+    // Live-frame line + lazy proactive context (exact original text when
+    // one was delivered since the last delegation), then the spoken tail
+    // sized to the gateway's 6000-byte voice_context cap so the frame
+    // lines at the FRONT are never truncated away.
+    std::string voice_context =
+        "[Live voice session: the user is speaking with a live voice model "
+        "that relays requests to you via ask_hermes. Reply concisely for "
+        "speech; use the companion panel tool for tables, graphs or long "
+        "structured output.]";
+    if (!pending_proactive_context_.empty()) {
+        voice_context += "\n[Proactive message delivered to the user earlier "
+                         "in this conversation: " +
+                         pending_proactive_context_ + "]";
+        pending_proactive_context_.clear();
+    }
+    {
+        const std::size_t budget =
+            voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
+        const std::string tail = context_tail(budget);
+        if (!tail.empty()) {
+            voice_context += "\n" + tail;
+        }
+    }
     const auto outcome = bridge_->submit_prompt(token, request, "", false, {}, "voice-live",
-                                                context_tail(6000));
+                                                voice_context);
     if (!outcome.ok) {
         std::string ignored;
         if (outcome.error.find("already outstanding") != std::string::npos) {
@@ -826,6 +857,32 @@ void LiveSessionController::worker_loop() {
                         rotation_pending_ = true; // loop/TurnComplete rotates when idle
                     }
                     break;
+                case Command::Kind::ProactiveContext: {
+                    // One-line, capped: rides the next delegation only.
+                    std::string one_line;
+                    one_line.reserve(std::min<std::size_t>(command.text.size(), 500));
+                    bool last_space = true;
+                    for (const char c : command.text) {
+                        const char ch =
+                            (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+                        if (ch == ' ') {
+                            if (last_space) {
+                                continue;
+                            }
+                            last_space = true;
+                        } else {
+                            last_space = false;
+                        }
+                        one_line.push_back(ch);
+                        if (one_line.size() >= 500) {
+                            break;
+                        }
+                    }
+                    if (!one_line.empty()) {
+                        pending_proactive_context_ = std::move(one_line);
+                    }
+                    break;
+                }
                 case Command::Kind::Shutdown:
                     stop = true;
                     break;

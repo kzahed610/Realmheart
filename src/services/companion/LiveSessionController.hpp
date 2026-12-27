@@ -119,11 +119,15 @@ public:
     // Proactive rotation (TPM guard): rotate the Gemini session at the
     // next quiet moment (existing goAway path), ahead of quota failure.
     void request_rotation();
+    // Remember a proactive message delivered to the user via the live
+    // model; it rides the NEXT delegation's voice_context (lazy, one-shot)
+    // so the LIVE agent sees the exact original text, not paraphrase.
+    void note_proactive_context(std::string text);
     void shutdown();
 
 private:
     struct Command {
-        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, Shutdown };
+        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, ProactiveContext, Shutdown };
         Kind kind = Kind::Start;
         std::vector<LiveSeedTurn> seed_turns;
         std::vector<std::uint8_t> audio;
@@ -152,6 +156,7 @@ private:
     // while Hermes worked), nudge it once via a text turn to say a short
     // checking sentence in its own voice. Cleared by any model speech.
     void flush_delegation_ack();
+    std::string pending_proactive_context_;
     bool delegation_ack_pending_ = false;
     std::chrono::steady_clock::time_point delegation_ack_deadline_{};
     void append_context(bool from_user, const std::string& fragment);

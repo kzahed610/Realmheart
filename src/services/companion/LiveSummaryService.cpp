@@ -173,7 +173,9 @@ std::string build_live_switch_prefix(const LiveSummary* summary, long long lates
         << ". Live transcript: " << (store_dir / "transcript.jsonl").string()
         << ". Live summary: " << (store_dir / "summary.txt").string()
         << ". If detail matters, read the transcript file before answering; "
-           "otherwise continue naturally.]\n";
+           "otherwise continue naturally. For tables, graphs or long "
+           "structured output, prefer the companion panel tool over long "
+           "text.]\n";
 
     const std::vector<std::string> ledger = live_delegation_ledger(ledger_records);
     std::string ledger_block;

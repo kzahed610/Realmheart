@@ -464,6 +464,7 @@ void test_controller_delegation_roundtrip() {
     controller.start_epoch({LiveSeedTurn{true, "earlier context"}});
     require(wait_for(LiveControllerEvent::Kind::LiveStarted), "controller emits LiveStarted");
 
+    controller.note_proactive_context("PROACTIVE-CONTEXT-MARKER build 4821 failed");
     controller.send_audio(std::vector<std::uint8_t>(3200, 0x10));
     require(wait_for(LiveControllerEvent::Kind::DelegationStarted, "check the doctor"),
             "delegation started from gemini tool call");
@@ -478,7 +479,10 @@ void test_controller_delegation_roundtrip() {
         const JsonValue* context = params.find("voice_context");
         submit_shape = surface != nullptr && surface->as_string() == "voice-live" &&
                        context != nullptr &&
-                       context->as_string().find("check the doctor") != std::string::npos;
+                       context->as_string().find("check the doctor") != std::string::npos &&
+                       context->as_string().find("Live voice session") != std::string::npos &&
+                       context->as_string().find("PROACTIVE-CONTEXT-MARKER") !=
+                           std::string::npos;
     }
     require(submit_shape, "gateway submit carries surface + voice_context");
 

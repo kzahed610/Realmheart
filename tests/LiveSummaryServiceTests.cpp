@@ -132,6 +132,7 @@ void test_cap_and_pointer() {
     require(prefix.find("ask the time in Tokyo") != std::string::npos,
             "prefix carries delegation ledger");
     require(prefix.find("Live summary excerpt") != std::string::npos, "prefix has excerpt");
+    require(prefix.find("panel tool") != std::string::npos, "prefix carries panel primer line");
 
     const std::string bare = build_live_switch_prefix(nullptr, 4, "", "/state/live", records);
     require(bare.find("summary.txt") != std::string::npos, "bare prefix still points at store");

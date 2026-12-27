@@ -739,6 +739,29 @@ CompanionController::CompanionController(GtkApplication* application, int monito
             maybe_start_live_profile_refresh();
         }
     }
+    if (const char* test_text = g_getenv("REALMHEART_LIVE_TEST_PROACTIVE");
+        test_text != nullptr && test_text[0] != '\0') {
+        // Diagnostic hook: exercise the proactive-initiation path headlessly
+        // (virtual-audio tests). One-shot; env cleared so respawns don't refire.
+        struct TestHookPayload {
+            std::shared_ptr<std::atomic_bool> alive;
+            CompanionController* self = nullptr;
+            std::string* text = nullptr;
+        };
+        auto* payload = new TestHookPayload{alive_, this, new std::string(test_text)};
+        ::unsetenv("REALMHEART_LIVE_TEST_PROACTIVE");
+        g_timeout_add(3000,
+                      [](gpointer data) -> gboolean {
+                          auto* hook = static_cast<TestHookPayload*>(data);
+                          if (hook->alive != nullptr && hook->alive->load()) {
+                              hook->self->live_deliver_proactive_speech(*hook->text);
+                          }
+                          delete hook->text;
+                          delete hook;
+                          return G_SOURCE_REMOVE;
+                      },
+                      payload);
+    }
     if (std::getenv("REALMHEART_COMPANION_DEMO_STRIP_ANIM") != nullptr) {
         // Screenshot hook: animated strip entrance on the mapped widget.
         g_timeout_add(1500,
@@ -780,6 +803,10 @@ CompanionController::~CompanionController() {
     if (live_render_timer_source_ != 0) {
         g_source_remove(live_render_timer_source_);
         live_render_timer_source_ = 0;
+    }
+    if (live_idle_watch_source_ != 0) {
+        g_source_remove(live_idle_watch_source_);
+        live_idle_watch_source_ = 0;
     }
     if (live_prep_timeout_source_ != 0) {
         g_source_remove(live_prep_timeout_source_);
@@ -1670,6 +1697,13 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     std::string proactive_text =
                         std::move(pending_proactive_reply_);
                     pending_proactive_reply_.clear();
+                    if (proactive_surface_voice_ && !proactivity_paused() &&
+                        live_deliver_proactive_speech(proactive_text)) {
+                        if (effect_hook_) {
+                            effect_hook_(effect);
+                        }
+                        break;
+                    }
                     const services::companion::CompanionState core_state = core_.state();
                     if (proactive_surface_voice_ &&
                         voice_phase_ == VoicePhase::Idle &&
@@ -1804,7 +1838,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             case EffectKind::PresentNudge:
-                append_transcript(effect.text, false);
+                if (!live_deliver_proactive_speech(effect.text)) {
+                    append_transcript(effect.text, false);
+                }
                 break;
             case EffectKind::PresentInboxCard:
                 present_inbox_card(effect.token, effect.text);
@@ -2025,7 +2061,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 break;
             }
             case EffectKind::SpeakText:
-                start_tts_playback(effect.text);
+                if (!live_deliver_proactive_speech(effect.text)) {
+                    start_tts_playback(effect.text);
+                }
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -4104,7 +4142,24 @@ void CompanionController::pump_hidden_queue() {
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
         outstanding_tokens_[token] =
             OutstandingInfo{now + 120LL * 1000000LL, true, text, requeued};
-        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, "", true});
+        std::string submit_text = text;
+        if (!panel_primer_sent_) {
+            // One-time-per-boot primer piggybacked on the first hidden turn
+            // (zero extra agent turns): teach the main agent to prefer the
+            // companion panel for tables/graphs/long structured output.
+            panel_primer_sent_ = true;
+            submit_text =
+                "[System note from Realmheart: you have companion panel tools "
+                "(show_panel and related). For tables, graphs, lists, or long "
+                "structured output, prefer showing it via the panel tool over "
+                "long text — especially while the user is in Live voice mode, "
+                "where a voice model paraphrases your reply for speech and "
+                "the panel carries the detail. Keep spoken/text replies "
+                "concise.]\n\n" +
+                text;
+        }
+        enqueue_bridge_command(
+            BridgeCommand{BridgeCommand::Kind::Submit, token, submit_text, "", true});
     }
 }
 
@@ -5521,6 +5576,20 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             if (revealed_) {
                 set_subtitle("");
             }
+            if (!live_proactive_pending_.empty() && live_controller_ != nullptr) {
+                live_controller_->send_text_turn("[Proactive] " + live_proactive_pending_);
+                live_controller_->note_proactive_context(live_proactive_pending_);
+                live_proactive_pending_.clear();
+                live_last_user_ts_us_ = g_get_monotonic_time();
+            }
+            // Diagnostic hook (virtual-audio proactive-delivery tests):
+            // one-shot env text injected exactly like a proactive delivery.
+            if (const char* test_text = std::getenv("REALMHEART_LIVE_TEST_PROACTIVE");
+                test_text != nullptr && test_text[0] != '\0' && live_controller_ != nullptr) {
+                live_controller_->send_text_turn(std::string("[Proactive] ") + test_text);
+                ::unsetenv("REALMHEART_LIVE_TEST_PROACTIVE");
+                live_proactive_pending_.clear();
+            }
             break;
         case Kind::LiveEnded: {
             if (event.text == "stopped") {
@@ -5562,6 +5631,8 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             if (!live_active_) {
                 break;
             }
+            live_last_user_ts_us_ = g_get_monotonic_time();
+            live_initiated_proactive_ = false; // user engaged: normal epoch rules
             live_utterance_ += event.text;
             refresh_strip_speaker();
             {
@@ -6122,6 +6193,55 @@ gboolean CompanionController::on_live_render_tick(gpointer data) {
     if (!self->live_active_) {
         self->live_render_timer_source_ = 0;
         self->live_render_buf_.clear();
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+bool CompanionController::live_deliver_proactive_speech(const std::string& text) {
+    if (text.empty()) {
+        return false;
+    }
+    if (live_active_) {
+        if (live_controller_ == nullptr) {
+            return false;
+        }
+        live_controller_->send_text_turn("[Proactive] " + text);
+        live_controller_->note_proactive_context(text); // lazy: rides next delegation
+        return true;
+    }
+    if (voice_config().live_mode != services::companion::LiveVoiceMode::Live ||
+        !live_available() || proactivity_paused()) {
+        return false;
+    }
+    // Idle + Live selected: initiate the conversation (like a wake).
+    live_proactive_pending_ = text;
+    live_initiated_proactive_ = true;
+    live_last_user_ts_us_ = g_get_monotonic_time();
+    if (live_idle_watch_source_ == 0) {
+        live_idle_watch_source_ =
+            g_timeout_add(1000, &CompanionController::on_live_idle_watch, this);
+    }
+    if (start_live_epoch(false, false)) {
+        return true; // LiveStarted flushes the pending proactive text
+    }
+    if (live_prep_blocked_) {
+        return true; // prep gate holds the wake intent; flush follows start
+    }
+    live_proactive_pending_.clear();
+    live_initiated_proactive_ = false;
+    return false;
+}
+
+gboolean CompanionController::on_live_idle_watch(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (!self->live_active_ || !self->live_initiated_proactive_) {
+        self->live_idle_watch_source_ = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (g_get_monotonic_time() - self->live_last_user_ts_us_ > 60LL * 1000000LL) {
+        self->live_idle_watch_source_ = 0;
+        self->live_mute_teardown(); // proactive epoch nobody engaged with
         return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
