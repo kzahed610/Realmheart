@@ -5244,6 +5244,7 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     }
     live_epoch_ = max_epoch + 1;
     if (fresh) {
+        ++live_summary_generation_; // invalidate any in-flight summary job
         std::error_code ec;
         std::filesystem::remove(store.summary_path(), ec);
         std::filesystem::remove(store.dir() / "summary-meta.json", ec);
@@ -5459,6 +5460,12 @@ void CompanionController::live_new_session() {
         return;
     }
     stop_live_epoch();
+    if (live_controller_ != nullptr) {
+        // Rotate the LIVE Hermes session too (lazily bound at next
+        // delegation): the new epoch's delegations start from a clean
+        // LIVE-N agent instead of accumulating every prior epoch.
+        live_controller_->rotate_bridge_session();
+    }
     fire_core(services::companion::CompanionEvent::live_session_ended());
     (void)start_live_epoch(false, true);
 }
@@ -5831,6 +5838,7 @@ void CompanionController::maybe_start_live_summary() {
         return;
     }
     live_summary_inflight_ = true;
+    live_summary_job_generation_ = live_summary_generation_;
     using namespace services::companion;
     BridgeConfig config;
     config.attach_timeout_ms = 20000;
@@ -5969,6 +5977,18 @@ gboolean CompanionController::on_live_prep_timeout(gpointer data) {
 
 void CompanionController::handle_live_summary_done(services::companion::LiveSummaryOutcome outcome) {
     live_summary_inflight_ = false;
+    if (live_summary_job_generation_ != live_summary_generation_) {
+        // A fresh (new-session) start happened while this job ran: its
+        // summary write resurrects files the fresh epoch deleted. Discard.
+        using namespace services::companion;
+        LiveMemoryStore store(companion_voice_dir() / "live");
+        std::error_code ec;
+        std::filesystem::remove(store.summary_path(), ec);
+        std::filesystem::remove(store.dir() / "summary-meta.json", ec);
+        g_message("companion live: stale summary job discarded (fresh rotation)");
+        maybe_release_live_prep();
+        return;
+    }
     if (outcome.nothing_pending) {
         return;
     }

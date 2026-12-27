@@ -181,6 +181,11 @@ private:
     // Epoch-end summary loop (Phase 4): async throwaway-session summary +
     // HOME pointer note (mirror-gated). Pending derives from store state.
     bool live_summary_inflight_ = false;
+    // Summary-job generation: incremented on fresh (new-session) starts so
+    // a still-running job's write can be discarded instead of resurrecting
+    // summary files the fresh epoch just deleted.
+    long long live_summary_generation_ = 0;
+    long long live_summary_job_generation_ = 0;
     void maybe_start_live_summary();
     // Mode-switch bridges (owner design 2026-12-27): Live->Standard lazy
     // pointer prefix attached to the next Standard submit (never sent if

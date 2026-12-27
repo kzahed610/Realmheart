@@ -201,6 +201,12 @@ void LiveSessionController::send_client_note(std::string text) {
     enqueue(std::move(command));
 }
 
+void LiveSessionController::rotate_bridge_session() {
+    Command command;
+    command.kind = Command::Kind::RotateBridge;
+    enqueue(std::move(command));
+}
+
 void LiveSessionController::note_proactive_context(std::string text) {
     Command command;
     command.kind = Command::Kind::ProactiveContext;
@@ -310,6 +316,21 @@ bool LiveSessionController::connect_gemini(const std::string& resume_handle,
 
 bool LiveSessionController::ensure_bridge(std::string& error) {
     if (bridge_ != nullptr && bridge_->connected() && !bridge_->session_id().empty()) {
+        if (bridge_rotate_pending_) {
+            std::string rot_error;
+            if (bridge_->bind_new_session(rot_error)) {
+                bridge_rotate_pending_ = false;
+                delegations_since_primer_ = 999;
+                live_frame_session_id_.clear();
+                bridge_backoff_s_ = 5;
+                return true;
+            }
+            error = rot_error;
+            next_bridge_retry_ = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(bridge_backoff_s_);
+            bridge_backoff_s_ = std::min(bridge_backoff_s_ * 2, 60);
+            return false;
+        }
         return true;
     }
     if (std::chrono::steady_clock::now() < next_bridge_retry_) {
@@ -361,6 +382,7 @@ void LiveSessionController::handle_start(const std::vector<LiveSeedTurn>& seed_t
 }
 
 void LiveSessionController::handle_stop() {
+    cancel_delegation_internal(); // epoch end abandons in-flight delegation cleanly
     const bool was_active = live_active_;
     if (gemini_ != nullptr) {
         gemini_->close();
@@ -876,6 +898,13 @@ void LiveSessionController::worker_loop() {
                     if (live_active_) {
                         rotation_pending_ = true; // loop/TurnComplete rotates when idle
                     }
+                    break;
+                case Command::Kind::RotateBridge:
+                    // Cancel any in-flight delegation (its completion is
+                    // swallowed by the cancelled flag), then rotate lazily
+                    // at next ensure_bridge so epoch restart never stalls.
+                    cancel_delegation_internal();
+                    bridge_rotate_pending_ = true;
                     break;
                 case Command::Kind::ProactiveContext: {
                     // Full original text rides the next delegation (agent

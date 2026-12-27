@@ -186,7 +186,6 @@ private:
         }
         WsDecoder decoder(true);
         WsMessageAssembler assembler;
-        bool audio_seen = false;
         while (!stop_) {
             pollfd pfd{fd_, POLLIN, 0};
             if (::poll(&pfd, 1, 100) <= 0) {
@@ -220,8 +219,7 @@ private:
                 }
                 if (text.find("\"setup\"") != std::string::npos) {
                     send_frame(fd_, "{\"setupComplete\":{}}");
-                } else if (text.find("\"realtimeInput\"") != std::string::npos && !audio_seen) {
-                    audio_seen = true;
+                } else if (text.find("\"realtimeInput\"") != std::string::npos) {
                     send_frame(fd_, "{\"serverContent\":{\"inputTranscription\":{\"text\":"
                                     "\"check the doctor\"}}}");
                     send_frame(fd_, "{\"toolCall\":{\"functionCalls\":[{\"id\":\"call-1\","
@@ -511,6 +509,44 @@ void test_controller_delegation_roundtrip() {
         }
     }
     require(saw_relay, "gemini server got [Task result] relay");
+
+    // Bridge rotation: next epoch must bind a NEW LIVE session (LIVE-1),
+    // lazily, at its first delegation.
+    const auto count_kind = [&](LiveControllerEvent::Kind kind) {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        int n = 0;
+        for (const auto& e : events) {
+            if (e.kind == kind) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const int finished_before = count_kind(LiveControllerEvent::Kind::DelegationFinished);
+    controller.rotate_bridge_session();
+    controller.send_audio(std::vector<std::uint8_t>(3200, 0x10));
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (count_kind(LiveControllerEvent::Kind::DelegationFinished) <= finished_before &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    require(count_kind(LiveControllerEvent::Kind::DelegationFinished) > finished_before,
+            "delegation completes after bridge rotation");
+    int creates = 0;
+    bool saw_successor = false;
+    for (const auto& [method, params] : gateway.requests()) {
+        if (method != "session.create") {
+            continue;
+        }
+        ++creates;
+        const JsonValue* title = params.find("title");
+        if (title != nullptr && title->as_string().ends_with("-1")) {
+            saw_successor = true;
+        }
+    }
+    require(creates >= 2 && saw_successor, "gateway saw LIVE successor session.create");
 
     controller.stop_epoch();
     require(wait_for(LiveControllerEvent::Kind::LiveEnded), "stop emits LiveEnded");

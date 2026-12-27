@@ -123,11 +123,15 @@ public:
     // model; it rides the NEXT delegation's voice_context (lazy, one-shot)
     // so the LIVE agent sees the exact original text, not paraphrase.
     void note_proactive_context(std::string text);
+    // Rotate the LIVE Hermes session (LIVE-1, LIVE-2, ...): lazily bound
+    // at the next delegation via bind_new_session, so the delegation agent
+    // starts clean instead of accumulating every epoch's context.
+    void rotate_bridge_session();
     void shutdown();
 
 private:
     struct Command {
-        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, ProactiveContext, Shutdown };
+        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, ProactiveContext, RotateBridge, Shutdown };
         Kind kind = Kind::Start;
         std::vector<LiveSeedTurn> seed_turns;
         std::vector<std::uint8_t> audio;
@@ -157,6 +161,7 @@ private:
     // checking sentence in its own voice. Cleared by any model speech.
     void flush_delegation_ack();
     std::string pending_proactive_context_;
+    bool bridge_rotate_pending_ = false;
     // Live-frame primer refresh: full primer on first delegation of each
     // bound LIVE session and every 10th after; short frame line otherwise.
     std::string live_frame_session_id_;
