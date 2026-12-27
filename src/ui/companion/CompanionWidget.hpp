@@ -123,6 +123,11 @@ private:
         services::companion::LiveProfileOutcome outcome;
     };
 
+    struct MarshaledLiveStdContext {
+        CompanionController* self = nullptr;
+        services::companion::LiveSummaryOutcome outcome;
+    };
+
     struct DeferredRefresh {
         CompanionController* self = nullptr;
     };
@@ -173,7 +178,21 @@ private:
     // HOME pointer note (mirror-gated). Pending derives from store state.
     bool live_summary_inflight_ = false;
     void maybe_start_live_summary();
-    void queue_live_pointer_note(long long through_epoch);
+    // Mode-switch bridges (owner design 2026-12-27): Live->Standard lazy
+    // pointer prefix attached to the next Standard submit (never sent if
+    // the user flips back first); Standard->Live context seed at epoch
+    // start (verbatim tail if small, cached summary if large).
+    bool live_pointer_pending_ = false;
+    bool live_prep_pending_wake_ = false;
+    bool live_prep_from_wake_ = false;
+    bool live_prep_blocked_ = false;
+    bool live_prep_forced_ = false;
+    guint live_prep_timeout_source_ = 0;
+    bool live_std_context_inflight_ = false;
+    [[nodiscard]] std::string build_pending_live_pointer_prefix();
+    void maybe_start_live_standard_context();
+    void maybe_release_live_prep();
+    static gboolean on_live_prep_timeout(gpointer data);
     void handle_live_summary_done(services::companion::LiveSummaryOutcome outcome);
     void marshal_live_summary(services::companion::LiveSummaryOutcome outcome);
     static gboolean on_marshaled_live_summary(gpointer data);
@@ -209,6 +228,8 @@ private:
     void handle_live_profile_done(services::companion::LiveProfileOutcome outcome);
     void marshal_live_profile(services::companion::LiveProfileOutcome outcome);
     static gboolean on_marshaled_live_profile(gpointer data);
+    void marshal_live_std_context(services::companion::LiveSummaryOutcome outcome);
+    static gboolean on_marshaled_live_std_context(gpointer data);
     static void on_live_profile_refresh_clicked(GtkButton* /*button*/, gpointer data);
     void handle_bridge_event(services::companion::BridgeEvent&& event);
     static gboolean on_marshaled_bridge_event(gpointer data);

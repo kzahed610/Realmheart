@@ -123,17 +123,40 @@ void test_cap_and_pointer() {
         rec(3, "e3-t2", LiveRole::Delegation, "ask the time in Tokyo"),
         rec(3, "e3-t3", LiveRole::Result, "3:19 PM JST"),
     };
-    const std::string note = build_live_pointer_note(summary, "local-live-123",
-                                                     "/state/live", records);
-    require(live_estimate_tokens(note) <= 800, "pointer note within 800 tokens");
-    require(note.find("local-live-123") != std::string::npos, "pointer carries session id");
-    require(note.find("/state/live/transcript.jsonl") != std::string::npos,
-            "pointer carries transcript path");
-    require(note.find("/state/live/summary.txt") != std::string::npos,
-            "pointer carries summary path");
-    require(note.find("ask the time in Tokyo") != std::string::npos,
-            "pointer carries delegation ledger");
-    require(note.find("Epoch: 3") != std::string::npos, "pointer carries epoch");
+    const std::string prefix = build_live_switch_prefix(&summary, 3, "local-live-123",
+                                                        "/state/live", records);
+    require(live_estimate_tokens(prefix) <= 900, "switch prefix within 900 tokens");
+    require(prefix.find("local-live-123") != std::string::npos, "prefix carries session id");
+    require(prefix.find("/state/live/transcript.jsonl") != std::string::npos,
+            "prefix carries transcript path");
+    require(prefix.find("ask the time in Tokyo") != std::string::npos,
+            "prefix carries delegation ledger");
+    require(prefix.find("Live summary excerpt") != std::string::npos, "prefix has excerpt");
+
+    const std::string bare = build_live_switch_prefix(nullptr, 4, "", "/state/live", records);
+    require(bare.find("summary.txt") != std::string::npos, "bare prefix still points at store");
+    require(bare.find("excerpt") == std::string::npos, "bare prefix has no excerpt section");
+}
+
+void test_standard_context_helpers() {
+    const std::string dir = "/tmp/realmheart-live-stdctx-test-" +
+                            std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const std::string transcript = "User: hello\nAssistant: hi there\nUser: more talk\n";
+    require(!live_standard_context_current(dir, transcript), "no cache: not current");
+    std::filesystem::create_directories(dir);
+    { std::ofstream(dir + "/standard-context.txt") << "cached summary"; }
+    { std::ofstream(dir + "/standard-context-meta.json")
+      << "{\"hash\":\"" << live_standard_context_hash(transcript) << "\",\"size\":" << transcript.size() << "}"; }
+    require(live_standard_context_current(dir, transcript), "matching hash+size: current");
+    require(!live_standard_context_current(dir, transcript + "extra"),
+            "changed transcript: not current");
+    const std::string prompt = build_live_standard_context_prompt(transcript);
+    require(prompt.find("DATA") != std::string::npos, "std prompt frames data");
+    require(prompt.find("hello") != std::string::npos, "std prompt carries transcript");
+    require(prompt.size() <= 32000 + 1024, "std prompt respects input cap");
+    std::filesystem::remove_all(dir, ec);
 }
 
 // --- Fake gateway harness (adapted from LiveSessionControllerTests) ----------
@@ -499,6 +522,65 @@ void test_runner_roundtrip() {
     std::filesystem::remove_all(dir, ec);
 }
 
+void test_standard_context_runner_roundtrip() {
+    const std::string dir = "/tmp/realmheart-live-stdctx-run-" +
+                            std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "gateway socketpair");
+    FakeGateway gateway(fds[1]);
+    gateway.start();
+    const int client_fd = fds[0];
+
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.rpc_timeout_ms = 5000;
+    config.attach_timeout_ms = 5000;
+    config.transport_factory = [client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(client_fd));
+    };
+
+    const std::string transcript = "User: hello there\nAssistant: hi!\n";
+    std::mutex mutex;
+    LiveSummaryOutcome outcome;
+    bool done = false;
+    run_live_standard_context_async(dir, transcript, config, [&](LiveSummaryOutcome o) {
+        std::lock_guard<std::mutex> lock(mutex);
+        outcome = std::move(o);
+        done = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (done) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        require(done && outcome.ok, "std context runner ok: " + outcome.detail);
+    }
+    require(live_standard_context_current(dir, transcript),
+            "std context cache current after run");
+    std::ifstream in(dir + "/standard-context.txt");
+    require(in.good(), "std context file written");
+    bool pin_left = false;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().filename().string().starts_with("standard-context-pin-")) {
+            pin_left = true;
+        }
+    }
+    require(!pin_left, "std context pin removed");
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -507,7 +589,9 @@ int main() {
     test_prompt_builder();
     test_prompt_cap();
     test_cap_and_pointer();
+    test_standard_context_helpers();
     test_runner_roundtrip();
+    test_standard_context_runner_roundtrip();
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

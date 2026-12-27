@@ -39,13 +39,27 @@ namespace realmheart::services::companion {
 [[nodiscard]] std::string cap_live_summary_text(const std::string& text,
                                                 std::size_t max_tokens = 2000);
 
-// HOME pointer note (mirror bridge, <=800 tokens): summary excerpt +
-// LIVE session id + store paths + delegation ledger lines. One hidden
-// HOME turn per summarized epoch range; HOME retrieves detail itself.
-[[nodiscard]] std::string build_live_pointer_note(
-    const LiveSummary& summary, const std::string& live_session_id,
+// Mode-switch bridge, Live -> Standard (owner design 2026-12-27): built at
+// SEND time and attached lazily to the next Standard submit as model-side
+// prefix text (no extra agent turn; if the user flips back to Live first,
+// nothing is ever sent). Summary excerpt (when available) + LIVE session id
+// + store paths + delegation ledger, <=900 tokens estimated. Passing
+// summary=nullptr yields a paths-only prefix (summary still generating).
+[[nodiscard]] std::string build_live_switch_prefix(
+    const LiveSummary* summary, long long latest_epoch, const std::string& live_session_id,
     const std::filesystem::path& store_dir,
-    const std::vector<LiveRecord>& records_through_summary);
+    const std::vector<LiveRecord>& ledger_records);
+
+// Standard -> Live context (owner design 2026-12-27): the widget's
+// displayed Standard transcript text is summarized (<=1500 tokens) by a
+// throwaway session and cached beside the live store, keyed by a hash of
+// the transcript snapshot. Small transcripts skip summarization entirely
+// (verbatim tail injected by the caller).
+[[nodiscard]] std::string live_standard_context_hash(const std::string& transcript_text);
+[[nodiscard]] bool live_standard_context_current(const std::filesystem::path& store_dir,
+                                                 const std::string& transcript_text);
+[[nodiscard]] std::string build_live_standard_context_prompt(
+    const std::string& transcript_text, std::size_t max_input_chars = 32000);
 
 struct LiveSummaryOutcome {
     bool ok = false;
@@ -67,5 +81,13 @@ public:
     static void run_async(std::filesystem::path store_dir, BridgeConfig bridge_base,
                           DoneCallback callback);
 };
+
+// Standard-context distillation job (same throwaway pattern as the summary
+// job): summarizes the Standard transcript text, writes the cache files
+// (standard-context.txt + standard-context-meta.json) into the live store
+// dir. Callback fires on the job thread.
+void run_live_standard_context_async(std::filesystem::path store_dir, std::string transcript_text,
+                                     BridgeConfig bridge_base,
+                                     std::function<void(LiveSummaryOutcome)> callback);
 
 } // namespace realmheart::services::companion

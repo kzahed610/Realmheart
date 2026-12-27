@@ -32,6 +32,9 @@ summary-meta.json
 profile-meta.json
 session-pin*.json
 *-session-pin-*.json
+standard-context.txt
+standard-context-meta.json
+standard-context-pin-*.json
 
 # CTest transient output
 /Testing/
