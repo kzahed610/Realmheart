@@ -185,6 +185,27 @@ products. Use Standard mode for anything private. Live history can be
 viewed, pruned, or cleared at any time in Settings; the generated profile
 is kept when history is cleared.
 
+**Routing tip (laptop users):** the best-sounding setup is a close-talk
+microphone paired with a *separate* speaker — e.g. a Bluetooth headset's
+mic with the laptop's built-in speakers. Your voice stays loud and close
+while playback stays far from the mic, so echo largely disappears
+acoustically (built-in echo cancellation and gating help further).
+Bluetooth headsets used for both mic and playback fall back to 8 kHz
+hands-free audio, which sounds like an old phone call. To pin devices
+per user (find names with `pactl list sources short` /
+`pactl list sinks short`):
+
+```bash
+systemctl --user set-environment \
+  REALMHEART_VOICE_SOURCE=<headset source> \
+  REALMHEART_LIVE_SINK=<laptop speaker sink>
+systemctl --user restart realmheart.service
+# Undo: systemctl --user unset-environment REALMHEART_VOICE_SOURCE REALMHEART_LIVE_SINK
+```
+
+With no overrides, Live follows your system default input/output devices
+(headphones when connected, built-in otherwise).
+
 ## Developer build
 
 ```bash
