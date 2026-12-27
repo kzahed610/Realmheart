@@ -117,7 +117,7 @@ void test_cap_and_pointer() {
     summary.epoch = 3;
     summary.first_turn_id = "e3-t1";
     summary.last_turn_id = "e3-t9";
-    summary.text = long_text + "FINALMARKER sentence.";
+    summary.text = "FINALMARKER opener. " + long_text;
     const std::vector<LiveRecord> records = {
         rec(3, "e3-t1", LiveRole::User, "time in Tokyo?"),
         rec(3, "e3-t2", LiveRole::Delegation, "ask the time in Tokyo"),
@@ -141,7 +141,8 @@ void test_cap_and_pointer() {
     require(bare.find("summary.txt") != std::string::npos, "bare prefix still points at store");
     require(bare.find("unique-tail-marker") != std::string::npos,
             "bare prefix falls back to transcript tail");
-    require(bare.find("Live summary:") == std::string::npos, "bare prefix has no summary section");
+    require(bare.find("Live transcript (tail") != std::string::npos,
+            "bare prefix uses transcript tail section");
 }
 
 void test_standard_context_helpers() {
@@ -528,6 +529,74 @@ void test_runner_roundtrip() {
     std::filesystem::remove_all(dir, ec);
 }
 
+void test_summary_barrier_roundtrip() {
+    const std::string dir = "/tmp/realmheart-live-barrier-test-" +
+                            std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    LiveMemoryStore store(dir);
+    std::string error;
+    require(store.append_transcript(rec(5, "e5-t1", LiveRole::User, "PRE-BARRIER-SECRET"), error),
+            "seed pre-barrier record");
+    require(store.append_transcript(rec(6, "e6-t1", LiveRole::User, "post barrier question"),
+                                    error),
+            "seed post-barrier record");
+    { std::ofstream(dir + "/fresh-barrier.txt") << "5"; }
+
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "gateway socketpair");
+    FakeGateway gateway(fds[1]);
+    gateway.start();
+    const int client_fd = fds[0];
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.rpc_timeout_ms = 5000;
+    config.attach_timeout_ms = 5000;
+    config.transport_factory = [client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(client_fd));
+    };
+
+    std::mutex mutex;
+    LiveSummaryOutcome outcome;
+    bool done = false;
+    LiveSummaryJob::run_async(dir, config, [&](LiveSummaryOutcome o) {
+        std::lock_guard<std::mutex> lock(mutex);
+        outcome = std::move(o);
+        done = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (done) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        require(done && outcome.ok, "barrier summary ok: " + outcome.detail);
+        require(outcome.through_epoch == 6, "summary covers post-barrier epoch only");
+    }
+    bool leaked = false;
+    bool saw_post = false;
+    for (const auto& [method, params] : gateway.requests()) {
+        if (method != "prompt.submit") {
+            continue;
+        }
+        const JsonValue* text_field = params.find("text");
+        const std::string submitted =
+            text_field != nullptr ? text_field->as_string() : std::string{};
+        leaked = leaked || submitted.find("PRE-BARRIER-SECRET") != std::string::npos;
+        saw_post = saw_post || submitted.find("post barrier question") != std::string::npos;
+    }
+    require(!leaked, "pre-barrier record excluded from summary prompt");
+    require(saw_post, "post-barrier record included in summary prompt");
+    std::filesystem::remove_all(dir, ec);
+}
+
 void test_standard_context_runner_roundtrip() {
     const std::string dir = "/tmp/realmheart-live-stdctx-run-" +
                             std::to_string(static_cast<long long>(::getpid()));
@@ -597,6 +666,7 @@ int main() {
     test_cap_and_pointer();
     test_standard_context_helpers();
     test_runner_roundtrip();
+    test_summary_barrier_roundtrip();
     test_standard_context_runner_roundtrip();
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

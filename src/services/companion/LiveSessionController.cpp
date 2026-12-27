@@ -207,11 +207,63 @@ void LiveSessionController::rotate_bridge_session() {
     enqueue(std::move(command));
 }
 
-void LiveSessionController::note_proactive_context(std::string text) {
+void LiveSessionController::submit_hidden_alert(std::string text) {
     Command command;
-    command.kind = Command::Kind::ProactiveContext;
+    command.kind = Command::Kind::HiddenAlert;
     command.text = std::move(text);
     enqueue(std::move(command));
+}
+
+void LiveSessionController::flush_pending_alert() {
+    if (!pending_alert_text_.empty() && !delegation_.has_value()) {
+        std::string text = std::move(pending_alert_text_);
+        pending_alert_text_.clear();
+        submit_alert_now(text);
+    }
+}
+
+void LiveSessionController::submit_alert_now(const std::string& text) {
+    LiveControllerEvent out;
+    out.kind = LiveControllerEvent::Kind::ProactiveAlertReady;
+    out.request_text = text;
+    if (!live_active_ || bridge_ == nullptr) {
+        emit(std::move(out)); // empty text: widget falls back to HOME delivery
+        return;
+    }
+    std::string error;
+    if (!ensure_bridge(error)) {
+        emit(std::move(out));
+        return;
+    }
+    const std::string token = "live-alert-" + std::to_string(++alert_seq_);
+    active_alert_token_ = token;
+    active_alert_text_ = text;
+    std::string voice_context =
+        "[Live voice session: the user is speaking with a live voice model "
+        "that relays requests to you via ask_hermes. Reply concisely for "
+        "speech; use the companion panel tool for tables, graphs or long "
+        "structured output.]";
+    {
+        const std::size_t budget =
+            voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
+        const std::string tail = context_tail(budget);
+        if (!tail.empty()) {
+            voice_context += "\n" + tail;
+        }
+    }
+    const std::string prompt =
+        "[System — proactive alert. The user has NOT been told yet; reply "
+        "with a short message suitable to be spoken to the user by a voice "
+        "assistant (it will be paraphrased when spoken; keep it concise and "
+        "include key details/IDs for follow-ups).\nAlert: " +
+        text;
+    const auto outcome =
+        bridge_->submit_prompt(token, prompt, prompt, true, {}, "voice-live", voice_context);
+    if (!outcome.ok) {
+        active_alert_token_.clear();
+        active_alert_text_.clear();
+        emit(std::move(out));
+    }
 }
 
 void LiveSessionController::request_rotation() {
@@ -394,7 +446,9 @@ void LiveSessionController::handle_stop() {
     relay_open_ = false;
     rotation_pending_ = false;
     delegation_ack_pending_ = false;
-    pending_proactive_context_.clear();
+    pending_alert_text_.clear();
+    active_alert_token_.clear();
+    active_alert_text_.clear();
     pending_relay_.reset();
     seed_pending_.clear();
     recent_.clear();
@@ -529,12 +583,6 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
               "model that relays requests to you via ask_hermes. Reply "
               "concisely for speech; use the companion panel tool for "
               "tables, graphs or long structured output.]";
-    if (!pending_proactive_context_.empty()) {
-        voice_context += "\n[Proactive message delivered to the user earlier "
-                         "in this conversation: " +
-                         pending_proactive_context_ + "]";
-        pending_proactive_context_.clear();
-    }
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -636,6 +684,7 @@ void LiveSessionController::cancel_delegation_internal() {
         bridge_->cancel_prompt(finished.admission_id, ignored);
     }
     delegation_.reset();
+    flush_pending_alert();
     pending_relay_.reset();
     LiveControllerEvent event;
     event.kind = LiveControllerEvent::Kind::DelegationCancelled;
@@ -787,6 +836,17 @@ void LiveSessionController::on_gemini_event(const GeminiLiveEvent& event) {
 
 void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
     using Kind = BridgeEvent::Kind;
+    if (event.kind == Kind::ReplyCompleted && !active_alert_token_.empty() &&
+        event.core_token == active_alert_token_) {
+        LiveControllerEvent out;
+        out.kind = LiveControllerEvent::Kind::ProactiveAlertReady;
+        out.request_text = active_alert_text_;
+        out.text = event.status == "complete" ? event.text : "";
+        active_alert_token_.clear();
+        active_alert_text_.clear();
+        emit(std::move(out));
+        return;
+    }
     if (event.kind == Kind::ReplyCompleted && delegation_.has_value() &&
         event.core_token == delegation_->token) {
         if (delegation_->cancelled || delegation_->superseded) {
@@ -794,6 +854,7 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
         }
         const Delegation finished = *delegation_;
         delegation_.reset();
+        flush_pending_alert();
         if (event.status != "complete") {
             LiveControllerEvent out;
             out.kind = LiveControllerEvent::Kind::DelegationFailed;
@@ -875,8 +936,10 @@ void LiveSessionController::worker_loop() {
                     break;
                 case Command::Kind::Audio:
                     audio_out.push_back(std::move(command.audio));
-                    while (audio_out.size() > 500) {
-                        audio_out.pop_front(); // bounded: drop oldest, never block capture
+                    while (audio_out.size() > 3000) {
+                        // Bounded cap covers slow connects (~60s of speech);
+                        // drop-oldest beyond that, never block capture.
+                        audio_out.pop_front();
                     }
                     break;
                 case Command::Kind::TextTurn:
@@ -906,14 +969,13 @@ void LiveSessionController::worker_loop() {
                     cancel_delegation_internal();
                     bridge_rotate_pending_ = true;
                     break;
-                case Command::Kind::ProactiveContext: {
-                    // Full original text rides the next delegation (agent
-                    // context handles length; sanity cap only).
-                    if (!command.text.empty()) {
-                        pending_proactive_context_ = command.text.substr(0, 8000);
+                case Command::Kind::HiddenAlert:
+                    if (delegation_.has_value() && !delegation_->cancelled) {
+                        pending_alert_text_ = command.text; // flushed on settle
+                    } else {
+                        submit_alert_now(command.text);
                     }
                     break;
-                }
                 case Command::Kind::Shutdown:
                     stop = true;
                     break;
@@ -949,7 +1011,9 @@ void LiveSessionController::worker_loop() {
                 // server's VAD clip utterance heads ("ist" for "test",
                 // live test 2026-12-26).
                 std::string ignored;
-                int budget = 2;
+                // Adaptive catch-up: big backlogs (slow connect) drain 4x
+                // faster; steady-state realtime unaffected.
+                int budget = audio_out.size() > 250 ? 8 : 2;
                 while (!audio_out.empty() && budget-- > 0) {
                     gemini_->send_audio_pcm16(audio_out.front().data(),
                                               audio_out.front().size(), ignored);

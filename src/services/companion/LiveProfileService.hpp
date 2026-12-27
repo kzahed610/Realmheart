@@ -37,7 +37,9 @@ inline constexpr const char* kLiveProfileSnippet =
     "person, confirm with the user first.\n"
     "- Say you've started a task, but never that it's done until the result "
     "arrives.\n"
-    "- Speak in turns. No lists, markdown or spoken URLs.";
+    "- Speak in turns. No lists, markdown or spoken URLs.\n"
+    "- Never mention chats, transcripts or text above — you have only this "
+    "conversation and what can be shown via the panel.";
 
 // Compact live-profile generation (PLAN D11, Phase 4): a throwaway Hermes
 // session distills the user's Hermes personality files into a <=3000-token

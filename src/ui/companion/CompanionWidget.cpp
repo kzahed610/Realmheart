@@ -810,6 +810,10 @@ CompanionController::~CompanionController() {
         g_source_remove(live_render_timer_source_);
         live_render_timer_source_ = 0;
     }
+    if (live_connect_watch_source_ != 0) {
+        g_source_remove(live_connect_watch_source_);
+        live_connect_watch_source_ = 0;
+    }
     if (live_idle_watch_source_ != 0) {
         g_source_remove(live_idle_watch_source_);
         live_idle_watch_source_ = 0;
@@ -5111,6 +5115,7 @@ void CompanionController::ensure_live_controller() {
     // END high/400ms (snappy turn ends); the widget talk-over gate
     // guards overlap during replies, replacing patient's 900ms lag.
     config.gemini.turn_detection = "gated";
+    config.gemini.handshake_timeout_ms = 8000; // fail slow connects sooner, retry by re-wake
     config.gemini.system_instruction = live_persona_text(profile);
     config.api_key = std::getenv("GEMINI_API_KEY") != nullptr
                          ? std::getenv("GEMINI_API_KEY")
@@ -5248,6 +5253,15 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
         std::error_code ec;
         std::filesystem::remove(store.summary_path(), ec);
         std::filesystem::remove(store.dir() / "summary-meta.json", ec);
+        // Fresh barrier: pre-rotation records must never be re-summarized
+        // into a later seed (new session = fresh context, profile only).
+        const std::filesystem::path barrier_path = store.dir() / "fresh-barrier.txt";
+        if (const int fd = ::open(barrier_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            fd >= 0) {
+            const std::string text = std::to_string(live_epoch_ - 1);
+            (void)::write(fd, text.data(), text.size());
+            ::close(fd);
+        }
     }
     live_prep_blocked_ = false;
     const std::optional<services::companion::LiveSummary> summary_opt =
@@ -5365,7 +5379,15 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     // buffered frames); say so instead of showing a dead "listening" (R03).
     // AFTER strip/reveal: captions route to the strip label only in strip
     // mode, so this must not precede set_voice_strip(true).
-    set_subtitle("Connecting\u2026");
+    set_subtitle(fresh ? "New session \u2014 connecting\u2026" : "Connecting\u2026");
+    live_started_received_ = false;
+    live_connect_speech_seen_ = false;
+    live_connect_above_ = 0;
+    if (live_connect_watch_source_ != 0) {
+        g_source_remove(live_connect_watch_source_);
+    }
+    live_connect_watch_source_ =
+        g_timeout_add(15000, &CompanionController::on_live_connect_timeout, this);
     g_message("companion live: epoch %lld start model=%s voice=%s mirror=%d",
               live_epoch_, voice_config().live_model.c_str(),
               voice_config().live_voice.c_str(), voice_config().live_mirror_to_home ? 1 : 0);
@@ -5403,6 +5425,7 @@ void CompanionController::stop_live_epoch() {
     live_delegation_active_ = false;
     refresh_strip_speaker();
     live_pointer_pending_ = true; // lazy prefix on next Standard send
+    requeue_live_alert_to_home();
     persist_live_usage();
     maybe_start_live_summary(); // epoch-end summary generation
 }
@@ -5569,12 +5592,18 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
     using Kind = services::companion::LiveControllerEvent::Kind;
     switch (event.kind) {
         case Kind::LiveStarted:
+            live_started_received_ = true;
+            if (live_connect_watch_source_ != 0) {
+                g_source_remove(live_connect_watch_source_);
+                live_connect_watch_source_ = 0;
+            }
             if (revealed_) {
                 set_subtitle("");
             }
             if (!live_proactive_pending_.empty() && live_controller_ != nullptr) {
-                live_controller_->send_text_turn(live_proactive_turn_text(live_proactive_pending_));
-                live_controller_->note_proactive_context(live_proactive_pending_);
+                live_controller_->submit_hidden_alert(live_proactive_pending_);
+                live_alert_via_live_ = true;
+                live_alert_text_ = live_proactive_pending_;
                 live_proactive_pending_.clear();
                 live_last_user_ts_us_ = g_get_monotonic_time();
             }
@@ -5582,7 +5611,9 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             // one-shot env text injected exactly like a proactive delivery.
             if (const char* test_text = std::getenv("REALMHEART_LIVE_TEST_PROACTIVE");
                 test_text != nullptr && test_text[0] != '\0' && live_controller_ != nullptr) {
-                live_controller_->send_text_turn(live_proactive_turn_text(test_text));
+                live_controller_->submit_hidden_alert(test_text);
+                live_alert_via_live_ = true;
+                live_alert_text_ = test_text;
                 ::unsetenv("REALMHEART_LIVE_TEST_PROACTIVE");
                 live_proactive_pending_.clear();
             }
@@ -5610,6 +5641,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 set_subtitle("Live quota reached \u2014 Standard voice on next wake");
             }
             live_pointer_pending_ = true;
+            requeue_live_alert_to_home();
             persist_live_usage();
             maybe_start_live_summary();
             break;
@@ -5627,6 +5659,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             if (!live_active_) {
                 break;
             }
+            touch_activity_stamp();
             live_last_user_ts_us_ = g_get_monotonic_time();
             live_initiated_proactive_ = false; // user engaged: normal epoch rules
             live_utterance_ += event.text;
@@ -5654,6 +5687,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             if (!live_active_) {
                 break;
             }
+            touch_activity_stamp();
             if (!live_utterance_.empty()) {
                 live_finalize_user_utterance();
                 if (!live_active_) {
@@ -5776,6 +5810,25 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             active_tool_.clear();
             refresh_transient_status();
             break;
+        case Kind::ProactiveAlertReady: {
+            const bool via_live = live_alert_via_live_;
+            live_alert_via_live_ = false;
+            live_alert_text_.clear();
+            if (!via_live) {
+                break; // already requeued to HOME at epoch end; ignore late reply
+            }
+            if (!event.text.empty() && live_active_ && live_controller_ != nullptr) {
+                touch_activity_stamp();
+                live_controller_->send_text_turn(live_proactive_turn_text(event.text));
+            } else if (!event.request_text.empty()) {
+                // Epoch ended or agent failed: deliver original alert via HOME.
+                if (pending_hidden_.size() < 16) {
+                    pending_hidden_.emplace_back(event.request_text, false);
+                    pump_hidden_queue();
+                }
+            }
+            break;
+        }
         case Kind::Error:
             g_warning("companion live: %s", event.text.c_str());
             if (revealed_) {
@@ -6230,6 +6283,43 @@ gboolean CompanionController::on_live_render_tick(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+void CompanionController::touch_activity_stamp() {
+    const gint64 now_us = g_get_monotonic_time();
+    if (now_us - live_last_stamp_us_ < 5LL * 1000000LL) {
+        return;
+    }
+    live_last_stamp_us_ = now_us;
+    const char* cfg = g_get_user_config_dir();
+    if (cfg == nullptr) {
+        return;
+    }
+    const std::string dir = std::string(cfg) + "/realmheart/proactivity/state";
+    g_mkdir_with_parents(dir.c_str(), 0755);
+    const std::string path = dir + "/activity-stamp.json";
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    const std::string body =
+        "{\"ts\": " + std::to_string(static_cast<long long>(now_us / 1000000)) + "}\n";
+    (void)::write(fd, body.data(), body.size());
+    ::close(fd);
+}
+
+void CompanionController::requeue_live_alert_to_home() {
+    if (!live_alert_via_live_) {
+        return;
+    }
+    live_alert_via_live_ = false;
+    if (!live_alert_text_.empty()) {
+        if (pending_hidden_.size() < 16) {
+            pending_hidden_.emplace_back(live_alert_text_, false);
+            pump_hidden_queue();
+        }
+        live_alert_text_.clear();
+    }
+}
+
 bool CompanionController::live_deliver_proactive_speech(const std::string& text) {
     if (text.empty()) {
         return false;
@@ -6238,8 +6328,11 @@ bool CompanionController::live_deliver_proactive_speech(const std::string& text)
         if (live_controller_ == nullptr) {
             return false;
         }
-        live_controller_->send_text_turn(live_proactive_turn_text(text));
-        live_controller_->note_proactive_context(text); // lazy: rides next delegation
+        // Eager hidden turn in the LIVE session: the LIVE agent phrases
+        // the alert (reply arrives as ProactiveAlertReady -> injected).
+        live_controller_->submit_hidden_alert(text);
+        live_alert_via_live_ = true;
+        live_alert_text_ = text;
         return true;
     }
     if (voice_config().live_mode != services::companion::LiveVoiceMode::Live ||
@@ -6277,6 +6370,17 @@ gboolean CompanionController::on_live_idle_watch(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
+}
+
+gboolean CompanionController::on_live_connect_timeout(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    self->live_connect_watch_source_ = 0;
+    if (self->live_active_ && !self->live_started_received_ && self->revealed_) {
+        // Slow mint/handshake (>15s): say so instead of silent dead air
+        // (owner-hit: 47s rotation connect with speech dropped into queue).
+        self->set_subtitle("Still connecting\u2026 (network slow)");
+    }
+    return G_SOURCE_REMOVE;
 }
 
 void CompanionController::live_gate_reset_ring() {
@@ -6904,6 +7008,23 @@ void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_
                     }
                     const double rms =
                         !frame.empty() ? std::sqrt(sum_sq / static_cast<double>(frame.size())) : 0.0;
+                    if (!live_started_received_ && !live_connect_speech_seen_) {
+                        // Speech arriving during connect: it's queued in the
+                        // controller and sent after setupComplete — say so.
+                        // Sustained-loud criterion only: single-frame level
+                        // false-fired on previous-utterance tails and BT
+                        // activation transients (owner-hit).
+                        if (raw_rms > 2500.0) {
+                            if (++live_connect_above_ >= 5) {
+                                live_connect_speech_seen_ = true;
+                                if (revealed_) {
+                                    set_subtitle("Heard you \u2014 queued, sending when ready");
+                                }
+                            }
+                        } else {
+                            live_connect_above_ = 0;
+                        }
+                    }
                     if (!live_speaking_) {
                         // Calibrate from QUIET frames only (Hermes pattern):
                         // learning from user speech raised the floor to

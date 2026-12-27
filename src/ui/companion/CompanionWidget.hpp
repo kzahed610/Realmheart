@@ -195,6 +195,11 @@ private:
     bool live_prep_pending_wake_ = false;
     bool live_prep_from_wake_ = false;
     bool live_prep_blocked_ = false;
+    bool live_started_received_ = false;
+    bool live_connect_speech_seen_ = false;
+    int live_connect_above_ = 0;
+    guint live_connect_watch_source_ = 0;
+    static gboolean on_live_connect_timeout(gpointer data);
     bool live_prep_forced_ = false;
     guint live_prep_timeout_source_ = 0;
     bool live_std_context_inflight_ = false;
@@ -207,6 +212,17 @@ private:
     gint64 live_last_user_ts_us_ = 0;
     guint live_idle_watch_source_ = 0;
     bool live_deliver_proactive_speech(const std::string& text);
+    // In-flight hidden alert submitted to the LIVE bridge (owner design:
+    // session agent phrases it, reply injected). Requeued to HOME queue
+    // if the epoch ends before the reply lands.
+    bool live_alert_via_live_ = false;
+    std::string live_alert_text_;
+    void requeue_live_alert_to_home();
+    // Heartbeat activity stamp (throttled 5s): live turns must count as
+    // agent activity or the idle heartbeat checker fires mid-conversation
+    // (plugin stamps Hermes turns; live small talk never reaches Hermes).
+    gint64 live_last_stamp_us_ = 0;
+    void touch_activity_stamp();
     static gboolean on_live_idle_watch(gpointer data);
     void maybe_start_live_standard_context();
     void maybe_release_live_prep();

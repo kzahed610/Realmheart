@@ -462,7 +462,6 @@ void test_controller_delegation_roundtrip() {
     controller.start_epoch({LiveSeedTurn{true, "earlier context"}});
     require(wait_for(LiveControllerEvent::Kind::LiveStarted), "controller emits LiveStarted");
 
-    controller.note_proactive_context("PROACTIVE-CONTEXT-MARKER build 4821 failed");
     controller.send_audio(std::vector<std::uint8_t>(3200, 0x10));
     require(wait_for(LiveControllerEvent::Kind::DelegationStarted, "check the doctor"),
             "delegation started from gemini tool call");
@@ -479,8 +478,6 @@ void test_controller_delegation_roundtrip() {
                        context != nullptr &&
                        context->as_string().find("check the doctor") != std::string::npos &&
                        context->as_string().find("Live voice session") != std::string::npos &&
-                       context->as_string().find("PROACTIVE-CONTEXT-MARKER") !=
-                           std::string::npos &&
                        context->as_string().find("paraphrased") != std::string::npos;
     }
     require(submit_shape, "gateway submit carries surface + voice_context");
@@ -547,6 +544,28 @@ void test_controller_delegation_roundtrip() {
         }
     }
     require(creates >= 2 && saw_successor, "gateway saw LIVE successor session.create");
+
+    // Hidden alert: LIVE agent phrases it, reply arrives as an event.
+    const int alerts_before = count_kind(LiveControllerEvent::Kind::ProactiveAlertReady);
+    controller.submit_hidden_alert("ALERT-TEXT check the server");
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (count_kind(LiveControllerEvent::Kind::ProactiveAlertReady) <= alerts_before &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    require(count_kind(LiveControllerEvent::Kind::ProactiveAlertReady) > alerts_before,
+            "hidden alert ready event fires");
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        const auto it = std::find_if(events.rbegin(), events.rend(), [](const LiveControllerEvent& e) {
+            return e.kind == LiveControllerEvent::Kind::ProactiveAlertReady;
+        });
+        require(it != events.rend() && it->text.find("doctor is clean") != std::string::npos &&
+                    it->request_text.find("ALERT-TEXT") != std::string::npos,
+                "alert reply carries agent text + original alert");
+    }
 
     controller.stop_epoch();
     require(wait_for(LiveControllerEvent::Kind::LiveEnded), "stop emits LiveEnded");

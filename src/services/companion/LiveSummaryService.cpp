@@ -390,8 +390,22 @@ void LiveSummaryJob::run_async(std::filesystem::path store_dir, BridgeConfig bri
             return;
         }
         const std::optional<LiveSummary> existing = store.read_summary(error);
-        const std::vector<LiveRecord> pending =
+        std::vector<LiveRecord> pending =
             live_summary_pending_records(records, existing.has_value() ? &*existing : nullptr);
+        {
+            // Fresh-rotation barrier (owner design 2026-12-27): records at
+            // or before the barrier epoch are pre-rotation history and must
+            // NEVER be summarized into a post-rotation seed. Without this,
+            // deleting the summary at fresh start makes ALL records pending
+            // again and the old context resurrects one epoch later.
+            std::ifstream barrier_in(store_dir / "fresh-barrier.txt");
+            long long barrier_epoch = 0;
+            if (barrier_in && (barrier_in >> barrier_epoch)) {
+                std::erase_if(pending, [barrier_epoch](const LiveRecord& record) {
+                    return record.epoch <= barrier_epoch;
+                });
+            }
+        }
         if (pending.empty()) {
             outcome.nothing_pending = true;
             finish(true, "nothing pending");

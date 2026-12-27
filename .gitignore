@@ -35,6 +35,7 @@ session-pin*.json
 standard-context.txt
 standard-context-meta.json
 standard-context-pin-*.json
+fresh-barrier.txt
 
 # CTest transient output
 /Testing/
