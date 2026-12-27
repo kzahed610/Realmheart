@@ -8323,6 +8323,18 @@ void CompanionController::build_settings_page() {
                              G_CALLBACK(on_live_transcript_clear_clicked), this);
             gtk_box_append(GTK_BOX(transcript_row), clear_btn);
             gtk_box_append(GTK_BOX(card), transcript_row);
+
+            auto* disclosure = gtk_label_new(
+                "Live mode streams microphone audio, transcripts and your "
+                "generated profile to Google's Gemini Live API. On Google's "
+                "free tier, API inputs may be used to improve Google "
+                "products — use Standard mode for anything private. Live is "
+                "off by default.");
+            gtk_label_set_xalign(GTK_LABEL(disclosure), 0.0f);
+            gtk_label_set_wrap(GTK_LABEL(disclosure), TRUE);
+            gtk_widget_set_hexpand(disclosure, TRUE);
+            gtk_widget_add_css_class(disclosure, "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(card), disclosure);
         }
 
         // Wake editor (hidden until the phrase pill is clicked):

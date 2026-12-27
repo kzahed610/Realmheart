@@ -98,6 +98,7 @@ fresh session proves it. Recovery, uninstall previews, and the built-in
 | **Wallpaper engine** | Native Wayland/EGL renderer: per-output wallpapers, connector-based persistence, hotplug handling, output-aware cropping, smooth transitions. Changing wallpaper regenerates theme colors. |
 | **Wallpaper switcher** | Carousel overlay to cycle and preview wallpapers; applies to the monitor it was opened on. |
 | **Notifications** | D-Bus server with transient toasts, unread state, and persistent history. |
+| **Companion voice (optional)** | Opt-in voice assistant (off by default): wake word → local STT → your Hermes agent → local TTS, or an opt-in Gemini Live speech-to-speech mode. See [Companion voice](#companion-voice-optional). |
 | **Utilities** | Screenshots, region capture, screen recording, brightness/volume OSDs. |
 | **Hyprland FX plugin** | Required compositor-side rendering for transitions and the lock/power presentation. |
 
@@ -157,6 +158,32 @@ The FX plugin also needs Hyprland's development files via `pkg-config`
 | GTK / GLib | GTK 4.12+ (developed on 4.24), GLib 2.90 |
 | gtk4-layer-shell | 1.3 |
 | Matugen | 4.x (wallpaper-driven theme generation) |
+
+## Companion voice (optional)
+
+Realmheart ships an opt-in voice companion (Companion → Settings → Voice;
+off by default, microphone consent is explicit). It talks to a locally
+installed [Hermes Agent](https://github.com/NousResearch/hermes-agent) —
+without Hermes there is no agent behind it. Two modes, switchable in
+Settings; the wake word fires whichever is selected:
+
+- **Standard (default):** wake word → on-device speech-to-text (Parakeet) →
+  Hermes → on-device text-to-speech (Pocket TTS). Runs fully locally apart
+  from whatever your agent itself does.
+- **Live (opt-in):** real-time speech-to-speech via Google's Gemini Live API
+  (`gemini-4-live` by default). Realmheart owns the microphone, playback,
+  transcript memory, epoch summaries, and a compact profile distilled from
+  your Hermes personality files; Hermes remains the only backend and is
+  reached by tool delegation. Requires `GEMINI_API_KEY` in
+  `~/.local/state/realmheart/companion/.env` (create that file yourself;
+  never commit it).
+
+**Disclosure for Live mode:** microphone audio, live transcripts, the
+epoch summary, and the generated profile are sent to Google's Gemini Live
+API. On Google's free tier, API inputs may be used to improve Google's
+products. Use Standard mode for anything private. Live history can be
+viewed, pruned, or cleared at any time in Settings; the generated profile
+is kept when history is cleared.
 
 ## Developer build
 
