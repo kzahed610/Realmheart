@@ -1,5 +1,7 @@
 #include "services/companion/VoiceCapture.hpp"
 
+#include "core/Command.hpp"
+
 #include <gio/gio.h>
 
 #include <array>
@@ -119,10 +121,25 @@ bool VoiceCapture::start(FrameCallback on_frame, ErrorCallback on_error) {
     // REALMHEART_VOICE_SOURCE overrides the capture device (diagnostic
     // hook: point at a virtual sink monitor to exercise the wake/STT
     // pipeline without a microphone). Unset = server default source.
+    // A pinned-but-GONE device (e.g. Bluetooth headset disconnected)
+    // makes parec stream pure silence forever — a deaf session with no
+    // error anywhere (owner-hit). Verify existence and fall back to the
+    // system default for this session when the pin is dead.
     const char* source_env = std::getenv("REALMHEART_VOICE_SOURCE");
-    const std::string device_arg =
-        std::string("--device=") +
-        (source_env != nullptr && source_env[0] != '\0' ? source_env : "@DEFAULT_SOURCE@");
+    std::string device =
+        source_env != nullptr && source_env[0] != '\0' ? source_env : "@DEFAULT_SOURCE@";
+    if (device != "@DEFAULT_SOURCE@") {
+        core::CommandOptions options;
+        options.deadline = std::chrono::milliseconds(2000);
+        const core::CommandResult check =
+            core::run_capture({"pactl", "get-source-info", device}, options);
+        if (!check.succeeded()) {
+            g_warning("voice capture: pinned source '%s' unavailable; using default source",
+                      device.c_str());
+            device = "@DEFAULT_SOURCE@";
+        }
+    }
+    const std::string device_arg = std::string("--device=") + device;
     GError* error = nullptr;
     GSubprocess* process = g_subprocess_new(
         static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
