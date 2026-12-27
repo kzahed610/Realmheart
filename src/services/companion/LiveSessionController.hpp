@@ -157,6 +157,10 @@ private:
     // checking sentence in its own voice. Cleared by any model speech.
     void flush_delegation_ack();
     std::string pending_proactive_context_;
+    // Live-frame primer refresh: full primer on first delegation of each
+    // bound LIVE session and every 10th after; short frame line otherwise.
+    std::string live_frame_session_id_;
+    int delegations_since_primer_ = 999;
     bool delegation_ack_pending_ = false;
     std::chrono::steady_clock::time_point delegation_ack_deadline_{};
     void append_context(bool from_user, const std::string& fragment);

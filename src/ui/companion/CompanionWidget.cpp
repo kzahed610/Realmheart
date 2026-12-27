@@ -653,6 +653,12 @@ void load_companion_env() {
 // relay) plus the compact user profile as labelled background data. The
 // profile is regenerated from Hermes personality files (Phase 4); until
 // then the persona alone still speaks naturally.
+[[nodiscard]] std::string live_proactive_turn_text(const std::string& text) {
+    return "[Proactive message from the system \u2014 relay this to the user "
+           "in your own words, then continue the conversation naturally] " +
+           text;
+}
+
 [[nodiscard]] std::string live_persona_text(const std::string& profile_text) {
     // Owner restructure (2026-12-26): snippet first, delegation mechanics
     // after it; pacing/control-command/one-voice sections removed (local
@@ -4142,24 +4148,7 @@ void CompanionController::pump_hidden_queue() {
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
         outstanding_tokens_[token] =
             OutstandingInfo{now + 120LL * 1000000LL, true, text, requeued};
-        std::string submit_text = text;
-        if (!panel_primer_sent_) {
-            // One-time-per-boot primer piggybacked on the first hidden turn
-            // (zero extra agent turns): teach the main agent to prefer the
-            // companion panel for tables/graphs/long structured output.
-            panel_primer_sent_ = true;
-            submit_text =
-                "[System note from Realmheart: you have companion panel tools "
-                "(show_panel and related). For tables, graphs, lists, or long "
-                "structured output, prefer showing it via the panel tool over "
-                "long text — especially while the user is in Live voice mode, "
-                "where a voice model paraphrases your reply for speech and "
-                "the panel carries the detail. Keep spoken/text replies "
-                "concise.]\n\n" +
-                text;
-        }
-        enqueue_bridge_command(
-            BridgeCommand{BridgeCommand::Kind::Submit, token, submit_text, "", true});
+        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, "", true});
     }
 }
 
@@ -5577,7 +5566,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 set_subtitle("");
             }
             if (!live_proactive_pending_.empty() && live_controller_ != nullptr) {
-                live_controller_->send_text_turn("[Proactive] " + live_proactive_pending_);
+                live_controller_->send_text_turn(live_proactive_turn_text(live_proactive_pending_));
                 live_controller_->note_proactive_context(live_proactive_pending_);
                 live_proactive_pending_.clear();
                 live_last_user_ts_us_ = g_get_monotonic_time();
@@ -5586,7 +5575,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             // one-shot env text injected exactly like a proactive delivery.
             if (const char* test_text = std::getenv("REALMHEART_LIVE_TEST_PROACTIVE");
                 test_text != nullptr && test_text[0] != '\0' && live_controller_ != nullptr) {
-                live_controller_->send_text_turn(std::string("[Proactive] ") + test_text);
+                live_controller_->send_text_turn(live_proactive_turn_text(test_text));
                 ::unsetenv("REALMHEART_LIVE_TEST_PROACTIVE");
                 live_proactive_pending_.clear();
             }
@@ -5884,8 +5873,31 @@ std::string CompanionController::build_pending_live_pointer_prefix() {
             covered.push_back(record);
         }
     }
+    // No summary yet: paste the verbatim conversation tail instead
+    // (owner design 2026-12-27 — summary normally carries the context).
+    std::string transcript_tail;
+    if (!summary.has_value()) {
+        std::string all;
+        for (const LiveRecord& record : records) {
+            if (record.role == LiveRole::User) {
+                all += "USER: " + record.text + "\n";
+            } else if (record.role == LiveRole::Assistant) {
+                all += "LUMEN" + std::string(record.interrupted ? " [interrupted]" : "") +
+                       ": " + record.text + "\n";
+            }
+        }
+        if (all.size() > 12000) {
+            transcript_tail = all.substr(all.size() - 12000);
+            if (const std::size_t nl = transcript_tail.find('\n');
+                nl != std::string::npos && nl < 200) {
+                transcript_tail = transcript_tail.substr(nl + 1);
+            }
+        } else {
+            transcript_tail = std::move(all);
+        }
+    }
     return build_live_switch_prefix(summary.has_value() ? &*summary : nullptr, latest_epoch,
-                                    live_session_id, store.dir(), covered);
+                                    live_session_id, store.dir(), covered, transcript_tail);
 }
 
 void CompanionController::maybe_start_live_standard_context() {
@@ -6206,7 +6218,7 @@ bool CompanionController::live_deliver_proactive_speech(const std::string& text)
         if (live_controller_ == nullptr) {
             return false;
         }
-        live_controller_->send_text_turn("[Proactive] " + text);
+        live_controller_->send_text_turn(live_proactive_turn_text(text));
         live_controller_->note_proactive_context(text); // lazy: rides next delegation
         return true;
     }

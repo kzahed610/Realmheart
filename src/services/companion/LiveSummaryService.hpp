@@ -48,7 +48,8 @@ namespace realmheart::services::companion {
 [[nodiscard]] std::string build_live_switch_prefix(
     const LiveSummary* summary, long long latest_epoch, const std::string& live_session_id,
     const std::filesystem::path& store_dir,
-    const std::vector<LiveRecord>& ledger_records);
+    const std::vector<LiveRecord>& ledger_records,
+    const std::string& transcript_tail = {});
 
 // Standard -> Live context (owner design 2026-12-27): the widget's
 // displayed Standard transcript text is summarized (<=1500 tokens) by a

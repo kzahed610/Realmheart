@@ -117,7 +117,7 @@ void test_cap_and_pointer() {
     summary.epoch = 3;
     summary.first_turn_id = "e3-t1";
     summary.last_turn_id = "e3-t9";
-    summary.text = long_text;
+    summary.text = long_text + "FINALMARKER sentence.";
     const std::vector<LiveRecord> records = {
         rec(3, "e3-t1", LiveRole::User, "time in Tokyo?"),
         rec(3, "e3-t2", LiveRole::Delegation, "ask the time in Tokyo"),
@@ -125,18 +125,23 @@ void test_cap_and_pointer() {
     };
     const std::string prefix = build_live_switch_prefix(&summary, 3, "local-live-123",
                                                         "/state/live", records);
-    require(live_estimate_tokens(prefix) <= 900, "switch prefix within 900 tokens");
+    require(live_estimate_tokens(prefix) <= 2600, "switch prefix within budget");
+    require(prefix.find("FINALMARKER") != std::string::npos,
+            "switch prefix pastes full summary (not excerpt)");
     require(prefix.find("local-live-123") != std::string::npos, "prefix carries session id");
     require(prefix.find("/state/live/transcript.jsonl") != std::string::npos,
             "prefix carries transcript path");
     require(prefix.find("ask the time in Tokyo") != std::string::npos,
             "prefix carries delegation ledger");
-    require(prefix.find("Live summary excerpt") != std::string::npos, "prefix has excerpt");
+    require(prefix.find("Live summary:") != std::string::npos, "prefix has full summary");
     require(prefix.find("panel tool") != std::string::npos, "prefix carries panel primer line");
 
-    const std::string bare = build_live_switch_prefix(nullptr, 4, "", "/state/live", records);
+    const std::string bare = build_live_switch_prefix(nullptr, 4, "", "/state/live", records,
+                                                      "USER: unique-tail-marker\n");
     require(bare.find("summary.txt") != std::string::npos, "bare prefix still points at store");
-    require(bare.find("excerpt") == std::string::npos, "bare prefix has no excerpt section");
+    require(bare.find("unique-tail-marker") != std::string::npos,
+            "bare prefix falls back to transcript tail");
+    require(bare.find("Live summary:") == std::string::npos, "bare prefix has no summary section");
 }
 
 void test_standard_context_helpers() {

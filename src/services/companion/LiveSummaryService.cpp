@@ -163,7 +163,8 @@ std::string cap_live_summary_text(const std::string& text, std::size_t max_token
 std::string build_live_switch_prefix(const LiveSummary* summary, long long latest_epoch,
                                      const std::string& live_session_id,
                                      const std::filesystem::path& store_dir,
-                                     const std::vector<LiveRecord>& ledger_records) {
+                                     const std::vector<LiveRecord>& ledger_records,
+                                     const std::string& transcript_tail) {
     std::ostringstream oss;
     oss << "[System context (not shown to the user): the user was just in a "
            "Live voice conversation (latest epoch "
@@ -186,18 +187,13 @@ std::string build_live_switch_prefix(const LiveSummary* summary, long long lates
         }
     }
 
-    const std::string head = oss.str();
-    constexpr std::size_t kMaxTokens = 900;
-    constexpr std::size_t kMarginTokens = 24;
-    const std::size_t overhead = live_estimate_tokens(head + ledger_block);
-    std::string excerpt;
-    if (summary != nullptr && !summary->text.empty() &&
-        kMaxTokens > overhead + kMarginTokens) {
-        excerpt = cap_live_summary_text(summary->text,
-                                        kMaxTokens - overhead - kMarginTokens);
-    }
-    if (!excerpt.empty()) {
-        oss << "Live summary excerpt:\n" << excerpt << "\n";
+    // Summary pasted FULL (store-capped 2000 tok) — it is the continuity
+    // payload; the transcript path in the header remains the detail source.
+    // No summary yet: fall back to the verbatim transcript tail instead.
+    if (summary != nullptr && !summary->text.empty()) {
+        oss << "Live summary:\n" << cap_live_summary_text(summary->text, 2000) << "\n";
+    } else if (!transcript_tail.empty()) {
+        oss << "Live transcript (tail; full file above):\n" << transcript_tail << "\n";
     }
     oss << ledger_block;
     return oss.str();

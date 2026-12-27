@@ -482,7 +482,8 @@ void test_controller_delegation_roundtrip() {
                        context->as_string().find("check the doctor") != std::string::npos &&
                        context->as_string().find("Live voice session") != std::string::npos &&
                        context->as_string().find("PROACTIVE-CONTEXT-MARKER") !=
-                           std::string::npos;
+                           std::string::npos &&
+                       context->as_string().find("paraphrased") != std::string::npos;
     }
     require(submit_shape, "gateway submit carries surface + voice_context");
 
