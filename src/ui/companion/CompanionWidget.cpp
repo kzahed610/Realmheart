@@ -5243,15 +5243,15 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
         // applies next epoch — same pattern as profile).
         const std::size_t est = live_estimate_tokens(transcript_text_);
         std::optional<std::string> std_text;
-        if (est <= 1500) {
-            std::string tail = transcript_text_.size() > 6000
-                                   ? transcript_text_.substr(transcript_text_.size() - 6000)
-                                   : transcript_text_;
-            if (transcript_text_.size() > 6000) {
-                if (const std::size_t nl = tail.find('\n'); nl != std::string::npos && nl < 200) {
-                    tail = tail.substr(nl + 1);
-                }
+        std::string tail = transcript_text_.size() > 6000
+                               ? transcript_text_.substr(transcript_text_.size() - 6000)
+                               : transcript_text_;
+        if (transcript_text_.size() > 6000) {
+            if (const std::size_t nl = tail.find('\n'); nl != std::string::npos && nl < 200) {
+                tail = tail.substr(nl + 1);
             }
+        }
+        if (est <= 1500) {
             std_text = std::move(tail);
         } else if (live_standard_context_current(store.dir(), transcript_text_)) {
             std::ifstream in(store.dir() / "standard-context.txt");
@@ -5264,6 +5264,11 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
                 }
             }
         } else {
+            // Cache stale/missing: ride the newest verbatim tail NOW
+            // (context beats nothing) and regen the summary for next epoch.
+            // (Owner-hit 2026-12-27: injecting nothing while regenerating
+            // made Standard->Live perpetually one step behind.)
+            std_text = std::move(tail);
             maybe_start_live_standard_context();
         }
         if (std_text.has_value()) {
