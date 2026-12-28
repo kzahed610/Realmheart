@@ -407,8 +407,38 @@ private:
     GtkWidget* view_stack_ = nullptr;
     GtkWidget* cards_list_box_ = nullptr;
     GtkWidget* reminders_list_box_ = nullptr;
+    // Master-detail list pages (redesign 2026-12-28, prototype C):
+    // heading box on top, compact list left, reading preview right.
+    GtkWidget* cards_heading_box_ = nullptr;
+    GtkWidget* reminders_heading_box_ = nullptr;
+    GtkWidget* cards_preview_chip_ = nullptr;
+    GtkWidget* cards_preview_title_ = nullptr;
+    GtkWidget* cards_preview_body_ = nullptr;
+    GtkWidget* cards_preview_meta_ = nullptr;
+    GtkWidget* reminders_preview_chip_ = nullptr;
+    GtkWidget* reminders_preview_title_ = nullptr;
+    GtkWidget* reminders_preview_body_ = nullptr;
+    GtkWidget* reminders_preview_meta_ = nullptr;
+    GtkWidget* cards_selected_row_ = nullptr;
+    GtkWidget* reminders_selected_row_ = nullptr;
+    GtkWidget* cards_preview_pane_ = nullptr;
+    GtkWidget* reminders_preview_pane_ = nullptr;
+    bool reminders_show_done_ = false;
     void refresh_cards_view();
     void refresh_reminders_view();
+    void show_card_preview(GtkWidget* row);
+    void show_reminder_preview(GtkWidget* row);
+    static void on_card_row_pressed(GtkGestureClick* gesture, gint n_press,
+                                    gdouble x, gdouble y, gpointer data);
+    static void on_reminder_row_pressed(GtkGestureClick* gesture, gint n_press,
+                                        gdouble x, gdouble y, gpointer data);
+    static void on_done_tab_clicked(GtkButton* button, gpointer data);
+    static void on_row_remove_clicked(GtkButton* button, gpointer data);
+    void open_remove_dialog(const std::string& kind, const std::string& key,
+                            const std::string& title, const std::string& detail);
+    void commit_removal(const std::string& kind, const std::string& key,
+                        const std::string& title, const std::string& reason);
+    void migrate_done_reminders();
     void update_rail_badges();
     [[nodiscard]] std::string proactivity_root() const;
     GtkWidget* settings_page_ = nullptr;

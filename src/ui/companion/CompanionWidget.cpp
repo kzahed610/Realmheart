@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -230,6 +231,43 @@ void draw_backdrop_contour(GtkDrawingArea* area, cairo_t* cr, int width, int hei
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     append_contour_path(cr, width, height, self->docked_fraction_for_draw());
     cairo_stroke(cr);
+}
+
+// Reading preview pane for the master-detail list pages (Cards /
+// Reminders, redesign 2026-12-28 prototype C): kind chip, title,
+// body, mono meta — populated from the selected list row.
+GtkWidget* make_preview_pane(GtkWidget** chip_out, GtkWidget** title_out,
+                             GtkWidget** body_out, GtkWidget** meta_out) {
+    auto* pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(pane, "realmheart-companion-preview-pane");
+    gtk_widget_set_hexpand(pane, TRUE);
+    gtk_widget_set_valign(pane, GTK_ALIGN_START);
+    auto* chip = gtk_label_new("");
+    gtk_widget_add_css_class(chip, "realmheart-companion-preview-chip");
+    gtk_widget_set_halign(chip, GTK_ALIGN_START);
+    gtk_label_set_xalign(GTK_LABEL(chip), 0.0f);
+    gtk_box_append(GTK_BOX(pane), chip);
+    auto* title = gtk_label_new("");
+    gtk_widget_add_css_class(title, "realmheart-companion-preview-title");
+    gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_append(GTK_BOX(pane), title);
+    auto* body = gtk_label_new("");
+    gtk_widget_add_css_class(body, "realmheart-companion-preview-body");
+    gtk_label_set_wrap(GTK_LABEL(body), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(body), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_xalign(GTK_LABEL(body), 0.0f);
+    gtk_box_append(GTK_BOX(pane), body);
+    auto* meta = gtk_label_new("");
+    gtk_widget_add_css_class(meta, "realmheart-companion-preview-meta");
+    gtk_label_set_xalign(GTK_LABEL(meta), 0.0f);
+    gtk_box_append(GTK_BOX(pane), meta);
+    *chip_out = chip;
+    *title_out = title;
+    *body_out = body;
+    *meta_out = meta;
+    return pane;
 }
 
 // --- Voice session helpers (slice 2) ---
@@ -1132,23 +1170,53 @@ void CompanionController::build_window() {
     auto* chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_vexpand(chat_page, TRUE);
     gtk_stack_add_named(GTK_STACK(view_stack_), chat_page, "chat");
-    const auto make_list_page = [&](const char* name, GtkWidget** box_out) {
+    // Master-detail list pages (prototype C, 2026-12-28): page
+    // heading on top, compact scrolling list left (296px), reading
+    // preview right. Rows carry their preview data; clicking a row
+    // swaps the preview (see refresh_*_view + show_*_preview).
+    const auto make_list_page = [&](const char* name, GtkWidget** list_out,
+                                    GtkWidget** head_out,
+                                    GtkWidget** chip_out,
+                                    GtkWidget** title_out,
+                                    GtkWidget** body_out,
+                                    GtkWidget** meta_out,
+                                    GtkWidget** pane_out) {
+        auto* page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_set_vexpand(page, TRUE);
+        auto* head_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_box_append(GTK_BOX(page), head_box);
+        auto* split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        gtk_widget_set_vexpand(split, TRUE);
+        gtk_box_append(GTK_BOX(page), split);
         auto* scroll = gtk_scrolled_window_new();
         gtk_widget_set_vexpand(scroll, TRUE);
+        gtk_widget_set_size_request(scroll, 260, -1);
         // Natural height stays at min-content: rows inside must not
         // grow the window past its fixed shell height (chat page had
         // the same latent issue once rows replaced the single label).
         gtk_scrolled_window_set_propagate_natural_height(
             GTK_SCROLLED_WINDOW(scroll), FALSE);
-        auto* list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        auto* list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         gtk_widget_set_valign(list_box, GTK_ALIGN_START);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list_box);
-        gtk_stack_add_named(GTK_STACK(view_stack_), scroll, name);
-        *box_out = list_box;
+        gtk_box_append(GTK_BOX(split), scroll);
+        auto* pane = make_preview_pane(chip_out, title_out, body_out,
+                                       meta_out);
+        gtk_box_append(GTK_BOX(split), pane);
+        gtk_stack_add_named(GTK_STACK(view_stack_), page, name);
+        *list_out = list_box;
+        *head_out = head_box;
+        *pane_out = pane;
     };
-    make_list_page("cards", &cards_list_box_);
-    make_list_page("reminders", &reminders_list_box_);
-    auto* settings_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    make_list_page("cards", &cards_list_box_, &cards_heading_box_,
+                   &cards_preview_chip_, &cards_preview_title_,
+                   &cards_preview_body_, &cards_preview_meta_,
+                   &cards_preview_pane_);
+    make_list_page("reminders", &reminders_list_box_,
+                   &reminders_heading_box_, &reminders_preview_chip_,
+                   &reminders_preview_title_, &reminders_preview_body_,
+                   &reminders_preview_meta_, &reminders_preview_pane_);
+    auto* settings_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     settings_page_ = settings_page;
     // Settings page needs its own capped viewport: unwrapped, its
     // minimum height (~450px of rows) becomes the STACK minimum and
@@ -1451,6 +1519,18 @@ void CompanionController::build_window() {
             gtk_box_append(GTK_BOX(row), title);
             gtk_box_append(GTK_BOX(row), detail_label);
             gtk_box_append(GTK_BOX(cards_list_box_), row);
+        }
+        // Keep the master-detail preview in step with the samples.
+        if (cards_preview_chip_ != nullptr) {
+            gtk_widget_set_visible(cards_preview_chip_, TRUE);
+            gtk_label_set_text(GTK_LABEL(cards_preview_chip_),
+                               "MORNING-BRIEFING");
+            gtk_label_set_text(GTK_LABEL(cards_preview_title_),
+                               samples[0].title);
+            gtk_label_set_text(GTK_LABEL(cards_preview_body_),
+                               samples[0].detail);
+            gtk_label_set_text(GTK_LABEL(cards_preview_meta_),
+                               "13 Dec 09:00");
         }
     }
     if (const char* env_strip = g_getenv("REALMHEART_COMPANION_STRIP");
@@ -8658,6 +8738,42 @@ void clear_box_children(GtkWidget* box) {
     }
 }
 
+// Rail list pages (Cards / Reminders) share the Settings page's
+// heading grammar: gold title, one muted sub line, fading rule.
+void append_list_page_heading(GtkWidget* list_box, const char* title,
+                              const char* subtitle) {
+    auto* heading = gtk_label_new(title);
+    gtk_widget_add_css_class(heading, "realmheart-companion-settings-heading");
+    gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
+    gtk_box_append(GTK_BOX(list_box), heading);
+    auto* sub = gtk_label_new(subtitle);
+    gtk_widget_add_css_class(sub, "realmheart-companion-list-detail");
+    gtk_label_set_xalign(GTK_LABEL(sub), 0.0f);
+    gtk_box_append(GTK_BOX(list_box), sub);
+    auto* rule = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(rule, "realmheart-companion-settings-rule");
+    gtk_box_append(GTK_BOX(list_box), rule);
+}
+
+// Intentional empty state for the rail list pages: a dashed panel
+// with a fixed diamond glyph (per-element, never data-derived), a
+// title and one detail line.
+GtkWidget* make_list_empty_state(const char* title, const char* detail) {
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_add_css_class(box, "realmheart-companion-empty-state");
+    auto* title_label = gtk_label_new(title);
+    gtk_widget_add_css_class(title_label, "realmheart-companion-empty-title");
+    gtk_label_set_xalign(GTK_LABEL(title_label), 0.5f);
+    gtk_box_append(GTK_BOX(box), title_label);
+    auto* detail_label = gtk_label_new(detail);
+    gtk_widget_add_css_class(detail_label, "realmheart-companion-list-detail");
+    gtk_label_set_wrap(GTK_LABEL(detail_label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(detail_label), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_xalign(GTK_LABEL(detail_label), 0.5f);
+    gtk_box_append(GTK_BOX(box), detail_label);
+    return box;
+}
+
 std::vector<services::companion::JsonValue> read_jsonl_tail(
     const std::string& path, std::size_t keep) {
     using services::companion::JsonValue;
@@ -8697,11 +8813,111 @@ long long json_int_field(const services::companion::JsonValue& obj,
 }
 
 struct ReminderRow {
+    std::string id;
     long long due_ts = 0;
     long long created_ts = 0;
     std::string title;
     std::string completion; // "" = pending
 };
+
+// Bounded file lock for the proactivity state files (same .lock
+// convention as the gate python scripts).
+struct StateLock {
+    int fd = -1;
+    explicit StateLock(const std::string& path) {
+        fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            ::flock(fd, LOCK_EX);
+        }
+    }
+    ~StateLock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+    StateLock(const StateLock&) = delete;
+    StateLock& operator=(const StateLock&) = delete;
+};
+
+std::vector<services::companion::JsonValue> read_json_array(
+    const std::string& path) {
+    using services::companion::JsonValue;
+    std::ifstream in(path);
+    if (!in) {
+        return {};
+    }
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    auto parsed = JsonValue::parse(text);
+    if (!parsed.has_value() || !parsed->is_array()) {
+        return {};
+    }
+    return *parsed->as_array();
+}
+
+void write_json_array_atomic(
+    const std::string& path,
+    const std::vector<services::companion::JsonValue>& items) {
+    using services::companion::JsonValue;
+    std::string out = "[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) {
+            out += ",\n";
+        }
+        out += items[i].dump();
+    }
+    out += "]\n";
+    gchar* contents = g_strdup(out.c_str());
+    GError* error = nullptr;
+    // g_file_set_contents writes a temp file + atomic rename.
+    (void)g_file_set_contents(path.c_str(), contents,
+                              static_cast<gssize>(out.size()), &error);
+    if (error != nullptr) {
+        g_warning("companion: atomic state write failed for %s: %s",
+                  path.c_str(), error->message);
+        g_error_free(error);
+    }
+    g_free(contents);
+}
+
+void append_jsonl_line(const std::string& path,
+                       const services::companion::JsonValue& entry) {
+    StateLock lock(path + ".lock");
+    if (lock.fd < 0) {
+        return;
+    }
+    std::FILE* file = std::fopen(path.c_str(), "a");
+    if (file == nullptr) {
+        return;
+    }
+    std::fwrite(entry.dump().c_str(), 1, entry.dump().size(), file);
+    std::fputc('\n', file);
+    std::fclose(file);
+}
+
+std::string record_key(const services::companion::JsonValue& obj,
+                       const char* kind) {
+    const std::string id = json_str_field(obj, "id");
+    if (!id.empty()) {
+        return std::string(kind) + ":" + id;
+    }
+    return std::string(kind) + ":" + json_str_field(obj, "title") + "|" +
+           std::to_string(json_int_field(obj, "ts"));
+}
+
+// IDs/keys removed by the user, from the always-on removal log.
+// Cards and reminders filtered against this on every refresh.
+std::set<std::string> read_removed_keys(const std::string& log_path) {
+    std::set<std::string> keys;
+    for (const auto& entry : read_jsonl_tail(log_path, 2000)) {
+        const std::string key = json_str_field(entry, "key");
+        if (!key.empty()) {
+            keys.insert(key);
+        }
+    }
+    return keys;
+}
 
 std::vector<ReminderRow> parse_reminders(const std::string& path) {
     using services::companion::JsonValue;
@@ -8721,6 +8937,7 @@ std::vector<ReminderRow> parse_reminders(const std::string& path) {
             continue;
         }
         ReminderRow row;
+        row.id = json_str_field(item, "id");
         row.due_ts = json_int_field(item, "due_ts");
         row.created_ts = json_int_field(item, "created_ts");
         row.title = json_str_field(item, "title");
@@ -8746,28 +8963,49 @@ void CompanionController::build_settings_page() {
         return;
     }
     auto* box = GTK_BOX(settings_page_);
-    // Card factory: gold-diamond + serif title head over a tinted,
-    // rounded surface (hero cards get the gold-glow treatment). All
-    // sections share the grammar so the page reads as one system.
+    // Ledger factory (prototype A, owner-picked 2026-12-28): each
+    // section is a ruled row — fixed diamond + tracked-caps name in
+    // a 146px left column, controls in the body box to its right.
+    // Sections separate by a top hairline (CSS), never by boxes.
+    // The second arg is ignored (kept so call sites stay untouched).
     const auto make_card = [&](const char* title, bool hero = false) {
-        auto* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 9);
-        gtk_widget_add_css_class(card, "realmheart-companion-settings-card");
-        if (hero) {
-            gtk_widget_add_css_class(card,
-                                     "realmheart-companion-settings-card-hero");
+        (void)hero;
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+        gtk_widget_add_css_class(
+            row, "realmheart-companion-settings-ledger-row");
+        auto* name_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_size_request(name_box, 96, -1);
+        gtk_widget_set_valign(name_box, GTK_ALIGN_START);
+        std::string upper_title(title);
+        for (char& ch : upper_title) {
+            ch = static_cast<char>(
+                std::toupper(static_cast<unsigned char>(ch)));
         }
-        auto* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
-        auto* dia = gtk_label_new("\u25c6");
-        gtk_widget_add_css_class(dia, "realmheart-companion-settings-dia");
-        gtk_box_append(GTK_BOX(head), dia);
-        auto* title_label = gtk_label_new(title);
-        gtk_widget_add_css_class(title_label,
-                                 "realmheart-companion-settings-card-title");
-        gtk_label_set_xalign(GTK_LABEL(title_label), 0.0f);
-        gtk_box_append(GTK_BOX(head), title_label);
-        gtk_box_append(GTK_BOX(card), head);
-        gtk_box_append(box, card);
-        return card;
+        // Two-word names stack vertically ("VOICE" / "COMMANDS") so
+        // the left column stays narrow (owner 2026-12-28).
+        auto* words = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        gtk_widget_set_valign(words, GTK_ALIGN_START);
+        const auto add_word = [&](const std::string& word) {
+            auto* label = gtk_label_new(word.c_str());
+            gtk_widget_add_css_class(
+                label, "realmheart-companion-settings-ledger-name");
+            gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+            gtk_box_append(GTK_BOX(words), label);
+        };
+        const std::size_t split = upper_title.find(' ');
+        if (split == std::string::npos) {
+            add_word(upper_title);
+        } else {
+            add_word(upper_title.substr(0, split));
+            add_word(upper_title.substr(split + 1));
+        }
+        gtk_box_append(GTK_BOX(name_box), words);
+        gtk_box_append(GTK_BOX(row), name_box);
+        auto* body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+        gtk_widget_set_hexpand(body, TRUE);
+        gtk_box_append(GTK_BOX(row), body);
+        gtk_box_append(box, row);
+        return body;
     };
     const auto make_caption = [&](const char* text) {
         auto* caption = gtk_label_new(text);
@@ -8785,9 +9023,6 @@ void CompanionController::build_settings_page() {
     gtk_widget_add_css_class(subtitle, "realmheart-companion-list-detail");
     gtk_label_set_xalign(GTK_LABEL(subtitle), 0.0f);
     gtk_box_append(box, subtitle);
-    auto* rule = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_widget_add_css_class(rule, "realmheart-companion-settings-rule");
-    gtk_box_append(box, rule);
 
     // Voice (hero card): wake phrase + TTS voice — the two settings
     // owners reach for most. The wake phrase rests as a gold pill
@@ -8803,124 +9038,168 @@ void CompanionController::build_settings_page() {
                                  "realmheart-companion-list-detail");
         gtk_box_append(GTK_BOX(card), voice_summary_label_);
 
-        // Wake phrase and TTS voice share ONE horizontal row: two
-        // labelled columns side by side. Clicking the wake pill drops
-        // the editor in below the row (entry, then Apply/Cancel at
-        // the bottom); the voice dropdown pops its menu downward.
-        auto* controls_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        // Three controls in ONE row (owner 2026-12-28): Wake Word |
+        // Voice Mode | Voice, each with a small description beneath.
+        // The Voice cell holds BOTH engine dropdowns; only the active
+        // mode's is visible (refresh_settings_view toggles). Both
+        // choices persist per mode in VoiceConfig, so juggling modes
+        // never loses either pick. All handlers/models unchanged.
+        // Clicking the wake pill drops the editor in below the row.
+        auto* controls_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        const auto make_desc = [&](const char* text) {
+            auto* desc = gtk_label_new(text);
+            gtk_label_set_xalign(GTK_LABEL(desc), 0.0f);
+            gtk_widget_add_css_class(desc,
+                                     "realmheart-companion-list-detail");
+            return desc;
+        };
 
-        auto* wake_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-        gtk_widget_set_hexpand(wake_col, TRUE);
-        gtk_box_append(GTK_BOX(wake_col), make_caption("WAKE PHRASE"));
+        auto* wake_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_size_request(wake_col, 150, -1);
+        gtk_box_append(GTK_BOX(wake_col), make_caption("WAKE WORD"));
         wake_phrase_btn_ = gtk_button_new_with_label("");
         gtk_widget_add_css_class(wake_phrase_btn_,
                                  "realmheart-companion-settings-phrase-btn");
-        gtk_widget_set_hexpand(wake_phrase_btn_, TRUE);
+        gtk_widget_set_size_request(wake_phrase_btn_, 150, -1);
+        gtk_widget_set_halign(wake_phrase_btn_, GTK_ALIGN_START);
         gtk_widget_set_tooltip_text(wake_phrase_btn_, "Change wake phrase");
         g_signal_connect(wake_phrase_btn_, "clicked",
                          G_CALLBACK(on_wake_phrase_btn_clicked), this);
         gtk_box_append(GTK_BOX(wake_col), wake_phrase_btn_);
+        gtk_box_append(GTK_BOX(wake_col), make_desc("tap to change"));
         gtk_box_append(GTK_BOX(controls_row), wake_col);
 
-        auto* voice_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-        gtk_widget_set_hexpand(voice_col, TRUE);
-        gtk_box_append(GTK_BOX(voice_col), make_caption("TTS VOICE"));
+        auto* mode_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_size_request(mode_col, 150, -1);
+        gtk_box_append(GTK_BOX(mode_col), make_caption("VOICE MODE"));
+        live_mode_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
+        gtk_widget_add_css_class(live_mode_dropdown_,
+                                 "realmheart-companion-settings-dropdown");
+        gtk_widget_set_size_request(live_mode_dropdown_, 150, -1);
+        gtk_widget_set_halign(live_mode_dropdown_, GTK_ALIGN_START);
+        g_signal_connect(live_mode_dropdown_, "notify::selected",
+                         G_CALLBACK(on_live_mode_changed), this);
+        gtk_box_append(GTK_BOX(mode_col), live_mode_dropdown_);
+        gtk_box_append(GTK_BOX(mode_col),
+                       make_desc("applies on next wake"));
+        gtk_box_append(GTK_BOX(controls_row), mode_col);
+
+        auto* voice_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_size_request(voice_col, 150, -1);
+        gtk_box_append(GTK_BOX(voice_col), make_caption("VOICE"));
         tts_voice_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
         gtk_widget_add_css_class(tts_voice_dropdown_,
                                  "realmheart-companion-settings-dropdown");
-        gtk_widget_set_hexpand(tts_voice_dropdown_, TRUE);
+        gtk_widget_set_size_request(tts_voice_dropdown_, 150, -1);
+        gtk_widget_set_halign(tts_voice_dropdown_, GTK_ALIGN_START);
         g_signal_connect(tts_voice_dropdown_, "notify::selected",
                          G_CALLBACK(on_tts_voice_changed), this);
         gtk_box_append(GTK_BOX(voice_col), tts_voice_dropdown_);
+        live_voice_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
+        gtk_widget_add_css_class(live_voice_dropdown_,
+                                 "realmheart-companion-settings-dropdown");
+        gtk_widget_set_size_request(live_voice_dropdown_, 150, -1);
+        gtk_widget_set_halign(live_voice_dropdown_, GTK_ALIGN_START);
+        g_signal_connect(live_voice_dropdown_, "notify::selected",
+                         G_CALLBACK(on_live_voice_changed), this);
+        gtk_box_append(GTK_BOX(voice_col), live_voice_dropdown_);
+        tts_voice_detail_label_ = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(tts_voice_detail_label_), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(tts_voice_detail_label_), 0.0f);
+        gtk_widget_add_css_class(tts_voice_detail_label_,
+                                 "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(voice_col), tts_voice_detail_label_);
         gtk_box_append(GTK_BOX(controls_row), voice_col);
         gtk_box_append(GTK_BOX(card), controls_row);
 
-        // Voice mode + Live voice (Phase 3b): the wake word / manual mic
-        // fires whichever mode is selected here; Live streams audio to
-        // Gemini (companion .env key) with Hermes as backend only.
+        // The Live section proper (shadowed card below) streams audio
+        // to Gemini (companion .env key) with Hermes as backend only.
         {
-            auto* live_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-            auto* mode_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-            gtk_widget_set_hexpand(mode_col, TRUE);
-            gtk_box_append(GTK_BOX(mode_col), make_caption("VOICE MODE"));
-            live_mode_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
-            gtk_widget_add_css_class(live_mode_dropdown_,
-                                     "realmheart-companion-settings-dropdown");
-            gtk_widget_set_hexpand(live_mode_dropdown_, TRUE);
-            g_signal_connect(live_mode_dropdown_, "notify::selected",
-                             G_CALLBACK(on_live_mode_changed), this);
-            gtk_box_append(GTK_BOX(mode_col), live_mode_dropdown_);
-            gtk_box_append(GTK_BOX(live_row), mode_col);
 
-            auto* live_voice_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-            gtk_widget_set_hexpand(live_voice_col, TRUE);
-            gtk_box_append(GTK_BOX(live_voice_col), make_caption("LIVE VOICE"));
-            live_voice_dropdown_ = gtk_drop_down_new(nullptr, nullptr);
-            gtk_widget_add_css_class(live_voice_dropdown_,
-                                     "realmheart-companion-settings-dropdown");
-            gtk_widget_set_hexpand(live_voice_dropdown_, TRUE);
-            g_signal_connect(live_voice_dropdown_, "notify::selected",
-                             G_CALLBACK(on_live_voice_changed), this);
-            gtk_box_append(GTK_BOX(live_voice_col), live_voice_dropdown_);
-            gtk_box_append(GTK_BOX(live_row), live_voice_col);
-            gtk_box_append(GTK_BOX(card), live_row);
-
+            // Redesign 2026-12-27: bridge/profile/usage/transcript +
+            // disclosure live in their own "Live" card directly below
+            // Voice (was: bottom of the hero card, ~470px tall with
+            // the disclosure clipped at the fold). The shadowed `card`
+            // keeps every append below pointed at the Live card with
+            // zero wiring changes; the outer Voice card resumes after
+            // this block (wake editor + TTS detail stay in Voice).
+            {
+            auto* card = make_card("Live");
             auto* mirror_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            gtk_widget_set_size_request(mirror_row, -1, 36);
             auto* mirror_label = gtk_label_new("Bridge context between Standard and Live");
             gtk_label_set_xalign(GTK_LABEL(mirror_label), 0.0f);
-            gtk_widget_set_hexpand(mirror_label, TRUE);
+            gtk_widget_set_size_request(mirror_label, 332, -1);
             gtk_widget_add_css_class(mirror_label, "realmheart-companion-list-detail");
             gtk_box_append(GTK_BOX(mirror_row), mirror_label);
             live_mirror_switch_ = gtk_switch_new();
+            gtk_widget_add_css_class(live_mirror_switch_,
+                                     "realmheart-companion-settings-switch");
+            gtk_widget_set_valign(live_mirror_switch_, GTK_ALIGN_CENTER);
             g_signal_connect(live_mirror_switch_, "notify::active",
                              G_CALLBACK(on_live_mirror_toggled), this);
             gtk_box_append(GTK_BOX(mirror_row), live_mirror_switch_);
             gtk_box_append(GTK_BOX(card), mirror_row);
 
             auto* profile_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            gtk_widget_set_size_request(profile_row, -1, 36);
             live_profile_label_ = gtk_label_new("Live profile: …");
             gtk_label_set_xalign(GTK_LABEL(live_profile_label_), 0.0f);
-            gtk_widget_set_hexpand(live_profile_label_, TRUE);
+            gtk_widget_set_size_request(live_profile_label_, 332, -1);
             gtk_widget_add_css_class(live_profile_label_, "realmheart-companion-list-detail");
             gtk_box_append(GTK_BOX(profile_row), live_profile_label_);
             live_profile_refresh_btn_ = gtk_button_new_with_label("Refresh");
             gtk_widget_add_css_class(live_profile_refresh_btn_,
-                                     "realmheart-companion-list-detail");
+                                     "realmheart-companion-settings-btn");
+            gtk_widget_set_valign(live_profile_refresh_btn_, GTK_ALIGN_CENTER);
             g_signal_connect(live_profile_refresh_btn_, "clicked",
                              G_CALLBACK(on_live_profile_refresh_clicked), this);
             gtk_box_append(GTK_BOX(profile_row), live_profile_refresh_btn_);
             gtk_box_append(GTK_BOX(card), profile_row);
 
-            live_usage_label_ = gtk_label_new("Live usage (est.): —");
-            gtk_label_set_xalign(GTK_LABEL(live_usage_label_), 0.0f);
-            gtk_widget_set_hexpand(live_usage_label_, TRUE);
-            gtk_widget_add_css_class(live_usage_label_, "realmheart-companion-list-detail");
-            gtk_box_append(GTK_BOX(card), live_usage_label_);
-
             auto* transcript_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            gtk_widget_set_size_request(transcript_row, -1, 36);
             live_transcript_label_ = gtk_label_new("Live transcript: —");
             gtk_label_set_xalign(GTK_LABEL(live_transcript_label_), 0.0f);
-            gtk_widget_set_hexpand(live_transcript_label_, TRUE);
+            gtk_widget_set_size_request(live_transcript_label_, 332, -1);
             gtk_widget_add_css_class(live_transcript_label_,
                                      "realmheart-companion-list-detail");
             gtk_box_append(GTK_BOX(transcript_row), live_transcript_label_);
             auto* view_btn = gtk_button_new_with_label("View");
-            gtk_widget_add_css_class(view_btn, "realmheart-companion-list-detail");
+            gtk_widget_add_css_class(view_btn, "realmheart-companion-settings-btn");
+            gtk_widget_set_valign(view_btn, GTK_ALIGN_CENTER);
             g_signal_connect(view_btn, "clicked",
                              G_CALLBACK(on_live_transcript_view_clicked), this);
             gtk_box_append(GTK_BOX(transcript_row), view_btn);
             auto* prune_btn = gtk_button_new_with_label("Prune 30d");
-            gtk_widget_add_css_class(prune_btn, "realmheart-companion-list-detail");
+            gtk_widget_add_css_class(prune_btn, "realmheart-companion-settings-btn");
+            gtk_widget_set_valign(prune_btn, GTK_ALIGN_CENTER);
             g_signal_connect(prune_btn, "clicked",
                              G_CALLBACK(on_live_transcript_prune_clicked), this);
             gtk_box_append(GTK_BOX(transcript_row), prune_btn);
             auto* clear_btn = gtk_button_new_with_label("Clear");
-            gtk_widget_add_css_class(clear_btn, "realmheart-companion-list-detail");
+            gtk_widget_add_css_class(clear_btn, "realmheart-companion-settings-btn");
+            gtk_widget_set_valign(clear_btn, GTK_ALIGN_CENTER);
             g_signal_connect(clear_btn, "clicked",
                              G_CALLBACK(on_live_transcript_clear_clicked), this);
             gtk_box_append(GTK_BOX(transcript_row), clear_btn);
             gtk_box_append(GTK_BOX(card), transcript_row);
 
+            // Usage is text-only: below the three button rows so
+            // they sit together on one even rhythm (owner 2026-12-28).
+            live_usage_label_ = gtk_label_new("Live usage (est.): —");
+            gtk_label_set_xalign(GTK_LABEL(live_usage_label_), 0.0f);
+            gtk_widget_set_hexpand(live_usage_label_, TRUE);
+            gtk_widget_set_size_request(live_usage_label_, -1, 26);
+            gtk_widget_set_valign(live_usage_label_, GTK_ALIGN_CENTER);
+            gtk_widget_add_css_class(live_usage_label_, "realmheart-companion-list-detail");
+            gtk_box_append(GTK_BOX(card), live_usage_label_);
+
+            auto* disclosure_sep =
+                gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+            gtk_widget_add_css_class(disclosure_sep,
+                                     "realmheart-companion-settings-group-sep");
+            gtk_box_append(GTK_BOX(card), disclosure_sep);
             auto* disclosure = gtk_label_new(
                 "Live mode streams microphone audio, transcripts and your "
                 "generated profile to Google's Gemini Live API. On Google's "
@@ -8932,6 +9211,7 @@ void CompanionController::build_settings_page() {
             gtk_widget_set_hexpand(disclosure, TRUE);
             gtk_widget_add_css_class(disclosure, "realmheart-companion-list-detail");
             gtk_box_append(GTK_BOX(card), disclosure);
+            } // end Live card (shadowed `card`)
         }
 
         // Wake editor (hidden until the phrase pill is clicked):
@@ -8941,7 +9221,8 @@ void CompanionController::build_settings_page() {
         wake_phrase_entry_ = gtk_entry_new();
         gtk_widget_add_css_class(wake_phrase_entry_,
                                  "realmheart-companion-settings-entry");
-        gtk_widget_set_hexpand(wake_phrase_entry_, TRUE);
+        gtk_widget_set_size_request(wake_phrase_entry_, 220, -1);
+        gtk_widget_set_halign(wake_phrase_entry_, GTK_ALIGN_START);
         gtk_entry_set_placeholder_text(GTK_ENTRY(wake_phrase_entry_), "Hey Assistant");
         g_signal_connect(wake_phrase_entry_, "activate",
                          G_CALLBACK(on_wake_phrase_entry_activate), this);
@@ -8963,17 +9244,48 @@ void CompanionController::build_settings_page() {
         gtk_box_append(GTK_BOX(wake_edit_box_), wake_actions);
         gtk_box_append(GTK_BOX(card), wake_edit_box_);
 
-        tts_voice_detail_label_ = gtk_label_new("");
-        gtk_label_set_wrap(GTK_LABEL(tts_voice_detail_label_), TRUE);
-        gtk_label_set_xalign(GTK_LABEL(tts_voice_detail_label_), 0.0f);
-        gtk_widget_add_css_class(tts_voice_detail_label_,
+        // Proactive surfacing as a sub-section of Voice (owner
+        // 2026-12-28): hairline + caption, then the segmented pill
+        // (two-way, sentinel file is the mechanism).
+        auto* surfacing_sep =
+            gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_add_css_class(
+            surfacing_sep, "realmheart-companion-settings-group-sep");
+        gtk_box_append(GTK_BOX(card), surfacing_sep);
+        gtk_box_append(GTK_BOX(card), make_caption("PROACTIVE SURFACING"));
+        surface_text_btn_ = gtk_toggle_button_new_with_label("Text");
+        surface_voice_btn_ = gtk_toggle_button_new_with_label("Voice");
+        gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(surface_voice_btn_),
+                                    GTK_TOGGLE_BUTTON(surface_text_btn_));
+        for (GtkWidget* btn : {surface_text_btn_, surface_voice_btn_}) {
+            gtk_widget_add_css_class(btn,
+                                     "realmheart-companion-settings-seg");
+            // Capped: two 95px halves, not a page-width capsule.
+            gtk_widget_set_size_request(btn, 95, -1);
+        }
+        g_signal_connect(surface_voice_btn_, "toggled",
+                         G_CALLBACK(on_surface_mode_toggled), this);
+        g_signal_connect(surface_text_btn_, "toggled",
+                         G_CALLBACK(on_surface_mode_toggled), this);
+        auto* seg_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
+        gtk_box_append(GTK_BOX(seg_box), surface_text_btn_);
+        gtk_box_append(GTK_BOX(seg_box), surface_voice_btn_);
+        gtk_box_append(GTK_BOX(card), seg_box);
+        auto* surfacing_note = gtk_label_new(
+            "Text pulls the widget down in silence. Voice wakes the "
+            "strip and speaks the reply aloud.");
+        gtk_label_set_wrap(GTK_LABEL(surfacing_note), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(surfacing_note), 0.0f);
+        gtk_widget_add_css_class(surfacing_note,
                                  "realmheart-companion-list-detail");
-        gtk_box_append(GTK_BOX(card), tts_voice_detail_label_);
+        gtk_box_append(GTK_BOX(card), surfacing_note);
+
     }
-    // Spoken commands: internal reflex phrases (mute/wait/new
-    // session), editable. Saved on Enter or focus-out.
+    // Voice commands: internal reflex phrases (mute/wait/new
+    // session), editable. Saved on Enter or focus-out. Custom
+    // commands live below as the CUSTOM sub-section.
     {
-        auto* card = make_card("Spoken commands");
+        auto* card = make_card("Voice commands");
         auto* note = gtk_label_new(
             "Said exactly, these act instantly instead of going to "
             "the agent. Press Enter to save a change.");
@@ -8981,6 +9293,10 @@ void CompanionController::build_settings_page() {
         gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
         gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
         gtk_box_append(GTK_BOX(card), note);
+        // 12px vertical spacing between each phrase row (owner
+        // 2026-12-28).
+        auto* phrase_rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+        gtk_box_append(GTK_BOX(card), phrase_rows);
         const auto make_phrase_row = [&](const char* title, GtkWidget** entry_out) {
             auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
             auto* name = gtk_label_new(title);
@@ -8988,48 +9304,89 @@ void CompanionController::build_settings_page() {
             gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
             gtk_widget_add_css_class(name, "realmheart-companion-list-title");
             gtk_box_append(GTK_BOX(row), name);
+            // Compact 90px bar (60% of the old 150px). GtkEntry has
+            // a hard 150px minimum width in C, so a clipped wrapper
+            // draws the visible bar while the borderless entry
+            // inside keeps every signal/handler unchanged.
+            auto* shell = gtk_scrolled_window_new();
+            gtk_widget_set_size_request(shell, 90, -1);
+            gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(shell), GTK_POLICY_NEVER, GTK_POLICY_NEVER);
+            gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(shell), FALSE);
+            gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(shell), FALSE);
+            gtk_widget_add_css_class(
+                shell, "realmheart-companion-settings-entry-shell");
+            gtk_widget_add_css_class(
+                shell, "realmheart-companion-settings-entry-shell-phrase");
             auto* entry = gtk_entry_new();
-            gtk_widget_add_css_class(entry, "realmheart-companion-settings-entry");
-            gtk_widget_set_hexpand(entry, TRUE);
+            gtk_widget_add_css_class(
+                entry, "realmheart-companion-settings-entry-bare");
             g_signal_connect(entry, "activate",
                              G_CALLBACK(on_reflex_phrase_activate), this);
             g_signal_connect(entry, "focus-out-event",
                              G_CALLBACK(on_reflex_phrase_focus_out), this);
-            gtk_box_append(GTK_BOX(row), entry);
-            gtk_box_append(GTK_BOX(card), row);
+            gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(shell), entry);
+            gtk_box_append(GTK_BOX(row), shell);
+            gtk_box_append(GTK_BOX(phrase_rows), row);
             *entry_out = entry;
         };
         make_phrase_row("Mute", &mute_phrase_entry_);
         make_phrase_row("Wait", &wait_phrase_entry_);
         make_phrase_row("New session", &new_session_phrase_entry_);
-    }
-    // Custom voice commands: user phrase -> shell command, kept
-    // separate from the internal reflexes above (internal wins).
-    {
-        auto* card = make_card("Custom voice commands");
-        auto* note = gtk_label_new(
+
+        // Custom commands: user phrase -> shell command, kept
+        // separate from the internal reflexes above (internal wins).
+        // Sub-section of Voice commands (owner 2026-12-28).
+        auto* custom_sep =
+            gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_add_css_class(
+            custom_sep, "realmheart-companion-settings-group-sep");
+        gtk_box_append(GTK_BOX(card), custom_sep);
+        gtk_box_append(GTK_BOX(card), make_caption("CUSTOM"));
+        auto* custom_note = gtk_label_new(
             "Say the phrase during a voice conversation and the "
             "command runs on this machine (in a shell). Internal "
             "commands above always take precedence.");
-        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
-        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
-        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
-        gtk_box_append(GTK_BOX(card), note);
+        gtk_label_set_wrap(GTK_LABEL(custom_note), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(custom_note), 0.0f);
+        gtk_widget_add_css_class(custom_note,
+                                 "realmheart-companion-list-detail");
+        gtk_box_append(GTK_BOX(card), custom_note);
         voice_commands_list_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         gtk_box_append(GTK_BOX(card), voice_commands_list_box_);
         auto* add_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        // CUSTOM bars share the same clipped-shell compact treatment
+        // as the phrase rows (90px phrase + 150px command).
+        auto* phrase_shell = gtk_scrolled_window_new();
+        gtk_widget_set_size_request(phrase_shell, 90, -1);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(phrase_shell), GTK_POLICY_NEVER, GTK_POLICY_NEVER);
+        gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(phrase_shell), FALSE);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(phrase_shell), FALSE);
+        gtk_widget_add_css_class(
+            phrase_shell, "realmheart-companion-settings-entry-shell");
+        gtk_widget_add_css_class(
+            phrase_shell, "realmheart-companion-settings-entry-shell-phrase");
         custom_phrase_entry_ = gtk_entry_new();
-        gtk_widget_add_css_class(custom_phrase_entry_,
-                                 "realmheart-companion-settings-entry");
-        gtk_entry_set_placeholder_text(GTK_ENTRY(custom_phrase_entry_), "Phrase you say");
-        gtk_box_append(GTK_BOX(add_row), custom_phrase_entry_);
+        gtk_widget_add_css_class(
+            custom_phrase_entry_, "realmheart-companion-settings-entry-bare");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(custom_phrase_entry_), "Phrase");
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(phrase_shell), custom_phrase_entry_);
+        gtk_box_append(GTK_BOX(add_row), phrase_shell);
+        auto* command_shell = gtk_scrolled_window_new();
+        gtk_widget_set_size_request(command_shell, 150, -1);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(command_shell), GTK_POLICY_NEVER, GTK_POLICY_NEVER);
+        gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(command_shell), FALSE);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(command_shell), FALSE);
+        gtk_widget_add_css_class(
+            command_shell, "realmheart-companion-settings-entry-shell");
+        gtk_widget_add_css_class(
+            command_shell, "realmheart-companion-settings-entry-shell-command");
         custom_command_entry_ = gtk_entry_new();
-        gtk_widget_add_css_class(custom_command_entry_,
-                                 "realmheart-companion-settings-entry");
-        gtk_widget_set_hexpand(custom_command_entry_, TRUE);
+        gtk_widget_add_css_class(
+            custom_command_entry_, "realmheart-companion-settings-entry-bare");
         gtk_entry_set_placeholder_text(GTK_ENTRY(custom_command_entry_),
-                                       "Command to run");
-        gtk_box_append(GTK_BOX(add_row), custom_command_entry_);
+                                       "Command");
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(command_shell), custom_command_entry_);
+        gtk_box_append(GTK_BOX(add_row), command_shell);
         auto* add_btn = gtk_button_new_with_label("Add");
         gtk_widget_add_css_class(add_btn, "realmheart-companion-settings-apply-btn");
         g_signal_connect(add_btn, "clicked",
@@ -9037,21 +9394,9 @@ void CompanionController::build_settings_page() {
         gtk_box_append(GTK_BOX(add_row), add_btn);
         gtk_box_append(GTK_BOX(card), add_row);
     }
-    // Agent picture (click avatar to change — same flow as transcript).
-    {
-        auto* card = make_card("Agent picture");
-        auto* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        gtk_box_append(GTK_BOX(inner), make_avatar_widget(true));
-        auto* note = gtk_label_new(
-            "Click the picture to change it. Default: the packaged "
-            "Realmheart icon; your choice persists on this machine.");
-        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
-        gtk_label_set_width_chars(GTK_LABEL(note), 44); // wrap inside the card
-        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
-        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
-        gtk_box_append(GTK_BOX(inner), note);
-        gtk_box_append(GTK_BOX(card), inner);
-    }
+    // (Agent picture section removed 2026-12-28: the picture is
+    // already changeable from the chat view; duplicating it in
+    // Settings was useless.)
     // Proactivity pause toggle (sentinel file is the mechanism).
     {
         auto* card = make_card("Proactivity");
@@ -9060,7 +9405,7 @@ void CompanionController::build_settings_page() {
         gtk_widget_add_css_class(pause_state_label_,
                                  "realmheart-companion-list-detail");
         gtk_label_set_xalign(GTK_LABEL(pause_state_label_), 0.0f);
-        gtk_widget_set_hexpand(pause_state_label_, TRUE);
+        gtk_widget_set_hexpand(pause_state_label_, FALSE);
         gtk_box_append(GTK_BOX(inner), pause_state_label_);
         pause_btn_ = gtk_button_new_with_label("Pause");
         gtk_widget_add_css_class(pause_btn_, "realmheart-companion-settings-btn");
@@ -9068,35 +9413,6 @@ void CompanionController::build_settings_page() {
                          G_CALLBACK(on_pause_toggle_clicked), this);
         gtk_box_append(GTK_BOX(inner), pause_btn_);
         gtk_box_append(GTK_BOX(card), inner);
-    }
-    // Proactive surfacing mode (sentinel file is the mechanism), as a
-    // two-way segmented pill instead of bare radio rows.
-    {
-        auto* card = make_card("Proactive surfacing");
-        surface_text_btn_ = gtk_toggle_button_new_with_label("Text");
-        surface_voice_btn_ = gtk_toggle_button_new_with_label("Voice");
-        gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(surface_voice_btn_),
-                                    GTK_TOGGLE_BUTTON(surface_text_btn_));
-        for (GtkWidget* btn : {surface_text_btn_, surface_voice_btn_}) {
-            gtk_widget_add_css_class(btn, "realmheart-companion-settings-seg");
-            gtk_widget_set_hexpand(btn, TRUE);
-        }
-        g_signal_connect(surface_voice_btn_, "toggled",
-                         G_CALLBACK(on_surface_mode_toggled), this);
-        g_signal_connect(surface_text_btn_, "toggled",
-                         G_CALLBACK(on_surface_mode_toggled), this);
-        auto* seg_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-        gtk_widget_add_css_class(seg_box, "linked");
-        gtk_box_append(GTK_BOX(seg_box), surface_text_btn_);
-        gtk_box_append(GTK_BOX(seg_box), surface_voice_btn_);
-        gtk_box_append(GTK_BOX(card), seg_box);
-        auto* note = gtk_label_new(
-            "Text pulls the widget down in silence. Voice wakes the "
-            "strip and speaks the reply aloud.");
-        gtk_label_set_wrap(GTK_LABEL(note), TRUE);
-        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
-        gtk_widget_add_css_class(note, "realmheart-companion-list-detail");
-        gtk_box_append(GTK_BOX(card), note);
     }
     // Heartbeat summary (read-only mirror of schedules.yaml + budget).
     {
@@ -9112,8 +9428,47 @@ void CompanionController::build_settings_page() {
         "Deep configuration lives in ~/.config/realmheart/proactivity/config/ "
         "and the onboarding wizard — this page mirrors the glanceable state.");
     gtk_label_set_wrap(GTK_LABEL(footnote), TRUE);
-    gtk_widget_add_css_class(footnote, "realmheart-companion-empty-note");
+    gtk_widget_add_css_class(footnote, "realmheart-companion-list-detail");
+    gtk_widget_add_css_class(
+        footnote, "realmheart-companion-settings-ledger-row");
+    gtk_widget_set_margin_top(footnote, 4);
     gtk_box_append(box, footnote);
+
+    // Screenshot hook: REALMHEART_COMPANION_SETTINGS_SCROLL=0..1
+    // scrolls the settings viewport to that fraction of its range
+    // (synthetic wheel/key input does not reliably reach this
+    // surface; same family as the RAIL_VIEW/DEMO_* hooks above).
+    if (const char* env_scroll =
+            g_getenv("REALMHEART_COMPANION_SETTINGS_SCROLL");
+        env_scroll != nullptr && env_scroll[0] != '\0') {
+        const double frac =
+            std::clamp(g_ascii_strtod(env_scroll, nullptr), 0.0, 1.0);
+        struct ScrollHook {
+            GtkWidget* page;
+            double frac;
+        };
+        auto* hook = new ScrollHook{settings_page_, frac};
+        g_object_ref(settings_page_);
+        g_timeout_add(
+            2500,
+            +[](gpointer data) -> gboolean {
+                auto* hook = static_cast<ScrollHook*>(data);
+                if (auto* scroll = gtk_widget_get_ancestor(
+                        hook->page, GTK_TYPE_SCROLLED_WINDOW);
+                    scroll != nullptr) {
+                    auto* adj = gtk_scrolled_window_get_vadjustment(
+                        GTK_SCROLLED_WINDOW(scroll));
+                    const double range =
+                        gtk_adjustment_get_upper(adj) -
+                        gtk_adjustment_get_page_size(adj);
+                    gtk_adjustment_set_value(adj, range * hook->frac);
+                }
+                g_object_unref(hook->page);
+                delete hook;
+                return G_SOURCE_REMOVE;
+            },
+            hook);
+    }
 }
 
 void CompanionController::refresh_settings_view() {
@@ -9170,11 +9525,22 @@ void CompanionController::refresh_settings_view() {
     }
     if (tts_voice_detail_label_ != nullptr) {
         const services::companion::VoiceConfig& config = voice_config();
+        // Description under the Voice control follows the mode (the
+        // Voice cell shows only the active engine's dropdown).
         gtk_label_set_text(
             GTK_LABEL(tts_voice_detail_label_),
-            config.tts.backend == services::companion::VoiceBackend::Local
-                ? "Pocket TTS \u00b7 English 18.2M \u00b7 27 voices"
-                : "Cloud endpoint voice");
+            config.live_mode == services::companion::LiveVoiceMode::Live
+                ? "Gemini Live voice"
+                : (config.tts.backend ==
+                           services::companion::VoiceBackend::Local
+                       ? "Pocket TTS \u00b7 English 18.2M \u00b7 27 voices"
+                       : "Cloud endpoint voice"));
+    }
+    if (tts_voice_dropdown_ != nullptr && live_voice_dropdown_ != nullptr) {
+        const bool live =
+            voice_config().live_mode == services::companion::LiveVoiceMode::Live;
+        gtk_widget_set_visible(tts_voice_dropdown_, !live);
+        gtk_widget_set_visible(live_voice_dropdown_, live);
     }
     if (tts_voice_dropdown_ != nullptr) {
         const services::companion::VoiceConfig& config = voice_config();
@@ -10035,60 +10401,457 @@ gboolean CompanionController::on_strip_eq_tick(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+namespace {
+
+void attach_preview_gesture(GtkWidget* row, GCallback callback,
+                            gpointer data) {
+    auto* gesture = gtk_gesture_click_new();
+    g_signal_connect(gesture, "pressed", callback, data);
+    gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(gesture));
+}
+
+const char* row_preview_text(GtkWidget* row, const char* key) {
+    const auto* value =
+        static_cast<const char*>(g_object_get_data(G_OBJECT(row), key));
+    return value != nullptr ? value : "";
+}
+
+std::string upper_ascii(std::string text) {
+    for (char& ch : text) {
+        ch = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return text;
+}
+
+// Compact inline × button appended to each list row; stores the
+// removal payload on the button for the modal dialog.
+struct RemovePayload {
+    std::string kind;
+    std::string key;
+    std::string title;
+};
+
+GtkWidget* make_row_remove_button(const std::string& kind,
+                                  const std::string& key,
+                                  const std::string& title,
+                                  gpointer controller, GCallback callback) {
+    auto* btn = gtk_button_new_with_label("\u00d7");
+    gtk_widget_add_css_class(btn, "realmheart-companion-row-remove");
+    gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(btn, "Remove…");
+    g_object_set_data_full(G_OBJECT(btn), "remove-payload",
+                           new RemovePayload{kind, key, title},
+                           +[](gpointer data) {
+                               delete static_cast<RemovePayload*>(data);
+                           });
+    g_signal_connect(btn, "clicked", callback, controller);
+    return btn;
+}
+
+} // namespace
+
+void CompanionController::on_card_row_pressed(GtkGestureClick* gesture,
+                                               gint, gdouble, gdouble,
+                                               gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    GtkWidget* hit =
+        gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    // Gesture lives on the inner content box (so the inline × button
+    // stays clickable); resolve the outer row carrying pv-* data.
+    auto* row = static_cast<GtkWidget*>(
+        g_object_get_data(G_OBJECT(hit), "preview-row"));
+    if (self != nullptr && row != nullptr) {
+        self->show_card_preview(row);
+    }
+}
+
+void CompanionController::on_reminder_row_pressed(GtkGestureClick* gesture,
+                                                   gint, gdouble, gdouble,
+                                                   gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    GtkWidget* hit =
+        gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    auto* row = static_cast<GtkWidget*>(
+        g_object_get_data(G_OBJECT(hit), "preview-row"));
+    if (self != nullptr && row != nullptr) {
+        self->show_reminder_preview(row);
+    }
+}
+
+void CompanionController::on_done_tab_clicked(GtkButton*, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) return;
+    self->reminders_show_done_ = !self->reminders_show_done_;
+    self->refresh_reminders_view();
+}
+
+void CompanionController::on_row_remove_clicked(GtkButton* button,
+                                                 gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const auto* payload = static_cast<const RemovePayload*>(
+        g_object_get_data(G_OBJECT(button), "remove-payload"));
+    if (self == nullptr || payload == nullptr) return;
+    const std::string detail =
+        row_preview_text(gtk_widget_get_parent(GTK_WIDGET(button)), "pv-body");
+    self->open_remove_dialog(payload->kind, payload->key, payload->title,
+                             detail);
+}
+
+void CompanionController::show_card_preview(GtkWidget* row) {
+    if (cards_list_box_ == nullptr || row == nullptr ||
+        cards_preview_title_ == nullptr) {
+        return;
+    }
+    cards_selected_row_ = row;
+    for (GtkWidget* child = gtk_widget_get_first_child(cards_list_box_);
+         child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+        gtk_widget_remove_css_class(
+            child, "realmheart-companion-list-row-selected");
+    }
+    gtk_widget_add_css_class(row,
+                             "realmheart-companion-list-row-selected");
+    if (cards_preview_pane_ != nullptr) {
+        gtk_widget_set_visible(cards_preview_pane_, TRUE);
+    }
+    gtk_label_set_text(GTK_LABEL(cards_preview_chip_),
+                       row_preview_text(row, "pv-chip"));
+    gtk_widget_set_visible(cards_preview_chip_, true);
+    gtk_label_set_text(GTK_LABEL(cards_preview_title_),
+                       row_preview_text(row, "pv-title"));
+    gtk_label_set_text(GTK_LABEL(cards_preview_body_),
+                       row_preview_text(row, "pv-body"));
+    gtk_label_set_text(GTK_LABEL(cards_preview_meta_),
+                       row_preview_text(row, "pv-meta"));
+}
+
+void CompanionController::show_reminder_preview(GtkWidget* row) {
+    if (reminders_list_box_ == nullptr || row == nullptr ||
+        reminders_preview_title_ == nullptr) {
+        return;
+    }
+    reminders_selected_row_ = row;
+    for (GtkWidget* child = gtk_widget_get_first_child(reminders_list_box_);
+         child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+        gtk_widget_remove_css_class(
+            child, "realmheart-companion-list-row-selected");
+    }
+    gtk_widget_add_css_class(row,
+                             "realmheart-companion-list-row-selected");
+    if (reminders_preview_pane_ != nullptr) {
+        gtk_widget_set_visible(reminders_preview_pane_, TRUE);
+    }
+    const bool missed =
+        g_object_get_data(G_OBJECT(row), "pv-missed") != nullptr;
+    const auto set_missed = [](GtkWidget* widget, bool on) {
+        if (on) {
+            gtk_widget_add_css_class(
+                widget, "realmheart-companion-preview-chip-missed");
+        } else {
+            gtk_widget_remove_css_class(
+                widget, "realmheart-companion-preview-chip-missed");
+        }
+    };
+    set_missed(reminders_preview_chip_, missed);
+    gtk_label_set_text(GTK_LABEL(reminders_preview_chip_),
+                       row_preview_text(row, "pv-chip"));
+    gtk_widget_set_visible(reminders_preview_chip_, true);
+    gtk_label_set_text(GTK_LABEL(reminders_preview_title_),
+                       row_preview_text(row, "pv-title"));
+    gtk_label_set_text(GTK_LABEL(reminders_preview_body_),
+                       row_preview_text(row, "pv-body"));
+    if (missed) {
+        gtk_widget_add_css_class(
+            reminders_preview_body_,
+            "realmheart-companion-preview-body-missed");
+    } else {
+        gtk_widget_remove_css_class(
+            reminders_preview_body_,
+            "realmheart-companion-preview-body-missed");
+    }
+    gtk_label_set_text(GTK_LABEL(reminders_preview_meta_),
+                       row_preview_text(row, "pv-meta"));
+}
+
+void CompanionController::migrate_done_reminders() {
+    const std::string root = proactivity_root();
+    const std::string active_path = root + "/state/reminders.json";
+    const std::string done_path = root + "/state/reminders-done.jsonl";
+    StateLock lock(active_path + ".lock");
+    if (lock.fd < 0) {
+        return;
+    }
+    auto items = read_json_array(active_path);
+    std::vector<services::companion::JsonValue> remaining;
+    std::vector<services::companion::JsonValue> done;
+    for (const auto& item : items) {
+        if (!item.is_object()) {
+            continue;
+        }
+        const auto* comp = item.find("completion");
+        const std::string completion =
+            comp != nullptr ? comp->as_string("") : "";
+        std::string lower = completion;
+        for (char& ch : lower) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        const bool pending =
+            lower.empty() || lower == "none" || lower == "null" ||
+            lower == "pending";
+        if (pending) {
+            remaining.push_back(item);
+        } else {
+            done.push_back(item);
+        }
+    }
+    if (done.empty()) {
+        return;
+    }
+    // Dedupe against the archive (idempotent on repeated views).
+    std::set<std::string> archived;
+    for (const auto& entry : read_jsonl_tail(done_path, 2000)) {
+        const std::string key = record_key(entry, "reminder");
+        if (!key.empty()) {
+            archived.insert(key);
+        }
+    }
+    for (const auto& item : done) {
+        const std::string key = record_key(item, "reminder");
+        if (archived.insert(key).second) {
+            append_jsonl_line(done_path, item);
+        }
+    }
+    write_json_array_atomic(active_path, remaining);
+}
+
+void CompanionController::commit_removal(const std::string& kind,
+                                         const std::string& key,
+                                         const std::string& title,
+                                         const std::string& reason) {
+    const std::string root = proactivity_root();
+    using services::companion::JsonValue;
+    const std::string log_path = root + "/state/removal-log.jsonl";
+    const JsonValue entry = JsonValue{JsonValue::Object{
+        {"ts", JsonValue(static_cast<long long>(g_get_real_time() / 1000000))},
+        {"kind", JsonValue(kind)},
+        {"key", JsonValue(key)},
+        {"title", JsonValue(title)},
+        {"reason", JsonValue(reason)},
+    }};
+    append_jsonl_line(log_path, entry);
+
+    // Remove from the active store under flock (reminders.json is an
+    // array; reports.jsonl is append-only, so cards are filtered by
+    // the removal-log key on every refresh instead).
+    if (kind == "reminder") {
+        const std::string active_path = root + "/state/reminders.json";
+        StateLock lock(active_path + ".lock");
+        if (lock.fd >= 0) {
+            auto items = read_json_array(active_path);
+            std::vector<JsonValue> remaining;
+            for (const auto& item : items) {
+                if (!item.is_object() || record_key(item, "reminder") != key) {
+                    remaining.push_back(item);
+                }
+            }
+            if (remaining.size() != items.size()) {
+                write_json_array_atomic(active_path, remaining);
+            }
+        }
+    }
+
+    // Preference bridge (owner 2026-12-28): promote the removal to
+    // proactivity-preferences.md when unpaused; preferences.py
+    // refuses appends while the pause sentinel exists (H-09), so
+    // removal-log.jsonl above is the always-on source of truth.
+    if (!proactivity_paused()) {
+        const char* python = g_find_program_in_path("python3");
+        const std::string script = root + "/scripts/gate/preferences.py";
+        if (python != nullptr && g_file_test(script.c_str(), G_FILE_TEST_EXISTS)) {
+            const std::string action =
+                kind == "reminder" ? "removed-reminder" : "removed-card";
+            const std::string inferred =
+                "User removed " + kind + " '" + title.substr(0, 120) +
+                "'; avoid resurfacing similar items.";
+            GError* error = nullptr;
+            GSubprocess* proc = g_subprocess_new(
+                static_cast<GSubprocessFlags>(
+                    G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                    G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+                &error, python, script.c_str(), "append",
+                "--root", root.c_str(),
+                "--action-class", action.c_str(),
+                "--user-response", reason.c_str(),
+                "--inferred", inferred.c_str(),
+                "--confidence", "1.0",
+                "--source", "widget", nullptr);
+            if (proc != nullptr) {
+                (void)g_subprocess_wait_check(proc, nullptr, nullptr);
+                g_object_unref(proc);
+            } else if (error != nullptr) {
+                g_error_free(error);
+            }
+        }
+    }
+}
+
+void CompanionController::open_remove_dialog(const std::string& kind,
+                                             const std::string& key,
+                                             const std::string& title,
+                                             const std::string& detail) {
+    (void)detail;
+    auto* dialog = gtk_application_window_new(application_);
+    gtk_window_set_decorated(GTK_WINDOW(dialog), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(dialog), FALSE);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(window_));
+    gtk_widget_add_css_class(dialog, "realmheart-companion-remove-window");
+    gtk_widget_set_size_request(dialog, 380, -1);
+
+    auto* frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(frame, "realmheart-companion-remove-dialog");
+    auto* heading = gtk_label_new(
+        kind == "reminder" ? "Remove reminder" : "Remove scheduled job");
+    gtk_widget_add_css_class(heading,
+                             "realmheart-companion-remove-dialog-title");
+    gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
+    gtk_box_append(GTK_BOX(frame), heading);
+    auto* item = gtk_label_new(title.c_str());
+    gtk_widget_add_css_class(item, "realmheart-companion-list-detail");
+    gtk_label_set_wrap(GTK_LABEL(item), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(item), PANGO_ELLIPSIZE_END);
+    gtk_label_set_lines(GTK_LABEL(item), 2);
+    gtk_label_set_xalign(GTK_LABEL(item), 0.0f);
+    gtk_box_append(GTK_BOX(frame), item);
+    auto* reason = gtk_entry_new();
+    gtk_widget_add_css_class(reason, "realmheart-companion-settings-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(reason),
+                                   "Why? (optional — saved for the agent)");
+    gtk_box_append(GTK_BOX(frame), reason);
+    auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    auto* cancel = gtk_button_new_with_label("Cancel");
+    gtk_widget_add_css_class(cancel, "realmheart-companion-settings-btn");
+    g_signal_connect_swapped(cancel, "clicked",
+                             G_CALLBACK(gtk_window_destroy), dialog);
+    gtk_box_append(GTK_BOX(actions), cancel);
+    auto* confirm = gtk_button_new_with_label("Remove");
+    gtk_widget_add_css_class(confirm,
+                             "realmheart-companion-settings-apply-btn");
+    struct RemovePayload {
+        CompanionController* self;
+        std::string kind;
+        std::string key;
+        std::string title;
+        GtkWidget* dialog;
+        GtkWidget* reason;
+    };
+    auto* payload = new RemovePayload{this, kind, key, title, dialog, reason};
+    g_object_set_data_full(G_OBJECT(dialog), "remove-payload", payload,
+                           +[](gpointer data) {
+                               delete static_cast<RemovePayload*>(data);
+                           });
+    g_signal_connect(confirm, "clicked",
+                     G_CALLBACK(+[](GtkButton*, gpointer data) {
+                         auto* dialog = static_cast<GtkWidget*>(data);
+                         auto* payload = static_cast<RemovePayload*>(
+                             g_object_get_data(G_OBJECT(dialog),
+                                               "remove-payload"));
+                         if (payload == nullptr) return;
+                         const std::string text =
+                             gtk_editable_get_text(GTK_EDITABLE(payload->reason));
+                         payload->self->commit_removal(
+                             payload->kind, payload->key, payload->title,
+                             text);
+                         gtk_window_destroy(GTK_WINDOW(payload->dialog));
+                     }),
+                     dialog);
+    gtk_box_append(GTK_BOX(actions), confirm);
+    gtk_box_append(GTK_BOX(frame), actions);
+    gtk_window_set_child(GTK_WINDOW(dialog), frame);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
 void CompanionController::refresh_cards_view() {
     if (cards_list_box_ == nullptr) {
         return;
     }
     clear_box_children(cards_list_box_);
-    auto entries = read_jsonl_tail(proactivity_root() + "/state/reports.jsonl", 30);
-    if (!entries.empty()) {
-        auto* head = gtk_label_new(
-            ("JOB OUTPUT \u00b7 newest first \u00b7 " +
-             std::to_string(entries.size()))
-                .c_str());
-        gtk_widget_add_css_class(head, "realmheart-companion-section-head");
-        gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
-        gtk_box_append(GTK_BOX(cards_list_box_), head);
+    if (cards_heading_box_ != nullptr) {
+        clear_box_children(cards_heading_box_);
     }
-    if (entries.empty()) {
-        auto* empty = gtk_label_new(
-            "No job output yet — cards appear here when scheduled jobs report.");
-        gtk_widget_add_css_class(empty, "realmheart-companion-empty-note");
-        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
-        gtk_box_append(GTK_BOX(cards_list_box_), empty);
+    cards_selected_row_ = nullptr;
+    const std::string root = proactivity_root();
+    const auto removed = read_removed_keys(root + "/state/removal-log.jsonl");
+    auto entries = read_jsonl_tail(root + "/state/reports.jsonl", 30);
+    if (cards_heading_box_ != nullptr) {
+        append_list_page_heading(cards_heading_box_, "Cards",
+                                 "Scheduled job output, newest first.");
+    }
+    // reports.jsonl is append-only; removals are tombstones in
+    // removal-log.jsonl (key = card:<ts>|<title>).
+    std::vector<services::companion::JsonValue> visible;
+    for (const auto& entry : entries) {
+        if (removed.count(record_key(entry, "card")) == 0) {
+            visible.push_back(entry);
+        }
+    }
+    if (visible.empty()) {
+        gtk_box_append(
+            GTK_BOX(cards_list_box_),
+            make_list_empty_state(
+                "No job output yet",
+                "Cards appear here when scheduled jobs report."));
+        if (cards_preview_pane_ != nullptr) {
+            gtk_widget_set_visible(cards_preview_pane_, FALSE);
+        }
         return;
     }
-    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-        auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
-        std::string meta = format_wall_local(json_int_field(*it, "ts") * 1000LL,
-                                             "%d %b %H:%M");
+    GtkWidget* first_row = nullptr;
+    for (auto it = visible.rbegin(); it != visible.rend(); ++it) {
+        const std::string meta = format_wall_local(
+            json_int_field(*it, "ts") * 1000LL, "%d %b %H:%M");
         const std::string kind = json_str_field(*it, "kind");
-        if (!kind.empty()) {
-            meta += " · " + kind;
-        }
-        auto* meta_label = gtk_label_new(meta.c_str());
-        gtk_widget_add_css_class(meta_label, "realmheart-companion-list-time");
-        gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
-        auto* title = gtk_label_new(json_str_field(*it, "title").c_str());
-        gtk_label_set_wrap(GTK_LABEL(title), TRUE);
-        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+        const std::string title_text = json_str_field(*it, "title");
+        const std::string detail = json_str_field(*it, "detail");
+        const std::string key = record_key(*it, "card");
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+        auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_set_hexpand(content, TRUE);
+        auto* title = gtk_label_new(title_text.c_str());
+        gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
         gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
         gtk_widget_add_css_class(title, "realmheart-companion-list-title");
-        gtk_box_append(GTK_BOX(row), meta_label);
-        gtk_box_append(GTK_BOX(row), title);
-        const std::string detail = json_str_field(*it, "detail");
-        if (!detail.empty()) {
-            auto* detail_label = gtk_label_new(detail.c_str());
-            gtk_label_set_wrap(GTK_LABEL(detail_label), TRUE);
-            gtk_label_set_wrap_mode(GTK_LABEL(detail_label),
-                                    PANGO_WRAP_WORD_CHAR);
-            gtk_label_set_xalign(GTK_LABEL(detail_label), 0.0f);
-            gtk_widget_add_css_class(detail_label,
-                                     "realmheart-companion-list-detail");
-            gtk_box_append(GTK_BOX(row), detail_label);
-        }
+        auto* meta_label = gtk_label_new(
+            (kind.empty() ? meta : meta + " \u00b7 " + kind).c_str());
+        gtk_widget_add_css_class(meta_label, "realmheart-companion-list-time");
+        gtk_label_set_ellipsize(GTK_LABEL(meta_label), PANGO_ELLIPSIZE_END);
+        gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
+        gtk_box_append(GTK_BOX(content), title);
+        gtk_box_append(GTK_BOX(content), meta_label);
+        gtk_box_append(GTK_BOX(row), content);
+        gtk_box_append(GTK_BOX(row),
+                       make_row_remove_button("card", key, title_text, this,
+                                              G_CALLBACK(on_row_remove_clicked)));
+        g_object_set_data_full(G_OBJECT(row), "pv-title",
+                               g_strdup(title_text.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "pv-body",
+                               g_strdup(detail.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "pv-meta",
+                               g_strdup(meta.c_str()), g_free);
+        g_object_set_data_full(
+            G_OBJECT(row), "pv-chip",
+            g_strdup(kind.empty() ? "JOB OUTPUT" : upper_ascii(kind).c_str()),
+            g_free);
+        g_object_set_data(G_OBJECT(content), "preview-row", row);
+        attach_preview_gesture(content, G_CALLBACK(on_card_row_pressed), this);
         gtk_box_append(GTK_BOX(cards_list_box_), row);
+        if (first_row == nullptr) {
+            first_row = row;
+        }
+    }
+    if (first_row != nullptr) {
+        show_card_preview(first_row);
     }
 }
 
@@ -10096,17 +10859,38 @@ void CompanionController::refresh_reminders_view() {
     if (reminders_list_box_ == nullptr) {
         return;
     }
+    migrate_done_reminders();
     clear_box_children(reminders_list_box_);
-    auto rows = parse_reminders(proactivity_root() + "/state/reminders.json");
-    if (rows.empty()) {
-        auto* empty = gtk_label_new(
-            "No reminders yet.\n\n"
-            "Reminders you miss will wait here under MISSED, and "
-            "upcoming ones under UPCOMING.");
-        gtk_widget_add_css_class(empty, "realmheart-companion-empty-note");
-        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
-        gtk_box_append(GTK_BOX(reminders_list_box_), empty);
-        return;
+    if (reminders_heading_box_ != nullptr) {
+        clear_box_children(reminders_heading_box_);
+    }
+    reminders_selected_row_ = nullptr;
+    const std::string root = proactivity_root();
+    const auto removed = read_removed_keys(root + "/state/removal-log.jsonl");
+    auto rows = parse_reminders(root + "/state/reminders.json");
+    auto done_entries = read_jsonl_tail(
+        root + "/state/reminders-done.jsonl", 2000);
+    // Filter removed keys from both active and archived rows.
+    std::vector<ReminderRow> active;
+    for (auto& row : rows) {
+        const std::string key = row.id.empty()
+                                    ? ("reminder:" + row.title + "|" +
+                                       std::to_string(row.due_ts))
+                                    : ("reminder:" + row.id);
+        if (removed.count(key) == 0) {
+            row.id = key; // carry full key for the remove button
+            active.push_back(std::move(row));
+        }
+    }
+    std::vector<services::companion::JsonValue> archived;
+    for (const auto& entry : done_entries) {
+        if (removed.count(record_key(entry, "reminder")) == 0) {
+            archived.push_back(entry);
+        }
+    }
+    if (reminders_heading_box_ != nullptr) {
+        append_list_page_heading(reminders_heading_box_, "Reminders",
+                                 "Missed reminders wait here until you see them.");
     }
     const long long now_s = g_get_real_time() / 1000000;
     const auto rel_span = [](long long delta_s) {
@@ -10126,72 +10910,144 @@ void CompanionController::refresh_reminders_view() {
         }
         return delta_s >= 0 ? ("in " + span) : (span + " ago");
     };
-    struct Section {
-        const char* heading;
-        std::vector<const ReminderRow*> items;
+    const auto format_meta = [&](long long due_ts, bool& overdue) {
+        overdue = due_ts > 0 && due_ts < now_s;
+        return due_ts > 0
+                   ? format_wall_local(due_ts * 1000LL, "%d %b %H:%M") +
+                         " \u00b7 " + rel_span(due_ts - now_s)
+                   : std::string("no due time");
     };
-    std::vector<Section> sections{{"MISSED", {}}, {"UPCOMING", {}}, {"DONE", {}}};
-    for (const ReminderRow& entry : rows) {
-        const bool pending = reminder_pending(entry);
-        const bool overdue = pending && entry.due_ts > 0 && entry.due_ts < now_s;
-        if (overdue) {
-            sections[0].items.push_back(&entry);
-        } else if (pending) {
-            sections[1].items.push_back(&entry);
-        } else {
-            sections[2].items.push_back(&entry);
+
+    // Clickable tab row: "Done · N" / "← Active" swaps the list
+    // between active reminders and the separate finished archive.
+    auto* tab = gtk_button_new_with_label(
+        reminders_show_done_
+            ? ("\u2190 Active \u00b7 " + std::to_string(active.size())).c_str()
+            : ("Done \u00b7 " + std::to_string(archived.size())).c_str());
+    gtk_widget_add_css_class(tab, "realmheart-companion-list-tab");
+    gtk_widget_set_halign(tab, GTK_ALIGN_START);
+    g_signal_connect(tab, "clicked", G_CALLBACK(on_done_tab_clicked), this);
+    gtk_box_append(GTK_BOX(reminders_list_box_), tab);
+
+    GtkWidget* first_row = nullptr;
+    const auto append_row = [&](const std::string& key,
+                                const std::string& title_text,
+                                const std::string& meta,
+                                const std::string& state_text,
+                                const std::string& chip,
+                                bool missed, bool done) {
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_add_css_class(row, "realmheart-companion-list-row");
+        if (missed) {
+            gtk_widget_add_css_class(
+                row, "realmheart-companion-list-row-missed");
+        } else if (done) {
+            gtk_widget_add_css_class(
+                row, "realmheart-companion-list-row-done");
+        }
+        auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_set_hexpand(content, TRUE);
+        auto* title = gtk_label_new(title_text.c_str());
+        gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+        gtk_widget_add_css_class(title, "realmheart-companion-list-title");
+        auto* meta_label = gtk_label_new(meta.c_str());
+        gtk_widget_add_css_class(
+            meta_label, missed ? "realmheart-companion-list-missed"
+                               : "realmheart-companion-list-time");
+        gtk_label_set_ellipsize(GTK_LABEL(meta_label), PANGO_ELLIPSIZE_END);
+        gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
+        gtk_box_append(GTK_BOX(content), title);
+        gtk_box_append(GTK_BOX(content), meta_label);
+        gtk_box_append(GTK_BOX(row), content);
+        gtk_box_append(GTK_BOX(row),
+                       make_row_remove_button("reminder", key, title_text,
+                                              this,
+                                              G_CALLBACK(on_row_remove_clicked)));
+        g_object_set_data_full(G_OBJECT(row), "pv-title",
+                               g_strdup(title_text.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "pv-body",
+                               g_strdup(state_text.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "pv-meta",
+                               g_strdup(meta.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "pv-chip",
+                               g_strdup(chip.c_str()), g_free);
+        if (missed) {
+            g_object_set_data(G_OBJECT(row), "pv-missed",
+                              GINT_TO_POINTER(1));
+        }
+        g_object_set_data(G_OBJECT(content), "preview-row", row);
+        attach_preview_gesture(content,
+                               G_CALLBACK(on_reminder_row_pressed), this);
+        gtk_box_append(GTK_BOX(reminders_list_box_), row);
+        if (first_row == nullptr) {
+            first_row = row;
+        }
+    };
+
+    if (reminders_show_done_) {
+        // Finished archive lives in reminders-done.jsonl; newest first.
+        for (auto it = archived.rbegin(); it != archived.rend(); ++it) {
+            bool overdue = false;
+            const std::string meta = format_meta(
+                json_int_field(*it, "due_ts"), overdue);
+            const auto* comp = (*it).find("completion");
+            const std::string completion =
+                comp != nullptr ? comp->as_string("") : "Done";
+            append_row(record_key(*it, "reminder"),
+                       json_str_field(*it, "title"), meta,
+                       completion.empty() ? "Done" : completion,
+                       "DONE", false, true);
+        }
+    } else {
+        struct Section {
+            const char* heading;
+            std::vector<const ReminderRow*> items;
+        };
+        std::vector<Section> sections{{"MISSED", {}}, {"UPCOMING", {}}};
+        for (const ReminderRow& entry : active) {
+            const bool overdue =
+                reminder_pending(entry) && entry.due_ts > 0 &&
+                entry.due_ts < now_s;
+            if (overdue) {
+                sections[0].items.push_back(&entry);
+            } else {
+                sections[1].items.push_back(&entry);
+            }
+        }
+        const auto by_due_desc = [](const ReminderRow* a,
+                                    const ReminderRow* b) {
+            return a->due_ts > b->due_ts;
+        };
+        for (Section& section : sections) {
+            std::sort(section.items.begin(), section.items.end(), by_due_desc);
+            if (section.items.empty()) {
+                continue;
+            }
+            auto* head = gtk_label_new(
+                (std::string(section.heading) + " \u00b7 " +
+                 std::to_string(section.items.size()))
+                    .c_str());
+            gtk_widget_add_css_class(head,
+                                     "realmheart-companion-section-head");
+            gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
+            gtk_box_append(GTK_BOX(reminders_list_box_), head);
+            for (const ReminderRow* entry : section.items) {
+                bool overdue = false;
+                const std::string meta =
+                    format_meta(entry->due_ts, overdue);
+                const std::string state_text =
+                    overdue ? "Missed \u2014 it fired while you were away"
+                            : "Waiting for its time";
+                append_row(entry->id, entry->title, meta, state_text,
+                           section.heading, overdue, false);
+            }
         }
     }
-    const auto by_due_desc = [](const ReminderRow* a, const ReminderRow* b) {
-        return a->due_ts > b->due_ts;
-    };
-    for (Section& section : sections) {
-        std::sort(section.items.begin(), section.items.end(), by_due_desc);
-        if (section.items.empty()) {
-            continue;
-        }
-        auto* head = gtk_label_new(
-            (std::string(section.heading) + " \u00b7 " +
-             std::to_string(section.items.size()))
-                .c_str());
-        gtk_widget_add_css_class(head, "realmheart-companion-section-head");
-        gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
-        gtk_box_append(GTK_BOX(reminders_list_box_), head);
-        for (const ReminderRow* entry : section.items) {
-            const bool pending = reminder_pending(*entry);
-            const bool overdue =
-                pending && entry->due_ts > 0 && entry->due_ts < now_s;
-            auto* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-            gtk_widget_add_css_class(row, "realmheart-companion-list-row");
-            std::string meta;
-            if (entry->due_ts > 0) {
-                meta = format_wall_local(entry->due_ts * 1000LL, "%d %b %H:%M") +
-                       " \u00b7 " + rel_span(entry->due_ts - now_s);
-            } else {
-                meta = "no due time";
-            }
-            auto* meta_label = gtk_label_new(meta.c_str());
-            gtk_widget_add_css_class(
-                meta_label, overdue ? "realmheart-companion-list-missed"
-                                    : "realmheart-companion-list-time");
-            gtk_label_set_xalign(GTK_LABEL(meta_label), 0.0f);
-            auto* title = gtk_label_new(entry->title.c_str());
-            gtk_label_set_wrap(GTK_LABEL(title), TRUE);
-            gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
-            gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-            gtk_widget_add_css_class(title, "realmheart-companion-list-title");
-            auto* state_label = gtk_label_new(
-                pending ? (overdue ? "Missed — it fired while you were away"
-                                   : "Waiting for its time")
-                        : entry->completion.c_str());
-            gtk_widget_add_css_class(state_label,
-                                     "realmheart-companion-list-detail");
-            gtk_label_set_xalign(GTK_LABEL(state_label), 0.0f);
-            gtk_box_append(GTK_BOX(row), meta_label);
-            gtk_box_append(GTK_BOX(row), title);
-            gtk_box_append(GTK_BOX(row), state_label);
-            gtk_box_append(GTK_BOX(reminders_list_box_), row);
-        }
+    if (first_row != nullptr) {
+        show_reminder_preview(first_row);
+    } else if (reminders_preview_pane_ != nullptr) {
+        gtk_widget_set_visible(reminders_preview_pane_, FALSE);
     }
 }
 

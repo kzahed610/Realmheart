@@ -8,7 +8,9 @@
 }
 
 .realmheart-companion-backdrop-fill {
-  color: alpha(@rh_background, 0.96);
+  /* Opaque inside the silhouette (owner-approved 2026-12-27): at
+     0.96, bright content behind the widget ghosted through. */
+  color: @rh_background;
 }
 
 .realmheart-companion-backdrop-contour {
@@ -330,28 +332,40 @@
 }
 
 .realmheart-companion-inbox-card {
-  background-color: @rh_surface_variant;
+  background-color: alpha(@rh_surface_variant, 0.85);
   color: @rh_text;
-  border: 1px solid @rh_outline;
-  border-radius: 10px;
-  padding: 6px 10px;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.28);
+  border-radius: 12px;
+  padding: 9px 12px;
+  box-shadow: inset 0 1px 0 alpha(@rh_text, 0.06),
+              0 4px 12px alpha(@rh_background, 0.40);
 }
 
 .realmheart-companion-inbox-dismiss {
   background-color: transparent;
   color: @rh_text_muted;
-  border: 1px solid @rh_outline;
-  border-radius: 8px;
-  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+.realmheart-companion-inbox-dismiss:hover {
+  color: @rh_error;
+  border-color: alpha(@rh_error, 0.5);
+  background-color: alpha(@rh_error, 0.10);
 }
 
 .realmheart-companion-inbox-never {
   background-color: transparent;
   color: @rh_text_muted;
-  border: 1px solid @rh_outline;
-  border-radius: 8px;
-  padding: 2px 8px;
+  border: 1px solid alpha(@rh_text_muted, 0.4);
+  border-radius: 999px;
+  padding: 3px 10px;
   font-size: 11px;
+}
+.realmheart-companion-inbox-never:hover {
+  color: @rh_taskbar_gold;
+  border-color: alpha(@rh_taskbar_gold, 0.6);
+  background-color: alpha(@rh_taskbar_gold, 0.10);
 }
 
 /* Hybrid chrome (2026-12-12): Medallion Court x Command Deck.
@@ -576,10 +590,10 @@
 }
 .realmheart-companion-section-head {
   color: @rh_taskbar_gold;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.18em;
-  padding: 10px 2px 2px;
+  padding: 8px 9px 3px;
 }
 .realmheart-companion-row-user {
   color: @rh_text;
@@ -591,39 +605,157 @@
   padding: 7px 12px;
 }
 
-/* Hybrid rail list views (Cards / Reminders). */
+/* Hybrid rail list views (Cards / Reminders) — master-detail
+   (prototype C, owner-picked 2026-12-28): compact list column
+   (title + mono meta per row, gold selection) + reading preview
+   pane right of a hairline. State reads from type colour (pink
+   meta = missed, muted title = done). */
 .realmheart-companion-list-row {
-  background-color: @rh_surface_variant;
-  border: 1px solid @rh_outline;
-  border-radius: 10px;
-  padding: 8px 12px;
+  background-color: transparent;
+  border-radius: 8px;
+  padding: 6px 9px;
+  margin: 0 0 2px;
+}
+.realmheart-companion-list-row-selected {
+  background-color: alpha(@rh_taskbar_gold, 0.10);
+  box-shadow: inset 0 0 0 1px alpha(@rh_taskbar_gold, 0.28);
+}
+/* Inline remove button + clickable Done tab (owner 2026-12-28). */
+.realmheart-companion-row-remove {
+  background-image: none;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  color: alpha(@rh_text_muted, 0.7);
+  font-size: 14px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  transition: background-color 180ms ease, color 180ms ease;
+}
+.realmheart-companion-row-remove:hover {
+  color: @rh_error;
+  background-color: alpha(@rh_error, 0.14);
+}
+.realmheart-companion-row-remove:active {
+  background-color: alpha(@rh_error, 0.24);
+}
+.realmheart-companion-list-tab {
+  background-image: none;
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid alpha(@rh_outline, 0.55);
+  border-radius: 8px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+.realmheart-companion-list-tab:hover {
+  color: @rh_taskbar_gold;
+  border-color: alpha(@rh_taskbar_gold, 0.55);
+  background-color: alpha(@rh_taskbar_gold, 0.08);
+}
+.realmheart-companion-remove-window {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+}
+.realmheart-companion-remove-dialog {
+  background-color: @rh_background;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.45);
+  border-radius: 14px;
+  padding: 18px 20px 16px;
+  box-shadow: 0 8px 28px alpha(@rh_background, 0.65);
+}
+.realmheart-companion-remove-dialog-title {
+  color: @rh_taskbar_gold;
+  font-size: 15px;
+  font-weight: 700;
+}
+.realmheart-companion-preview-pane {
+  border-left: 1px solid alpha(@rh_outline, 0.5);
+  padding-left: 14px;
+  padding-top: 2px;
+}
+.realmheart-companion-preview-chip {
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-family: monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: @rh_taskbar_gold;
+}
+.realmheart-companion-preview-chip-missed {
+  border-color: alpha(@rh_error, 0.55);
+  color: @rh_error;
+}
+.realmheart-companion-preview-title {
+  color: @rh_text;
+  font-size: 18px;
+  font-weight: 700;
+}
+.realmheart-companion-preview-body {
+  color: alpha(@rh_text, 0.90);
+  font-size: 13.5px;
+}
+.realmheart-companion-preview-body-missed {
+  color: @rh_error;
+}
+.realmheart-companion-preview-meta {
+  color: @rh_text_muted;
+  font-family: monospace;
+  font-size: 10.5px;
+  margin-top: 6px;
+}
+.realmheart-companion-list-row-done .realmheart-companion-list-title {
+  color: @rh_text_muted;
 }
 .realmheart-companion-list-time {
   color: @rh_text_muted;
   font-family: monospace;
   font-size: 10px;
   letter-spacing: 0.06em;
+  margin-bottom: 1px;
 }
 .realmheart-companion-list-missed {
-  color: #f38ba8;
+  color: @rh_error;
   font-family: monospace;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.06em;
+  margin-bottom: 1px;
 }
 .realmheart-companion-list-title {
   color: @rh_text;
   font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 1px;
 }
 .realmheart-companion-list-detail {
-  color: @rh_text_muted;
-  font-size: 11.5px;
+  color: alpha(@rh_text, 0.78);
+  font-size: 12.5px;
 }
 .realmheart-companion-empty-note {
   color: @rh_text_muted;
   font-style: italic;
   font-size: 12.5px;
   padding: 18px 10px;
+}
+/* Intentional empty state (redesign v2): typographic block inside
+   the page panel — fixed diamond glyph, title, one detail line.
+   The panel container provides the structure; nothing is boxed. */
+.realmheart-companion-empty-state {
+  padding: 20px 14px 18px;
+}
+.realmheart-companion-empty-title {
+  color: @rh_text;
+  font-size: 14px;
+  font-weight: 700;
 }
 
 /* Settings page (redesigned): gold-diamond section cards over the
@@ -634,7 +766,7 @@
   font-family: "Roboto", "Cantarell", sans-serif;
   font-size: 19px;
   font-weight: 700;
-  padding: 4px 2px 0px;
+  padding: 1px 2px 0px;
 }
 .realmheart-companion-settings-rule {
   min-height: 1px;
@@ -642,68 +774,132 @@
   margin-top: 2px;
   margin-bottom: 4px;
 }
-.realmheart-companion-settings-card {
-  background-color: @rh_surface_variant;
-  border: 1px solid @rh_outline;
-  border-radius: 16px;
-  padding: 13px 16px 14px;
+/* Configure surface — Ledger (prototype A, owner-picked
+   2026-12-28): sections are ruled rows on the backdrop. Fixed
+   tracked-caps name column left, controls right; a single top
+   hairline separates sections. No boxes. */
+.realmheart-companion-settings-ledger-row {
+  border-top: 1px solid alpha(@rh_outline, 0.5);
+  /* Divider breathing (owner 2026-12-28): 12px below the line +
+     6px page spacing above it = 18px total around the divider. */
+  padding-top: 12px;
 }
-.realmheart-companion-settings-card-hero {
-  border-color: alpha(@rh_taskbar_gold, 0.45);
-  box-shadow: 0 0 0 1px alpha(@rh_taskbar_gold, 0.14), inset 0 0 28px alpha(@rh_taskbar_gold, 0.06);
-}
-.realmheart-companion-settings-dia {
-  color: @rh_taskbar_gold;
-  font-size: 10px;
-}
-.realmheart-companion-settings-card-title {
-  color: @rh_text;
+.realmheart-companion-settings-ledger-name {
+  color: alpha(@rh_text, 0.92);
   font-family: "Roboto", "Cantarell", sans-serif;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
+  letter-spacing: 0.08em;
+  padding-top: 15px;
+}
+/* Hairline between control groups inside a card (e.g. above the
+   Live disclosure footnote). */
+.realmheart-companion-settings-group-sep {
+  min-height: 1px;
+  background-image: linear-gradient(90deg, transparent, alpha(@rh_taskbar_gold, 0.30), transparent);
+  margin: 2px 0;
+}
+/* Gold treatment for the bridge-context GtkSwitch (stock Adwaita
+   blue clashed with the gold pill system). */
+.realmheart-companion-settings-switch {
+  background-color: alpha(@rh_text, 0.12);
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 999px;
+  /* Small switch (owner 2026-12-28): trough + slider shrink
+     together — trough-only shrinks made the dot overflow.
+     44x24 with an 18px-capped slider: dot stays inside (zoom-verified). */
+  min-width: 44px;
+  min-height: 24px;
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+.realmheart-companion-settings-switch:checked {
+  background-color: @rh_taskbar_gold;
+  border-color: transparent;
+}
+.realmheart-companion-settings-switch slider {
+  /* Gold dot when OFF (owner 2026-12-28); dark when checked (see
+     :checked rule). Adwaita paints its own gradient via
+     background-image on `slider`, which covers background-color —
+     so strip background-image + box-shadow before setting the
+     flat gold fill. 16px circle via margins in the 24px track. */
+  background-image: none;
+  background-color: @rh_taskbar_gold;
+  box-shadow: none;
+  border: none;
+  border-radius: 999px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 4px 2px;
+}
+.realmheart-companion-settings-switch:checked slider {
+  background-image: none;
+  background-color: #20180a;
+  box-shadow: none;
+}
+.realmheart-companion-settings-switch:focus-visible {
+  outline: 2px solid alpha(@rh_taskbar_gold, 0.7);
+  outline-offset: 2px;
+}
+/* Consistent gold keyboard focus across the pill controls. */
+.realmheart-companion-settings-btn:focus-visible,
+.realmheart-companion-settings-phrase-btn:focus-visible,
+.realmheart-companion-settings-apply-btn:focus-visible,
+.realmheart-companion-settings-seg:focus-visible,
+.realmheart-companion-settings-dropdown > button:focus-visible {
+  outline: 2px solid alpha(@rh_taskbar_gold, 0.7);
+  outline-offset: 2px;
 }
 .realmheart-companion-settings-caption {
   color: alpha(@rh_text_muted, 0.85);
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.16em;
-  padding-top: 3px;
+  padding-top: 2px;
 }
 .realmheart-companion-settings-btn {
   background-image: none;
   background-color: alpha(@rh_taskbar_gold, 0.06);
   color: @rh_text;
   border: 1px solid alpha(@rh_taskbar_gold, 0.35);
-  border-radius: 999px;
-  padding: 5px 16px;
+  border-radius: 8px;
+  padding: 2px 10px;
   font-size: 12px;
   font-weight: 700;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 .realmheart-companion-settings-btn:hover {
-  color: @rh_taskbar_gold;
   border-color: @rh_taskbar_gold;
-  background-color: alpha(@rh_taskbar_gold, 0.14);
-  box-shadow: 0 0 12px alpha(@rh_taskbar_gold, 0.35);
+  background-color: alpha(@rh_taskbar_gold, 0.16);
+  color: @rh_taskbar_gold;
+}
+.realmheart-companion-settings-btn:active {
+  background-color: alpha(@rh_taskbar_gold, 0.26);
+  border-color: @rh_taskbar_gold;
+  color: @rh_taskbar_gold;
 }
 /* Resting wake-phrase display: a pill naming the current phrase,
    in the widget's plain sans (the serif italic read poorly at
    this size), gold only as accent. */
 .realmheart-companion-settings-phrase-btn {
   background-image: none;
-  background-color: alpha(@rh_taskbar_gold, 0.08);
+  background-color: alpha(@rh_taskbar_gold, 0.12);
   color: @rh_text;
   border: 1px solid alpha(@rh_taskbar_gold, 0.4);
-  border-radius: 999px;
-  padding: 7px 14px;
+  border-radius: 8px;
+  padding: 3px 9px;
   font-family: "Roboto", "Cantarell", sans-serif;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 .realmheart-companion-settings-phrase-btn:hover {
-  color: @rh_taskbar_gold;
   border-color: @rh_taskbar_gold;
-  background-color: alpha(@rh_taskbar_gold, 0.14);
-  box-shadow: 0 0 12px alpha(@rh_taskbar_gold, 0.35);
+  background-color: alpha(@rh_taskbar_gold, 0.18);
+  color: @rh_taskbar_gold;
+}
+.realmheart-companion-settings-phrase-btn:active {
+  background-color: alpha(@rh_taskbar_gold, 0.26);
+  color: @rh_taskbar_gold;
 }
 /* Apply: solid gold pill, the one filled control on the card —
    contrasts against the ghost Cancel beside it (same solid-gold
@@ -713,30 +909,82 @@
   background-color: @rh_taskbar_gold;
   color: #20180a;
   border: 1px solid @rh_taskbar_gold;
-  border-radius: 999px;
-  padding: 5px 16px;
+  border-radius: 8px;
+  padding: 3px 10px;
   font-size: 12px;
   font-weight: 700;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 .realmheart-companion-settings-apply-btn:hover {
   background-color: #ffdf8a;
-  box-shadow: 0 0 12px alpha(@rh_taskbar_gold, 0.55);
+}
+.realmheart-companion-settings-apply-btn:active {
+  background-color: #e8bd45;
 }
 .realmheart-companion-settings-entry {
   background-image: none;
-  background-color: alpha(@rh_text, 0.07);
+  background-color: alpha(@rh_text, 0.10);
   color: @rh_text;
   border: 1px solid alpha(@rh_taskbar_gold, 0.35);
-  border-radius: 999px;
-  padding: 6px 16px;
-  font-size: 13px;
+  border-radius: 8px;
+  /* Compact text bars (owner 2026-12-28): 6px horizontal, 4px
+     vertical padding; GTK's Adwaita min-height is overridden so
+     height follows the text + padding instead of a fixed tall box. */
+  padding: 4px 6px;
+  /* Override GTK theme's built-in entry min-width (150px), which
+     otherwise wins over gtk_widget_set_size_request. */
+  min-width: 1px;
+  min-height: 1px;
+  font-size: 12px;
+  line-height: 1.0;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 entry.realmheart-companion-settings-entry:focus,
 entry.realmheart-companion-settings-entry:focus-within {
   border-color: @rh_taskbar_gold;
   outline-style: none;
   outline-color: alpha(@rh_taskbar_gold, 0.8);
-  box-shadow: inset 0 0 0 1px alpha(@rh_taskbar_gold, 0.55), 0 0 10px alpha(@rh_taskbar_gold, 0.35);
+  box-shadow: inset 0 0 0 1px alpha(@rh_taskbar_gold, 0.55);
+}
+/* Compact phrase bars (owner 2026-12-28): GtkEntry has a hard
+   150px C-level minimum width, so a clipped wrapper draws the
+   visible bar (90px / 150px) while the borderless entry inside
+   keeps every signal and handler unchanged. */
+.realmheart-companion-settings-entry-shell {
+  overflow: hidden;
+  background-color: alpha(@rh_text, 0.10);
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 8px;
+  padding: 0;
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+.realmheart-companion-settings-entry-shell:focus-within {
+  border-color: @rh_taskbar_gold;
+}
+.realmheart-companion-settings-entry-shell-phrase {
+  width: 100px;
+  min-width: 100px;
+  max-width: 100px;
+}
+.realmheart-companion-settings-entry-shell-command {
+  width: 150px;
+  min-width: 150px;
+  max-width: 150px;
+}
+.realmheart-companion-settings-entry-bare {
+  background-image: none;
+  background-color: transparent;
+  color: @rh_text;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  padding: 5px 7px;
+  min-height: 0;
+  font-size: 12px;
+}
+.realmheart-companion-settings-entry-bare selection {
+  background-color: alpha(@rh_taskbar_gold, 0.4);
+  color: @rh_text;
 }
 .realmheart-companion-settings-entry selection {
   background-color: alpha(@rh_taskbar_gold, 0.4);
@@ -744,38 +992,63 @@ entry.realmheart-companion-settings-entry:focus-within {
 }
 .realmheart-companion-settings-dropdown {
   background-image: none;
-  background-color: alpha(@rh_text, 0.07);
+  background-color: alpha(@rh_text, 0.10);
   border: 1px solid alpha(@rh_taskbar_gold, 0.35);
-  border-radius: 999px;
-  padding: 3px 8px;
+  border-radius: 8px;
+  padding: 1px 5px;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 .realmheart-companion-settings-dropdown > button {
   background: transparent;
   border: none;
   box-shadow: none;
   color: @rh_text;
-  font-size: 13px;
-  padding: 4px 8px;
+  font-size: 12.5px;
+  padding: 2px 5px;
+  transition: color 180ms ease, background-color 180ms ease;
 }
 .realmheart-companion-settings-dropdown:hover {
   border-color: @rh_taskbar_gold;
 }
-/* Segmented Text/Voice pill pair. */
+.realmheart-companion-settings-dropdown > button:active {
+  color: @rh_taskbar_gold;
+}
+/* Segmented Text/Voice pair — same button language as every other
+   settings control (owner 2026-12-28): flat fills, gold border on
+   the active one, no glow, smooth transitions. The two buttons are
+   separate pills with an 18px gap (see seg_box spacing in code). */
 .realmheart-companion-settings-seg {
   background-image: none;
-  background-color: alpha(@rh_text, 0.05);
+  background-color: alpha(@rh_text, 0.10);
   color: alpha(@rh_text_muted, 0.9);
-  border: 1px solid @rh_outline;
-  border-radius: 999px;
-  padding: 6px 14px;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.35);
+  border-radius: 8px;
+  padding: 4px 10px;
   font-size: 12.5px;
   font-weight: 700;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+.realmheart-companion-settings-seg:hover {
+  color: @rh_text;
+  border-color: alpha(@rh_taskbar_gold, 0.65);
+  background-color: alpha(@rh_text, 0.16);
 }
 .realmheart-companion-settings-seg:checked {
-  background-color: alpha(@rh_taskbar_gold, 0.22);
-  color: @rh_taskbar_gold;
-  border-color: alpha(@rh_taskbar_gold, 0.6);
-  box-shadow: inset 0 0 12px alpha(@rh_taskbar_gold, 0.18);
+  /* Selected = entire button solid gold (owner 2026-12-28: bring
+     back the full-gold selected state), flat, no glow. */
+  background-color: @rh_taskbar_gold;
+  background-image: none;
+  color: #20180a;
+  border-color: @rh_taskbar_gold;
+  box-shadow: none;
+}
+.realmheart-companion-settings-seg:checked:hover {
+  background-color: #ffdf8a;
+  background-image: none;
+  box-shadow: none;
+}
+.realmheart-companion-settings-seg:active {
+  background-color: alpha(@rh_taskbar_gold, 0.18);
 }
 .realmheart-companion-strip {
   background-color: @rh_surface_variant;
