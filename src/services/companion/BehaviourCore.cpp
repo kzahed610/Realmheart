@@ -343,14 +343,17 @@ void BehaviourCore::clear_quiet_hold() {
     has_pending_nudge_ = false;
     pending_nudge_text_.clear();
     held_reply_text_.clear();
+    held_reply_from_voice_ = false;
 }
 
-void BehaviourCore::surface_nudge(std::vector<Effect>& effects, const std::string& text) {
+void BehaviourCore::surface_nudge(std::vector<Effect>& effects, const std::string& text,
+                                  bool from_voice) {
     if (voice_active_) {
         state_ = CompanionState::Speaking;
         Effect speak;
         speak.kind = EffectKind::SpeakText;
         speak.text = text;
+        speak.from_voice = from_voice;
         effects.push_back(std::move(speak));
         return;
     }
@@ -358,6 +361,7 @@ void BehaviourCore::surface_nudge(std::vector<Effect>& effects, const std::strin
     Effect nudge;
     nudge.kind = EffectKind::PresentNudge;
     nudge.text = text;
+    nudge.from_voice = from_voice;
     effects.push_back(std::move(nudge));
     Effect show;
     show.kind = EffectKind::ShowWidget;
@@ -641,6 +645,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
         if (quiet_active_) {
             // Quiet precedence over voice: never speak a held reply aloud.
             held_reply_text_ = text;
+            held_reply_from_voice_ = from_voice;
             state_ = CompanionState::QuietHeld;
             quiet_phase_ = QuietPhase::AwaitingHiddenReply;
             has_pending_nudge_ = false;
@@ -668,6 +673,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
             Effect speak;
             speak.kind = EffectKind::SpeakText;
             speak.text = text;
+            speak.from_voice = from_voice;
             effects.push_back(std::move(speak));
             return;
         }
@@ -684,6 +690,8 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
     if (state_ == CompanionState::QuietHeld && !token.empty() && token == quiet_turn_token_) {
         const bool no_reply = failed || is_no_reply(text);
         const std::string held = held_reply_text_;
+        // Captured before any clear_quiet_hold() below wipes the origin.
+        const bool held_from_voice = held_reply_from_voice_;
 
         if (quiet_phase_ == QuietPhase::AwaitingHiddenReply) {
             quiet_turn_token_.clear();
@@ -698,6 +706,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                         Effect speak;
                         speak.kind = EffectKind::SpeakText;
                         speak.text = held;
+                        speak.from_voice = held_from_voice;
                         effects.push_back(std::move(speak));
                     } else {
                         state_ = CompanionState::IdleVisible;
@@ -714,7 +723,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                 quiet_phase_ = QuietPhase::AwaitingQuietExit;
             } else {
                 clear_quiet_hold();
-                surface_nudge(effects, text);
+                surface_nudge(effects, text, held_from_voice);
                 flush_queued_cards(effects);
             }
             return;
@@ -735,6 +744,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                     Effect speak;
                     speak.kind = EffectKind::SpeakText;
                     speak.text = held;
+                    speak.from_voice = held_from_voice;
                     effects.push_back(std::move(speak));
                 } else {
                     state_ = CompanionState::IdleVisible;
@@ -746,7 +756,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
                 flush_queued_cards(effects);
             } else {
                 clear_quiet_hold();
-                surface_nudge(effects, text);
+                surface_nudge(effects, text, held_from_voice);
                 flush_queued_cards(effects);
             }
             return;
@@ -787,8 +797,9 @@ void BehaviourCore::handle_quiet_context(std::vector<Effect>& effects, bool acti
     if (quiet_phase_ == QuietPhase::AwaitingQuietExit) {
         if (has_pending_nudge_) {
             const std::string nudge_text = pending_nudge_text_;
+            const bool nudge_from_voice = held_reply_from_voice_;
             clear_quiet_hold();
-            surface_nudge(effects, nudge_text);
+            surface_nudge(effects, nudge_text, nudge_from_voice);
         } else {
             quiet_phase_ = QuietPhase::AwaitingNudgeReply;
             Effect hidden;

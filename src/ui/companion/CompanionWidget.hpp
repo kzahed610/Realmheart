@@ -293,6 +293,20 @@ private:
                                std::uint64_t generation);
     void pump_hidden_queue();
     void settle_outstanding_token(const std::string& token, bool failed, bool not_admitted = false);
+    // Foreign-turn surfacing (owner ask 2026-12-28): replies that did
+    // not originate from a widget-owned normal turn — gateway-injected
+    // HOME completions, external hidden-turn replies, detached LIVE
+    // delegation results — surface here via the CHOSEN method: Voice
+    // preference routes through the live desk (Live active/selected)
+    // or Standard TTS; otherwise the text widget reveals. Paused /
+    // quiet contexts hold (transcript record + pending stash, no
+    // reveal or speech) — except user_owned results (detached
+    // delegations answering the user's own spoken request), which the
+    // pause sentinel never blocks (quiet still holds them).
+    // transcript_text empty = caller already recorded it. Returns true
+    // when delivered by voice.
+    bool surface_incoming_reply(const std::string& spoken_text,
+                                const std::string& transcript_text, bool user_owned = false);
     [[nodiscard]] std::string monitor_connector() const;
     [[nodiscard]] int monitor_scale_factor() const;
     [[nodiscard]] std::pair<int, int> monitor_geometry_size() const;
@@ -325,6 +339,14 @@ private:
     static void on_mark_right_clicked(GtkGestureClick* gesture, int n_press,
                                       double x, double y, gpointer data);
     void start_manual_voice();
+    // Manual-voice capture plumbing (owner ask 2026-12-28): the morph
+    // mic button must not depend on the wake spotter succeeding.
+    // start_voice_capture_only() is the shared parec starter;
+    // ensure_voice_capture() is its idempotent manual-path wrapper.
+    bool start_voice_capture_only();
+    bool ensure_voice_capture();
+    // Standard-mode listen entry shared by wake and manual starts.
+    void enter_standard_listening();
     void refresh_readouts();
     void set_renewal_visible(bool visible);
     void select_rail_view(const std::string& view);
@@ -555,6 +577,11 @@ private:
         bool external = false; // ext-hidden-* tokens only (TTL applies)
         std::string text;      // external: queued message (for one requeue)
         bool requeued = false;
+        // External hidden turns only: a non-NO_REPLY completion surfaces
+        // through surface_incoming_reply (chosen Text/Voice/Live method).
+        // System-note turns (mute-cutoff note) leave this false: their
+        // replies stay dropped, as before.
+        bool surface_reply = false;
     };
     std::map<std::string, OutstandingInfo> outstanding_tokens_;
     bool gateway_reachable_ = false;
@@ -845,7 +872,12 @@ private:
     gint64 session_started_wall_ms_ = 0; // H11 session anchor (first reachable)
     gint64 hidden_hold_until_us_ = 0; // busy/not-admitted hold: pump suppressed until then
     guint hidden_hold_source_id_ = 0;
-    std::deque<std::pair<std::string, bool>> pending_hidden_; // (text, already-requeued)
+    struct PendingHidden {
+        std::string text;
+        bool requeued = false;      // already consumed its one retry
+        bool surface_reply = false; // completion surfaces (see OutstandingInfo)
+    };
+    std::deque<PendingHidden> pending_hidden_;
 
     // Panel socket listener (plugin transport): newline-JSON over UDS.
     struct CaptureFlight {

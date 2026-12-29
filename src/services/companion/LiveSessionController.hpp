@@ -31,6 +31,10 @@ struct LiveControllerConfig {
     GeminiLiveConfig gemini;
     BridgeConfig bridge;      // LIVE lane: title LIVE + session-pin-live.json
     std::string api_key;      // companion GEMINI_API_KEY (never logged)
+    // Live store dir (transcript.jsonl + summary.txt): named in the
+    // delegation frame so the LIVE agent can read full conversation
+    // context on demand. Empty = pointer omitted (tests).
+    std::string live_store_dir;
     ByteStreamFactory gemini_transport_factory; // test injection (socketpair)
     HttpPoster gemini_poster;                   // test injection (mint)
 };
@@ -96,9 +100,11 @@ private:
     std::deque<std::pair<std::int64_t, long long>> entries_;
 };
 
-// Spoken-clean a Hermes delegation result for verbatim relay: strip light
-// markdown, collapse whitespace, cap at ~90 words (opening sentences to
-// ~60 words + pointer, preserving a trailing question). Pure/testable.
+// Spoken-clean a Hermes delegation result for relay to the live model:
+// strip light markdown, collapse whitespace. The agent is instructed
+// (frame guidance) to stay under 300 words; this cleaner's 2000-word
+// bound is only a disaster backstop (opening sentences to ~1800 words
+// + short-version tail, preserving a trailing question). Pure/testable.
 [[nodiscard]] std::string live_clean_spoken_reply(const std::string& text);
 
 class LiveSessionController {
@@ -176,6 +182,10 @@ private:
     bool delegation_ack_pending_ = false;
     std::chrono::steady_clock::time_point delegation_ack_deadline_{};
     void append_context(bool from_user, const std::string& fragment);
+    // Transcript/summary pointer sentence for delegation frames:
+    // full guidance in the primer, one-liner in short frames/alerts.
+    // Empty when no store dir is configured.
+    [[nodiscard]] std::string live_transcript_pointer(bool full_guidance) const;
     [[nodiscard]] std::string context_tail(std::size_t max_chars) const;
     [[nodiscard]] std::vector<LiveSeedTurn> reseed_turns() const;
 
@@ -210,6 +220,12 @@ private:
         std::string accumulated;
         bool cancelled = false;
         bool superseded = false;
+        // Epoch ended (mute/close) while this delegation was running:
+        // the Hermes turn is deliberately NOT cancelled — it detaches.
+        // Its completion arrives as DelegationFinished with no live
+        // epoch (widget surfaces it by the chosen method), or relays
+        // into a later epoch if one started meanwhile.
+        bool detached = false;
     };
     std::optional<Delegation> delegation_;
     long long delegation_seq_ = 0;

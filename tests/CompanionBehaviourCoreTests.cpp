@@ -243,9 +243,31 @@ void test_voice_reply_speaks_after_widget_closed() {
     require(show != nullptr && show->user_initiated,
             "voice reply surfacing is user-initiated (pause-exempt)");
     require(speak != nullptr && speak->text == "it is noon", "voice reply spoken text");
+    require(speak != nullptr && speak->from_voice,
+            "voice-origin SpeakText is stamped from_voice");
     require(!effects.empty() && effects.front().kind == EffectKind::ShowWidget &&
                 effects.size() > 1 && effects[1].kind == EffectKind::SpeakText,
             "show precedes speak so the surface is up before audio starts");
+}
+
+// Typed-origin replies surface via Standard even while a live epoch is
+// active (owner 2026-12-28): the completion's SpeakText is stamped
+// from_voice=false so the widget never injects it into the live model.
+void test_typed_reply_during_live_epoch_stamps_standard() {
+    BehaviourCore core = landed();
+    core.handle(CompanionEvent::live_session_started());
+    require(core.live_active() && core.voice_active(), "typed-during-live: epoch flags set");
+    auto effects = core.handle(CompanionEvent::prompt_submit_requested("typed question"));
+    const std::string token = token_of(effects, EffectKind::SendPrompt);
+    require(!token.empty(), "typed turn during live epoch is sent (HOME lane)");
+    require(core.live_active(), "typed submit does not end the epoch by itself");
+
+    effects = core.handle(CompanionEvent::reply_completed("a written answer", token));
+    const Effect* speak = find_kind(effects, EffectKind::SpeakText);
+    require(speak != nullptr && speak->text == "a written answer",
+            "typed reply during live still speaks (Standard takeover)");
+    require(speak != nullptr && !speak->from_voice,
+            "typed-origin SpeakText stamped from_voice=false");
 }
 
 // Live epoch lifecycle (Phase 3a): start from hidden enters Listening with
@@ -1576,6 +1598,7 @@ int main() {
     test_open_close_and_text_turn();
     test_reply_arrives_while_widget_closed();
     test_voice_reply_speaks_after_widget_closed();
+    test_typed_reply_during_live_epoch_stamps_standard();
     test_live_session_lifecycle();
     test_hidden_submit_is_implicit_open();
     test_quiet_handshake_no_reply_then_exit_nudge();

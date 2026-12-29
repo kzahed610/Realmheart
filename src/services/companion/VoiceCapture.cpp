@@ -5,6 +5,7 @@
 #include <gio/gio.h>
 
 #include <array>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -129,11 +130,36 @@ bool VoiceCapture::start(FrameCallback on_frame, ErrorCallback on_error) {
     std::string device =
         source_env != nullptr && source_env[0] != '\0' ? source_env : "@DEFAULT_SOURCE@";
     if (device != "@DEFAULT_SOURCE@") {
+        // Existence via the short source list: `pactl get-source-info
+        // <name>` fails for EVERY source (name and index) on this
+        // PipeWire build (owner-hit 2026-12-28: dbgout.monitor and the
+        // pinned BT mic alike) — the old check therefore always fell
+        // back to the default source and silently ignored the pin.
+        // `list sources short` (tab-separated, name in field 2) works.
         core::CommandOptions options;
         options.deadline = std::chrono::milliseconds(2000);
         const core::CommandResult check =
-            core::run_capture({"pactl", "get-source-info", device}, options);
-        if (!check.succeeded()) {
+            core::run_capture({"pactl", "list", "sources", "short"}, options);
+        bool present = false;
+        if (check.succeeded()) {
+            std::istringstream lines(check.output);
+            std::string line;
+            while (std::getline(lines, line)) {
+                const std::size_t tab = line.find('\t');
+                if (tab == std::string::npos) {
+                    continue;
+                }
+                const std::size_t tab2 = line.find('\t', tab + 1);
+                const std::string name =
+                    line.substr(tab + 1, tab2 == std::string::npos ? std::string::npos
+                                                                    : tab2 - tab - 1);
+                if (name == device) {
+                    present = true;
+                    break;
+                }
+            }
+        }
+        if (!present) {
             g_warning("voice capture: pinned source '%s' unavailable; using default source",
                       device.c_str());
             device = "@DEFAULT_SOURCE@";

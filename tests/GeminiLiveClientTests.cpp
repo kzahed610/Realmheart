@@ -419,6 +419,9 @@ void test_usage_and_close_classification() {
     require(quota.quota && quota.final, "quota close is quota+final");
     const auto auth = classify_gemini_close(1008, "Session closed due to client inactivity.");
     require(auth.final && !auth.quota, "1008 inactivity is final, not quota");
+    const auto denied = classify_gemini_close(1008, "Permission denied on the service.");
+    require(denied.quota && denied.final,
+            "1008 permission-denied is quota-degrade (owner-hit 2026-12-28)");
     const auto drop = classify_gemini_close(1006, "");
     require(!drop.final && !drop.quota, "abnormal drop is reconnectable");
 }

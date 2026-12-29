@@ -105,6 +105,11 @@ struct Effect {
     // by the proactivity pause sentinel — that gate is for proactive
     // surfacing, never for answers to the user's own messages.
     bool user_initiated = false;
+    // SpeakText / PresentNudge only: the surfaced text answers a SPOKEN
+    // turn (true) or a TYPED turn (false). Typed turns are HOME-lane
+    // work: they surface via Standard TTS/text even when Live mode is
+    // selected — never injected into the live model (owner 2026-12-28).
+    bool from_voice = false;
 
     bool operator==(const Effect&) const = default;
 };
@@ -274,7 +279,7 @@ private:
     void clear_annotation_state();
     void arm_listen_timeout(std::vector<Effect>& effects, TimeoutKind kind);
     void disarm_listen_timeout(std::vector<Effect>& effects);
-    void surface_nudge(std::vector<Effect>& effects, const std::string& text);
+    void surface_nudge(std::vector<Effect>& effects, const std::string& text, bool from_voice);
     // Cancel (+delete for quiet) any in-flight turn generations before teardown.
     void emit_outstanding_cancels(std::vector<Effect>& effects, bool include_normal);
     void enter_listening(std::vector<Effect>& effects, bool show_widget);
@@ -327,6 +332,7 @@ private:
     std::string quiet_turn_token_;
     bool has_pending_nudge_ = false;
     std::string pending_nudge_text_;
+    bool held_reply_from_voice_ = false; // origin of held_reply_text_ (typed-vs-spoken surfacing)
 
     std::vector<QueuedCard> queued_cards_;
 

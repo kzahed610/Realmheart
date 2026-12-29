@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -261,6 +262,10 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return requests_;
     }
+    // Gated mode: prompt.submit admits but withholds delta/complete
+    // until release_completions() (detached-delegation test).
+    void gate_completions() { gated_.store(true); }
+    void release_completions() { released_.store(true); }
 
 private:
     void send_event(const std::string& type, const JsonValue& payload) {
@@ -301,6 +306,17 @@ private:
         WsMessageAssembler assembler;
         int submits = 0;
         while (!stop_) {
+            // Release check at loop TOP: the poll-timeout continue below
+            // would otherwise skip it forever while the client is idle.
+            if (completion_pending_ && released_.load()) {
+                completion_pending_ = false;
+                send_event("message.delta", object_of({{"text", JsonValue("The doctor ")}}));
+                send_event("message.delta", object_of({{"text", JsonValue("is clean.")}}));
+                send_event("message.complete",
+                           object_of({{"text", JsonValue("The doctor is clean.")},
+                                      {"status", JsonValue("complete")},
+                                      {"admission_id", JsonValue(gated_admission_)}}));
+            }
             pollfd pfd{fd_, POLLIN, 0};
             if (::poll(&pfd, 1, 100) <= 0) {
                 continue;
@@ -346,6 +362,11 @@ private:
                     respond(parsed->id,
                             object_of({{"admission_id", JsonValue(admission)},
                                        {"status", JsonValue("started")}}));
+                    if (gated_.load() && !released_.load()) {
+                        gated_admission_ = admission;
+                        completion_pending_ = true;
+                        continue;
+                    }
                     send_event("message.delta", object_of({{"text", JsonValue("The doctor ")}}));
                     send_event("message.delta", object_of({{"text", JsonValue("is clean.")}}));
                     send_event("message.complete",
@@ -368,6 +389,10 @@ private:
     std::thread thread_;
     std::mutex mutex_;
     std::vector<std::pair<std::string, JsonValue>> requests_;
+    std::atomic<bool> gated_{false};
+    std::atomic<bool> released_{false};
+    bool completion_pending_ = false; // run-thread only
+    std::string gated_admission_;     // run-thread only
 };
 
 void test_token_window() {
@@ -393,10 +418,32 @@ void test_clean_spoken_reply() {
     }
     long_text += "What should we do next?";
     const std::string cleaned = live_clean_spoken_reply(long_text);
-    require(cleaned.size() < long_text.size(), "long reply is capped");
-    require(cleaned.find("That's the short version.") != std::string::npos,
-            "long reply carries pointer");
+    // Owner 2026-12-29 scheme: the AGENT is instructed to stay under
+    // 300 words; the relay cleaner no longer truncates at 300 — its
+    // 2000-word bound is only a disaster backstop. The 484-word text
+    // above therefore relays whole (cleaning only).
+    require(cleaned.find("short version") == std::string::npos,
+            "484-word reply relays whole (backstop far above)");
     require(cleaned.ends_with("What should we do next?"), "trailing question preserved");
+    std::string medium;
+    for (int i = 0; i < 20; ++i) {
+        medium += "Sentence number one two three four five six seven eight nine ten eleven. ";
+    }
+    const std::string medium_cleaned = live_clean_spoken_reply(medium); // 260 words
+    require(medium_cleaned.find("short version") == std::string::npos,
+            "260-word reply relays whole");
+    require(medium_cleaned.find("eleven.") != std::string::npos,
+            "260-word reply keeps its tail");
+    std::string huge;
+    for (int i = 0; i < 170; ++i) {
+        huge += "Sentence number one two three four five six seven eight nine ten eleven. ";
+    }
+    huge += "What should we do next?"; // ~2214 words: backstop engages
+    const std::string huge_cleaned = live_clean_spoken_reply(huge);
+    require(huge_cleaned.find("That's the short version.") != std::string::npos,
+            ">2000-word reply hits the safety backstop");
+    require(huge_cleaned.ends_with("What should we do next?"),
+            "backstop preserves trailing question");
 }
 
 void test_controller_delegation_roundtrip() {
@@ -431,6 +478,7 @@ void test_controller_delegation_roundtrip() {
     config.bridge.rpc_timeout_ms = 5000;
     config.bridge.session_title = companion_lane_base_title("live");
     config.bridge.pin_path = live_pin;
+    config.live_store_dir = "/tmp/realmheart-live-store-test/live";
     const int gateway_client_fd = gateway_fds[0];
     config.bridge.transport_factory = [gateway_client_fd](const std::string&, int, std::string&) {
         return std::unique_ptr<ByteStream>(new FdByteStream(gateway_client_fd));
@@ -479,6 +527,18 @@ void test_controller_delegation_roundtrip() {
                        context->as_string().find("check the doctor") != std::string::npos &&
                        context->as_string().find("Live voice session") != std::string::npos &&
                        context->as_string().find("paraphrased") != std::string::npos;
+        // Owner 2026-12-28: complete-but-speakable replies (never
+        // "concisely") + transcript/summary pointer for full context.
+        if (context != nullptr) {
+            const std::string& ctx = context->as_string();
+            submit_shape = submit_shape &&
+                           ctx.find("COMPLETELY") != std::string::npos &&
+                           ctx.find("under 300 words") != std::string::npos &&
+                           ctx.find("concisely") == std::string::npos &&
+                           ctx.find("/tmp/realmheart-live-store-test/live/transcript.jsonl") !=
+                               std::string::npos &&
+                           ctx.find("summary.txt") != std::string::npos;
+        }
     }
     require(submit_shape, "gateway submit carries surface + voice_context");
 
@@ -575,6 +635,142 @@ void test_controller_delegation_roundtrip() {
     ::unlink((live_pin + ".tmp").c_str());
 }
 
+// Detached delegation (owner ask 2026-12-28): ending the live epoch
+// (mute) while Hermes is still working must NOT cancel the task. The
+// completion arrives afterwards as DelegationFinished for the widget
+// to surface by the chosen method; nothing is relayed into Gemini.
+void test_detached_delegation_survives_stop() {
+    int gemini_fds[2];
+    int gateway_fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, gemini_fds) == 0, "detached: gemini socketpair");
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, gateway_fds) == 0, "detached: gateway socketpair");
+    FakeGeminiServer gemini_server(gemini_fds[1]);
+    gemini_server.start();
+    FakeGateway gateway(gateway_fds[1]);
+    gateway.gate_completions();
+    gateway.start();
+
+    const std::string live_pin = "/tmp/realmheart-live-pin-detach-" +
+                                 std::to_string(static_cast<long long>(::getpid())) + ".json";
+    ::unlink(live_pin.c_str());
+    ::unlink((live_pin + ".lock").c_str());
+
+    LiveControllerConfig config;
+    config.gemini.system_instruction = "You are helpful.";
+    config.api_key = "test-key-not-real";
+    const int gemini_client_fd = gemini_fds[0];
+    config.gemini_transport_factory =
+        [gemini_client_fd](const std::string&, int, std::string&) {
+            return std::unique_ptr<ByteStream>(new FdByteStream(gemini_client_fd));
+        };
+    config.gemini_poster = [](const std::string&, const std::vector<std::pair<std::string, std::string>>&,
+                              const std::string&, int, std::string&) {
+        return std::optional<std::string>("{\"name\":\"auth_tokens/test\"}");
+    };
+    config.bridge.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.bridge.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.bridge.rpc_timeout_ms = 5000;
+    config.bridge.session_title = companion_lane_base_title("live");
+    config.bridge.pin_path = live_pin;
+    const int gateway_client_fd = gateway_fds[0];
+    config.bridge.transport_factory = [gateway_client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(gateway_client_fd));
+    };
+
+    std::mutex events_mutex;
+    std::vector<LiveControllerEvent> events;
+    LiveSessionController controller(
+        std::move(config), [&](const LiveControllerEvent& event) {
+            std::lock_guard<std::mutex> lock(events_mutex);
+            events.push_back(event);
+        });
+    const auto count_kind = [&](LiveControllerEvent::Kind kind) {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        int n = 0;
+        for (const auto& e : events) {
+            if (e.kind == kind) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const auto wait_for = [&](LiveControllerEvent::Kind kind, const std::string& text = {}) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(events_mutex);
+                for (const auto& event : events) {
+                    if (event.kind == kind && (text.empty() || event.text == text)) {
+                        return true;
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    const auto gateway_cancel_count = [&]() {
+        int n = 0;
+        for (const auto& [method, params] : gateway.requests()) {
+            (void)params;
+            if (method == "prompt.cancel") {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    controller.start_epoch({});
+    require(wait_for(LiveControllerEvent::Kind::LiveStarted), "detached: epoch started");
+    controller.send_audio(std::vector<std::uint8_t>(3200, 0x10));
+    require(wait_for(LiveControllerEvent::Kind::DelegationStarted, "check the doctor"),
+            "detached: delegation running (gateway completion gated)");
+
+    // Mute: epoch ends while Hermes still works.
+    controller.stop_epoch();
+    require(wait_for(LiveControllerEvent::Kind::LiveEnded), "detached: epoch ended");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    require(gateway_cancel_count() == 0, "detached: mute issued NO prompt.cancel");
+    require(count_kind(LiveControllerEvent::Kind::DelegationCancelled) == 0,
+            "detached: no DelegationCancelled on mute");
+    require(count_kind(LiveControllerEvent::Kind::DelegationFinished) == 0,
+            "detached: nothing finished before the gateway released");
+
+    // Hermes finishes later: the result must surface as an event.
+    gateway.release_completions();
+    require(wait_for(LiveControllerEvent::Kind::DelegationFinished),
+            "detached: late completion emits DelegationFinished");
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        const auto ended_at = std::find_if(events.begin(), events.end(), [](const LiveControllerEvent& e) {
+            return e.kind == LiveControllerEvent::Kind::LiveEnded;
+        });
+        const auto finished_at =
+            std::find_if(events.begin(), events.end(), [](const LiveControllerEvent& e) {
+                return e.kind == LiveControllerEvent::Kind::DelegationFinished;
+            });
+        require(ended_at != events.end() && finished_at != events.end() && ended_at < finished_at,
+                "detached: result arrives AFTER epoch end");
+        require(finished_at != events.end() &&
+                    finished_at->request_text == "check the doctor" &&
+                    finished_at->result_text.find("doctor is clean") != std::string::npos,
+                "detached: finished event carries request + full result");
+    }
+    require(gateway_cancel_count() == 0, "detached: still no prompt.cancel after completion");
+    bool relayed_to_gemini = false;
+    for (const auto& text : gemini_server.received()) {
+        if (text.find("[Task result]") != std::string::npos) {
+            relayed_to_gemini = true;
+        }
+    }
+    require(!relayed_to_gemini, "detached: dead epoch receives no [Task result] relay");
+
+    controller.shutdown();
+    ::unlink(live_pin.c_str());
+    ::unlink((live_pin + ".lock").c_str());
+    ::unlink((live_pin + ".tmp").c_str());
+}
+
 } // namespace
 
 int main() {
@@ -582,6 +778,7 @@ int main() {
     test_token_window();
     test_clean_spoken_reply();
     test_controller_delegation_roundtrip();
+    test_detached_delegation_survives_stop();
     std::cout << "LiveSessionController tests passed (" << checks << " checks, " << failures
               << " failures)\n";
     return failures == 0 ? 0 : 1;

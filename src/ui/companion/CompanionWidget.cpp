@@ -1928,7 +1928,9 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 }
                 break;
             case EffectKind::PresentNudge:
-                if (!live_deliver_proactive_speech(effect.text)) {
+                // Typed-origin nudges (HOME lane) never route into the
+                // live model (owner 2026-12-28): text surfacing only.
+                if (!effect.from_voice || !live_deliver_proactive_speech(effect.text)) {
                     append_transcript(effect.text, false);
                 }
                 break;
@@ -2151,9 +2153,23 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                 break;
             }
             case EffectKind::SpeakText:
-                if (!live_deliver_proactive_speech(effect.text)) {
-                    start_tts_playback(effect.text);
+                // Origin routing (owner 2026-12-28): SpeakText answers
+                // the user's OWN turn. A typed turn is HOME-lane work —
+                // it surfaces via Standard TTS even when Live mode is
+                // selected (injecting it into the live model is clunky:
+                // hidden-turn hop + paraphrase of a written answer).
+                // A spoken Standard turn likewise stays on Standard.
+                // The live desk is for proactive/foreign items only
+                // (surface_incoming_reply), never reply answers.
+                if (!effect.from_voice && live_active_) {
+                    // Typed reply landing mid-epoch: Standard takes
+                    // over — end the epoch (delegation detaches, never
+                    // cancelled) so PocketTTS cannot collide with
+                    // Gemini playback or the open mic.
+                    stop_live_epoch();
+                    fire_core(services::companion::CompanionEvent::live_session_ended());
                 }
+                start_tts_playback(effect.text);
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -4186,6 +4202,93 @@ void CompanionController::finish_manual_capture(services::companion::CaptureServ
     fire_core(cancelled);
 }
 
+namespace {
+
+// NO_REPLY detection for foreign-turn surfacing, mirroring
+// BehaviourCore::is_no_reply normalization (trim, one trailing
+// sentence mark stripped, case-insensitive; empty counts).
+[[nodiscard]] bool incoming_is_no_reply(const std::string& text) {
+    std::size_t begin = 0;
+    while (begin < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+        --end;
+    }
+    if (end > begin && (text[end - 1] == '.' || text[end - 1] == '!' || text[end - 1] == '?')) {
+        --end;
+    }
+    if (begin >= end) {
+        return true; // empty hidden reply: the agent said nothing
+    }
+    std::string normalized = text.substr(begin, end - begin);
+    for (char& ch : normalized) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return normalized == "no_reply";
+}
+
+} // namespace
+
+bool CompanionController::surface_incoming_reply(const std::string& spoken_text,
+                                                 const std::string& transcript_text,
+                                                 bool user_owned) {
+    g_message("companion: surfacing incoming reply (voice_pref=%d live=%d strip=%d text=%zu)",
+              proactive_surface_voice_ ? 1 : 0, live_active_ ? 1 : 0,
+              voice_strip_ ? 1 : 0, transcript_text.size());
+    if (!transcript_text.empty()) {
+        append_transcript(transcript_text, false);
+    }
+    // Paused sentinel / quiet context: record exists, but no reveal,
+    // no speech, no epoch initiation (design invariants). Stash for
+    // the next ShowWidget consumption (unpause / quiet-exit paths).
+    // user_owned results (detached delegations) are answers to the
+    // user's own request: the pause sentinel does not hold them —
+    // only quiet does.
+    if (core_.quiet_active() || (!user_owned && proactivity_paused())) {
+        pending_proactive_reply_ = !transcript_text.empty() ? transcript_text : spoken_text;
+        return false;
+    }
+    if (proactive_surface_voice_ && !spoken_text.empty()) {
+        // Live desk first: active epoch injects, idle+Live-selected
+        // initiates an epoch (60s auto-mute built in).
+        if (live_deliver_proactive_speech(spoken_text)) {
+            return true;
+        }
+        // Standard TTS via the wake-flow pattern (ShowWidget proactive
+        // branch): core owns the listen/speak phases while idle.
+        const auto core_state = core_.state();
+        if (voice_config().enabled && !live_active_ &&
+            (voice_phase_ == VoicePhase::Idle || voice_phase_ == VoicePhase::Spotting) &&
+            (core_state == services::companion::CompanionState::IdleHidden ||
+             core_state == services::companion::CompanionState::IdleVisible)) {
+            // Explicit-invocation flags (as enter_standard_listening):
+            // without them the pause gate in effect translation
+            // suppresses this wake's ShowWidget/StartListening and the
+            // reply would speak from a hidden surface (rig-hit).
+            wake_initiated_listen_ = true;
+            wake_from_hidden_ = !revealed_;
+            fire_core(services::companion::CompanionEvent::wake_word_detected());
+            voice_phase_ = VoicePhase::Speaking;
+            start_tts_playback(spoken_text);
+            return true;
+        }
+    }
+    // Text method (chosen, or voice unavailable): reveal through the
+    // core so surface and state stay in sync. While a live epoch owns
+    // the strip, the transcript row above is the record — the full
+    // widget is one user-open away, never yanked over the strip.
+    fire_core(services::companion::CompanionEvent::user_opened_widget());
+    if (!revealed_ && !live_active_) {
+        set_revealed(true);
+    }
+    update_rail_badges();
+    return false;
+}
+
 void CompanionController::pump_hidden_queue() {
     if (proactivity_paused()) {
         return; // HCW-007(a): hidden queue holds while paused
@@ -4204,7 +4307,7 @@ void CompanionController::pump_hidden_queue() {
         OutstandingInfo& info = it->second;
         if (info.external && info.deadline_us <= now) {
             if (!info.requeued && !info.text.empty()) {
-                pending_hidden_.emplace_front(info.text, true);
+                pending_hidden_.push_front(PendingHidden{info.text, true, info.surface_reply});
                 info.requeued = true;
                 info.deadline_us = now + 120LL * 1000000LL;
                 set_subtitle("Hidden message expired; retrying once");
@@ -4215,7 +4318,7 @@ void CompanionController::pump_hidden_queue() {
             it = outstanding_tokens_.erase(it);
             // Remove the matching queued retry: told-dropped must not execute.
             for (auto qit = pending_hidden_.begin(); qit != pending_hidden_.end(); ++qit) {
-                if (qit->first == dropped_text && qit->second) {
+                if (qit->text == dropped_text && qit->requeued) {
                     pending_hidden_.erase(qit);
                     break;
                 }
@@ -4227,12 +4330,13 @@ void CompanionController::pump_hidden_queue() {
     }
     while (!pending_hidden_.empty() && outstanding_tokens_.empty() && gateway_reachable_ &&
            now >= hidden_hold_until_us_) {
-        auto [text, requeued] = pending_hidden_.front();
+        const PendingHidden entry = pending_hidden_.front();
         pending_hidden_.pop_front();
         const std::string token = "ext-hidden-" + std::to_string(++panel_notice_seq_);
-        outstanding_tokens_[token] =
-            OutstandingInfo{now + 120LL * 1000000LL, true, text, requeued};
-        enqueue_bridge_command(BridgeCommand{BridgeCommand::Kind::Submit, token, text, "", true});
+        outstanding_tokens_[token] = OutstandingInfo{now + 120LL * 1000000LL, true, entry.text,
+                                                     entry.requeued, entry.surface_reply};
+        enqueue_bridge_command(
+            BridgeCommand{BridgeCommand::Kind::Submit, token, entry.text, "", true});
     }
 }
 
@@ -4246,28 +4350,28 @@ void CompanionController::settle_outstanding_token(const std::string& token, boo
             // Success: cancel any queued retry of this text (placeholder
             // release) — the turn already delivered; never resubmit.
             for (auto qit = pending_hidden_.begin(); qit != pending_hidden_.end(); ++qit) {
-                if (qit->first == info.text && qit->second) {
+                if (qit->text == info.text && qit->requeued) {
                     pending_hidden_.erase(qit);
                     break;
                 }
             }
         } else if (info.external && !info.text.empty()) {
             const bool already_queued =
-                !pending_hidden_.empty() && pending_hidden_.front().first == info.text &&
-                pending_hidden_.front().second;
+                !pending_hidden_.empty() && pending_hidden_.front().text == info.text &&
+                pending_hidden_.front().requeued;
             if (already_queued) {
                 // Placeholder released by the original's failure: the queued
                 // retry submits on the next pump (reachability permitting).
             } else if (!info.requeued) {
                 // Failed before/without admission: retry once when idle.
-                pending_hidden_.emplace_front(info.text, true);
+                pending_hidden_.push_front(PendingHidden{info.text, true, info.surface_reply});
                 set_subtitle("Hidden message failed; retrying once");
             } else if (!gateway_reachable_ || not_admitted) {
                 // Never-admitted failure (transport dead / busy slot / no
                 // session) must not consume the one-retry budget: hold the
                 // retry and suppress the pump briefly so a busy slot cannot
                 // turn this into a resubmit churn loop.
-                pending_hidden_.emplace_front(info.text, true);
+                pending_hidden_.push_front(PendingHidden{info.text, true, info.surface_reply});
                 hidden_hold_until_us_ = g_get_monotonic_time() + 5LL * 1000000LL;
                 if (hidden_hold_source_id_ != 0) {
                     g_source_remove(hidden_hold_source_id_);
@@ -4948,27 +5052,12 @@ void on_tts_player_done(GObject* source, GAsyncResult* result, gpointer data) {
 
 } // namespace
 
-void CompanionController::start_voice_spotting() {
-    using namespace services::companion;
-    VoiceConfig& config = voice_config();
-    if (!config.enabled) {
-        return; // H-03: voice is opt-in; no mic capture while disabled
-    }
-    if (config.wake.backend != VoiceBackend::Local) {
-        return; // cloud wake has no spotter in slice 2; status reports it
-    }
-    const auto server_bin = spotter_server(config);
-    if (!server_bin.has_value()) {
-        return; // honest absence: voice_status reports not-ready
-    }
-    std::string stt_model = config.stt.local_model_path;
-    if (stt_model.rfind("~/", 0) == 0) {
-        if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-            stt_model = std::string(home) + stt_model.substr(1);
-        }
-    }
-    voice_phase_ = VoicePhase::Spotting;
-    const bool captured = voice_capture_.start(
+bool CompanionController::start_voice_capture_only() {
+    // Shared microphone starter (wake spotting AND manual morph-button
+    // voice): parec capture with the L-12 death handling. Manual voice
+    // must not depend on the wake spotter (helper/server) succeeding —
+    // the button is the explicit alternative to the wake word.
+    return voice_capture_.start(
         [this](const std::int16_t* samples, std::size_t count) {
             on_voice_frame(samples, count);
         },
@@ -5001,7 +5090,36 @@ void CompanionController::start_voice_spotting() {
                       error.c_str());
             schedule_spotter_restart();
         });
-    if (!captured) {
+}
+
+bool CompanionController::ensure_voice_capture() {
+    if (voice_capture_.running()) {
+        return true;
+    }
+    return start_voice_capture_only();
+}
+
+void CompanionController::start_voice_spotting() {
+    using namespace services::companion;
+    VoiceConfig& config = voice_config();
+    if (!config.enabled) {
+        return; // H-03: voice is opt-in; no mic capture while disabled
+    }
+    if (config.wake.backend != VoiceBackend::Local) {
+        return; // cloud wake has no spotter in slice 2; status reports it
+    }
+    const auto server_bin = spotter_server(config);
+    if (!server_bin.has_value()) {
+        return; // honest absence: voice_status reports not-ready
+    }
+    std::string stt_model = config.stt.local_model_path;
+    if (stt_model.rfind("~/", 0) == 0) {
+        if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+            stt_model = std::string(home) + stt_model.substr(1);
+        }
+    }
+    voice_phase_ = VoicePhase::Spotting;
+    if (!ensure_voice_capture()) {
         voice_phase_ = VoicePhase::Idle;
         return;
     }
@@ -5110,6 +5228,12 @@ void CompanionController::on_wake_spotted() {
         }
         // Live start refused (key vanished): fall through to Standard.
     }
+    enter_standard_listening();
+}
+
+void CompanionController::enter_standard_listening() {
+    // Shared by the wake word and the manual morph-button start: the
+    // listen session is an explicit user invocation either way.
     voice_phase_ = VoicePhase::Listening;
     // Explicit user invocation: this listen session bypasses the
     // proactivity-pause gate in effect translation (wake word works
@@ -5201,6 +5325,10 @@ void CompanionController::ensure_live_controller() {
                          ? std::getenv("GEMINI_API_KEY")
                          : "";
     config.bridge.session_title = companion_lane_base_title("live");
+    // Transcript/summary pointer in delegation frames (owner
+    // 2026-12-28): the LIVE agent reads full conversation context
+    // from the store on demand instead of the capped frame tail.
+    config.live_store_dir = (companion_voice_dir() / "live").string();
     const char* state_dir = g_get_user_state_dir();
     config.bridge.pin_path =
         state_dir != nullptr ? companion_pin_path_for_lane(state_dir, "live") : std::string{};
@@ -5516,10 +5644,12 @@ void CompanionController::live_mute_teardown() {
     if (!live_active_) {
         return;
     }
-    if (live_delegation_active_ && live_controller_ != nullptr) {
-        live_controller_->cancel_delegation();
-    }
-    stop_live_epoch(); // player flush, store finalize, controller stop
+    // NOTE: an in-flight delegation is NOT cancelled here (owner ask
+    // 2026-12-28): mute ends the user's participation; the Hermes task
+    // keeps running detached in the controller and its result surfaces
+    // later via surface_incoming_reply. Explicit cancels stay with the
+    // Wait reflex / cancel_hermes tool / New Session rotation.
+    stop_live_epoch(); // player flush, store finalize, controller stop (detaches delegation)
     fire_core(services::companion::CompanionEvent::live_session_ended());
     wake_initiated_listen_ = false;
     wake_from_hidden_ = false;
@@ -5718,7 +5848,18 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             if (return_hidden) {
                 set_revealed(false);
             } else if (event.quota) {
+                // Journaled (owner-hit 2026-12-28: silent LiveEnded
+                // paths hid a connect-time 1008 denial for hours).
+                g_warning("companion live: quota-ended: %s", event.text.c_str());
                 set_subtitle("Live quota reached \u2014 Standard voice on next wake");
+            } else if (revealed_ && !event.text.empty()) {
+                // Non-quota spontaneous end (connect drop/quota-shaped
+                // close the classifier missed): say why instead of
+                // silently vanishing (owner ask 2026-12-28).
+                g_warning("companion live: ended: %s", event.text.c_str());
+                set_subtitle("Live ended: " + event.text);
+            } else if (!event.text.empty()) {
+                g_warning("companion live: ended: %s", event.text.c_str());
             }
             live_pointer_pending_ = true;
             requeue_live_alert_to_home();
@@ -5876,13 +6017,35 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             live_store_record(services::companion::LiveRole::Result, event.result_text,
                               event.delegation_id, false);
             refresh_transient_status();
+            if (!live_active_) {
+                // Detached completion (epoch ended while Hermes worked):
+                // surface by the chosen method — Live-selected starts an
+                // epoch and speaks it, Voice pref speaks via TTS, else
+                // the text widget reveals (owner ask 2026-12-28).
+                const std::string transcript =
+                    event.request_text.empty()
+                        ? event.result_text
+                        : "[Task: " + event.request_text + "]\n" + event.result_text;
+                surface_incoming_reply("Your Hermes task finished. " + event.text, transcript,
+                                       /*user_owned=*/true);
+            }
             break;
         case Kind::DelegationFailed:
             live_delegation_active_ = false;
             active_tool_.clear();
             live_store_record(services::companion::LiveRole::Meta, event.text,
                               event.delegation_id, false);
-            set_subtitle("Hermes backend unavailable");
+            if (!live_active_) {
+                // Detached failure: same surfacing, failure wording.
+                const std::string transcript =
+                    event.request_text.empty()
+                        ? "[Hermes task failed] " + event.text
+                        : "[Task failed: " + event.request_text + "] " + event.text;
+                surface_incoming_reply("That Hermes task didn't finish.", transcript,
+                                       /*user_owned=*/true);
+            } else {
+                set_subtitle("Hermes backend unavailable");
+            }
             refresh_transient_status();
             break;
         case Kind::DelegationCancelled:
@@ -5903,7 +6066,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             } else if (!event.request_text.empty()) {
                 // Epoch ended or agent failed: deliver original alert via HOME.
                 if (pending_hidden_.size() < 16) {
-                    pending_hidden_.emplace_back(event.request_text, false);
+                    pending_hidden_.push_back(PendingHidden{event.request_text, false, true});
                     pump_hidden_queue();
                 }
             }
@@ -6393,7 +6556,7 @@ void CompanionController::requeue_live_alert_to_home() {
     live_alert_via_live_ = false;
     if (!live_alert_text_.empty()) {
         if (pending_hidden_.size() < 16) {
-            pending_hidden_.emplace_back(live_alert_text_, false);
+            pending_hidden_.push_back(PendingHidden{live_alert_text_, false, true});
             pump_hidden_queue();
         }
         live_alert_text_.clear();
@@ -6865,6 +7028,17 @@ void CompanionController::set_voice_strip(bool strip) {
             }
             strip_animating_ = false;
             apply_voice_strip_mode(strip);
+            // The cancelled animation was driving the reveal clip
+            // (closing on both enter and exit paths): reopen it so the
+            // settled surface actually paints. Owner-hit 2026-12-28:
+            // start_live_epoch + the StartListening effect both call
+            // set_voice_strip(true); the second call cancelled the
+            // enter animation with the clip still closing to 0 over
+            // the applied pill — strip appeared briefly, then vanished.
+            if (revealed_ && reveal_ != nullptr) {
+                realmheart_vertical_reveal_clip_set_revealed(
+                    REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), TRUE);
+            }
         }
         return;
     }
@@ -7926,12 +8100,14 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         // System/event-injected hidden turn (distinct from user turns):
         // queued widget-side until the bridge is idle, so the ack is
-        // honest. Its completion token is unknown to the core, which
-        // drops it safely; surfacing goes through cards/alerts instead.
+        // honest. Its completion token is unknown to the core (dropped
+        // there); a non-NO_REPLY reply surfaces widget-side via the
+        // chosen method (surface_incoming_reply) — cards/alerts remain
+        // the visual record, the spoken/text surfacing is the notice.
         if (pending_hidden_.size() >= 16) {
             return "Error: hidden queue full";
         }
-        pending_hidden_.emplace_back(text, false);
+        pending_hidden_.push_back(PendingHidden{text, false, true});
         pump_hidden_queue();
         return "hidden message queued";
     }
@@ -10305,7 +10481,8 @@ void CompanionController::on_strip_mute_clicked(GtkButton* /*button*/,
     }
     if (self->live_active_) {
         // Live panic-stop: same full teardown as the voice "mute"
-        // reflex (playback flush + delegation cancel inside).
+        // reflex (playback flush; delegation detaches and keeps
+        // running — its result surfaces later).
         self->live_mute_teardown();
         return;
     }
@@ -10331,14 +10508,15 @@ void CompanionController::on_strip_mute_clicked(GtkButton* /*button*/,
         }
         self->stop_tts_playback();
         if (!remainder.empty() && self->pending_hidden_.size() < 16) {
-            self->pending_hidden_.emplace_back(
+            // surface_reply=false: a system note, its reply stays dropped.
+            self->pending_hidden_.push_back(CompanionController::PendingHidden{
                 "System note: your previous spoken reply was cut off "
                 "by the user pressing mute, mid-playback. They never "
                 "heard this portion: \"" +
                     remainder +
                     "\" Do not assume they know it or repeat it "
                     "verbatim; re-cover briefly only if it mattered.",
-                false);
+                false, false});
             self->pump_hidden_queue();
         }
     }
@@ -11079,35 +11257,63 @@ void CompanionController::update_rail_badges() {
 }
 
 void CompanionController::start_manual_voice() {
+    // Morph-button manual voice (owner ask 2026-12-28): the explicit
+    // alternative to the wake word. It must NOT depend on the wake
+    // spotter (helper/server) succeeding — capture is started directly
+    // and every outcome is visible (log + subtitle), never a silent
+    // no-op.
     if (live_active_) {
-        return;
+        return; // an epoch is already running; the strip shows it
     }
-    if (voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
-        live_available()) {
-        if (voice_phase_ == VoicePhase::Idle) {
-            start_voice_spotting();
+    const bool want_live =
+        voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+        live_available();
+    g_message("companion voice: manual start (mode=%s phase=%d core=%d)",
+              want_live ? "live" : "standard", static_cast<int>(voice_phase_),
+              static_cast<int>(core_.state()));
+    if (want_live) {
+        if (voice_phase_ == VoicePhase::Listening) {
+            // Orphaned Standard listen window: exit it cleanly first so
+            // the core accepts LiveSessionStarted (it only enters live
+            // from idle states).
+            fire_core(services::companion::CompanionEvent::speech_final(
+                voice_config().mute_phrase));
         }
-        if (voice_phase_ == VoicePhase::Spotting) {
-            (void)start_live_epoch(false, false);
+        if (!ensure_voice_capture()) {
+            set_subtitle("Voice unavailable \u2014 microphone failed to start");
             return;
         }
-        if (voice_phase_ == VoicePhase::Idle) {
-            set_subtitle("Voice unavailable \u2014 check voice setup");
+        if (start_live_epoch(false, false)) {
+            return;
         }
+        if (live_prep_blocked_) {
+            return; // cold-start prep gate: strip shows "getting ready"
+        }
+        // start_live_epoch already narrated hard failures (missing key);
+        // anything else still gets a visible line, never silence.
+        set_subtitle("Live unavailable \u2014 check Settings \u2192 Voice");
         return;
     }
-    // Manual voice start from the morph button: same transition as a
-    // wake-word spot (Spotting -> Listening), minus the spotter.
-    if (voice_phase_ == VoicePhase::Idle) {
-        start_voice_spotting();
-    }
-    if (voice_phase_ == VoicePhase::Spotting) {
-        on_wake_spotted();
+    // Standard mode: same listen entry as a wake spot, minus the spotter.
+    if (!voice_config().enabled) {
+        set_subtitle("Voice is off \u2014 enable it in Settings \u2192 Voice");
         return;
     }
-    if (voice_phase_ == VoicePhase::Idle) {
-        set_subtitle("Voice unavailable — check voice setup");
+    if (voice_phase_ == VoicePhase::Listening) {
+        if (!voice_expanded_) {
+            set_voice_strip(true);
+        }
+        set_subtitle("Listening\u2026");
+        return; // already in a listen window
     }
+    if (voice_phase_ == VoicePhase::Thinking || voice_phase_ == VoicePhase::Speaking) {
+        return; // a voice turn is already in flight; the strip owns it
+    }
+    if (!ensure_voice_capture()) {
+        set_subtitle("Voice unavailable \u2014 microphone failed to start");
+        return;
+    }
+    enter_standard_listening();
 }
 
 void CompanionController::refresh_readouts() {
@@ -11463,18 +11669,29 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             }
             fire_core(services::companion::CompanionEvent::reply_delta(event.text, event.core_token));
             break;
-        case BridgeEvent::Kind::ReplyCompleted:
+        case BridgeEvent::Kind::ReplyCompleted: {
             last_reply_wall_ms_ = g_get_real_time() / 1000; // H11 anchor
             current_turn_hidden_ = event.hidden;
             awaiting_reply_ = false;
             active_tool_.clear();
             refresh_transient_status();
-            if (event.core_token.empty() && !event.hidden &&
-                !event.text.empty()) {
-                // Gateway-injected (proactive) turn reply: stash for
-                // the surfacing decision in ShowWidget handling.
-                pending_proactive_reply_ = event.text;
+            // Foreign completions (owner ask 2026-12-28): replies not
+            // owned by a widget normal turn — gateway-injected HOME
+            // turns (empty token) and surface-flagged external hidden
+            // turns (ext-hidden-*) — surface via the chosen method
+            // below. The core drops both by token design; surfacing is
+            // widget-side. NO_REPLY/empty stays silent.
+            const bool foreign_gateway = event.core_token.empty() && !event.hidden &&
+                                         event.status == "complete";
+            bool foreign_external = false;
+            if (const auto ext = outstanding_tokens_.find(event.core_token);
+                ext != outstanding_tokens_.end() && ext->second.external &&
+                ext->second.surface_reply) {
+                foreign_external = event.status == "complete";
             }
+            const bool foreign = (foreign_gateway || foreign_external) &&
+                                 !incoming_is_no_reply(event.text);
+            const bool buffered = inflight_buffering_ && !inflight_reply_buffer_.empty();
             flush_inflight_reply();
             close_stream_row();
             inflight_token_.clear();
@@ -11488,8 +11705,14 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             }
             fire_core(services::companion::CompanionEvent::reply_completed(
                 event.text, event.core_token, event.status != "complete"));
+            if (foreign) {
+                // Buffered deltas already landed in the transcript via
+                // flush_inflight_reply; otherwise record the full text.
+                surface_incoming_reply(event.text, buffered ? "" : event.text);
+            }
             settle_outstanding_token(event.core_token, event.status != "complete");
             break;
+        }
         case BridgeEvent::Kind::ToolStarted:
             active_tool_ = event.tool_name.empty() ? "a tool" : event.tool_name;
             refresh_transient_status();

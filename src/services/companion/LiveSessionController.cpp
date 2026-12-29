@@ -103,7 +103,13 @@ std::string live_clean_spoken_reply(const std::string& text) {
         cleaned.push_back('\n');
     }
     cleaned = collapse_ws(cleaned);
-    if (word_count(cleaned) <= 90) {
+    // Relay safety bound (owner 2026-12-29): the LIVE agent is
+    // instructed to keep replies under 300 words (frame guidance), so
+    // this cap should never bind in normal operation — it exists only
+    // so an agent that ignores the budget cannot dump unbounded text
+    // into the live context/TPM window in one turn. Legitimately long
+    // explanations pass through whole.
+    if (word_count(cleaned) <= 2000) {
         return cleaned;
     }
     const std::vector<std::string> sentences = split_sentences(cleaned);
@@ -111,14 +117,14 @@ std::string live_clean_spoken_reply(const std::string& text) {
     std::size_t kept_words = 0;
     for (const std::string& sentence : sentences) {
         const std::size_t words = word_count(sentence);
-        if (!kept.empty() && kept_words + words > 60) {
+        if (!kept.empty() && kept_words + words > 1800) {
             break;
         }
-        if (kept.empty() && words > 60) {
+        if (kept.empty() && words > 1800) {
             std::istringstream in(sentence);
             std::string word;
             std::size_t taken = 0;
-            while (taken < 60 && (in >> word)) {
+            while (taken < 1800 && (in >> word)) {
                 if (!kept.empty()) {
                     kept.push_back(' ');
                 }
@@ -240,9 +246,10 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
     active_alert_text_ = text;
     std::string voice_context =
         "[Live voice session: the user is speaking with a live voice model "
-        "that relays requests to you via ask_hermes. Reply concisely for "
-        "speech; use the companion panel tool for tables, graphs or long "
-        "structured output.]";
+        "that relays requests to you via ask_hermes. Reply in complete plain "
+        "spoken prose (no markdown, tables, lists, symbols or URLs), under "
+        "300 words; use the companion panel tool for anything visual." +
+        live_transcript_pointer(false) + "]";
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -253,9 +260,10 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
     }
     const std::string prompt =
         "[System — proactive alert. The user has NOT been told yet; reply "
-        "with a short message suitable to be spoken to the user by a voice "
-        "assistant (it will be paraphrased when spoken; keep it concise and "
-        "include key details/IDs for follow-ups).\nAlert: " +
+        "with a message suitable to be spoken to the user by a voice "
+        "assistant (it will be paraphrased when spoken; write complete plain "
+        "spoken prose under 300 words and include key details/IDs for "
+        "follow-ups).\nAlert: " +
         text;
     const auto outcome =
         bridge_->submit_prompt(token, prompt, prompt, true, {}, "voice-live", voice_context);
@@ -296,6 +304,31 @@ void LiveSessionController::emit(LiveControllerEvent event) {
     if (callback_) {
         callback_(event);
     }
+}
+
+std::string LiveSessionController::live_transcript_pointer(bool full_guidance) const {
+    if (config_.live_store_dir.empty()) {
+        return {};
+    }
+    const std::string transcript = config_.live_store_dir + "/transcript.jsonl";
+    if (!full_guidance) {
+        return " Full live conversation transcript: " + transcript +
+               " \u2014 read it when you need earlier context.";
+    }
+    // Primer guidance (owner design 2026-12-28): the LIVE session holds
+    // no small talk, so the record store is the only full context. The
+    // agent reads on demand (summary first, transcript tail/search for
+    // detail) instead of the controller stuffing growing history into
+    // the capped voice_context frame on every delegation.
+    return " Full live conversation (including small talk that never reaches this "
+           "session) is appended as JSONL at " +
+           transcript + ", with a distilled summary at " + config_.live_store_dir +
+           "/summary.txt \u2014 read the summary first, and search/read the transcript "
+           "tail when a request depends on earlier conversation, exact "
+           "names/numbers/decisions, or the user's original wording. Records carry "
+           "epoch and delegation_id linking requests to their results; after a "
+           "fresh session rotation, older epochs are background only if the user "
+           "references them.";
 }
 
 void LiveSessionController::append_context(bool from_user, const std::string& fragment) {
@@ -434,7 +467,28 @@ void LiveSessionController::handle_start(const std::vector<LiveSeedTurn>& seed_t
 }
 
 void LiveSessionController::handle_stop() {
-    cancel_delegation_internal(); // epoch end abandons in-flight delegation cleanly
+    // Epoch end DETACHES any in-flight delegation (owner ask 2026-12-28):
+    // mute/close ends the user's participation, never the Hermes task.
+    // The turn keeps running on the bridge (the worker keeps pumping it
+    // after Gemini closes); its completion emits DelegationFinished with
+    // no live epoch and the widget surfaces it by the chosen method.
+    // Explicit user cancels (Wait reflex, cancel_hermes tool, steer) and
+    // New-Session rotation (RotateBridge) still cancel for real.
+    if (delegation_.has_value()) {
+        delegation_->detached = true;
+    }
+    if (pending_relay_.has_value()) {
+        // Finished but not yet spoken when the epoch ended: emit now so
+        // the widget surfaces it detached instead of dropping it.
+        LiveControllerEvent out;
+        out.kind = LiveControllerEvent::Kind::DelegationFinished;
+        out.delegation_id = pending_relay_->delegation_id;
+        out.request_text = pending_relay_->request;
+        out.result_text = pending_relay_->full_text;
+        out.text = pending_relay_->spoken;
+        pending_relay_.reset();
+        emit(std::move(out));
+    }
     const bool was_active = live_active_;
     if (gemini_ != nullptr) {
         gemini_->close();
@@ -568,21 +622,36 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
         delegations_since_primer_ = 999;
     }
     const bool primer_due = delegations_since_primer_ >= 10;
+    // Reply guidance (owner 2026-12-28): COMPLETE but speakable — the
+    // live model paraphrases, so it needs substance to explain
+    // follow-ups; terse one-liners starve it. No markdown/tables/
+    // symbols (speech mangles them); visual content goes to panels.
     std::string voice_context =
         primer_due
-            ? "[Live voice session: the user is speaking with a live voice "
-              "model that relays requests to you via ask_hermes. The live "
-              "model converses naturally and speaks your replies "
-              "paraphrased, so reply concisely for speech. For tables, "
-              "graphs, lists or long structured output, use the companion "
-              "panel tool to show it on screen instead of long text. "
-              "Proactive messages from the system may appear in this "
-              "context — they were already delivered to the user by the "
-              "live model.]"
-            : "[Live voice session: the user is speaking with a live voice "
-              "model that relays requests to you via ask_hermes. Reply "
-              "concisely for speech; use the companion panel tool for "
-              "tables, graphs or long structured output.]";
+            ? ("[Live voice session: the user is speaking with a live voice "
+               "model that relays requests to you via ask_hermes. The live "
+               "model converses naturally and speaks your replies "
+               "paraphrased, so reply COMPLETELY in plain spoken prose \u2014 "
+               "full explanation, caveats and details included, written the "
+               "way a person talks. No markdown, code blocks, tables, lists, "
+               "symbols, URLs or emojis (speech mangles them); spell out "
+               "numbers and units where it helps. Don't compress to "
+               "one-liners: the live model needs substance to explain "
+               "follow-ups. Keep it under 300 words: a complete summary "
+               "of what the live model needs, not a dump \u2014 if more "
+               "detail is needed than fits, put the full version on a "
+               "panel and summarise here. For tables, graphs, lists or long structured "
+               "output, use the companion panel tool to show it on screen "
+               "instead of long text. Proactive messages from the system may "
+               "appear in this context \u2014 they were already delivered to "
+               "the user by the live model" +
+               live_transcript_pointer(true) + "]")
+            : ("[Live voice session: the user is speaking with a live voice "
+               "model that relays requests to you via ask_hermes. Reply "
+               "completely in plain spoken prose (no markdown, code blocks, "
+               "tables, lists, symbols or URLs), under 300 words; use the "
+               "companion panel tool for anything visual." +
+               live_transcript_pointer(false) + "]");
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -870,7 +939,12 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
             return;
         }
         const std::string spoken = live_clean_spoken_reply(event.text);
-        pending_relay_ = PendingRelay{spoken, event.text, finished.request, finished.token};
+        // Stage the relay only against a live epoch: a detached
+        // completion (epoch already ended) is surfaced by the widget
+        // from the DelegationFinished event below, never via Gemini.
+        if (live_active_) {
+            pending_relay_ = PendingRelay{spoken, event.text, finished.request, finished.token};
+        }
         LiveControllerEvent out;
         out.kind = LiveControllerEvent::Kind::DelegationFinished;
         out.delegation_id = finished.token;

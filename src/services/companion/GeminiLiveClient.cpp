@@ -291,12 +291,20 @@ GeminiLiveCloseInfo classify_gemini_close(int code, const std::string& reason) {
                  contains_case_insensitive(reason, "rate limit") ||
                  contains_case_insensitive(reason, "resource exhausted") ||
                  contains_case_insensitive(reason, "resource_exhausted") ||
-                 contains_case_insensitive(reason, "billing");
+                 contains_case_insensitive(reason, "billing") ||
+                 // Owner-hit 2026-12-28: Google closes setup with
+                 // 1008 "Permission denied on the service" when the
+                 // project's Live free quota is exhausted (mint/models
+                 // still succeed; every model denied; same key/setup
+                 // worked hours earlier). Treat as quota-degrade, not
+                 // a bad-key error.
+                 contains_case_insensitive(reason, "permission denied on the service");
     info.final = info.quota || code == 1008 || code == 1007;
     if (info.quota) {
         info.message =
-            "This Gemini key is out of quota for this model. Pick another Live model "
-            "or check billing at aistudio.google.com.";
+            "Gemini denied Live service access (quota exhausted or access "
+            "changed for this key). Check limits/permissions at "
+            "aistudio.google.com \u2014 Standard voice works meanwhile.";
     } else if (code == 1008 &&
                (contains_case_insensitive(reason, "api key") ||
                 contains_case_insensitive(reason, "permission") ||

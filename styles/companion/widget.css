@@ -480,6 +480,10 @@
   min-height: 36px;
   padding: 0;
   font-size: 15px;
+  /* Adwaita paints its button gradient via background-image OVER
+     background-color (owner-hit 2026-12-28: morph-send gold never
+     showed) — strip it so fills below actually paint. */
+  background-image: none;
   background-color: transparent;
   color: @rh_text_muted;
   border: 1px solid @rh_outline;
@@ -490,6 +494,7 @@
   border-color: @rh_taskbar_gold;
 }
 .realmheart-companion-send.morph-send {
+  background-image: none;
   background-color: @rh_taskbar_gold;
   color: #20180a;
   border-color: transparent;
@@ -522,6 +527,7 @@
   font-size: 12px;
 }
 .realmheart-companion-renewal {
+  background-image: none;
   background-color: @rh_taskbar_gold;
   color: #20180a;
   border: none;
@@ -813,6 +819,7 @@
   transition: background-color 180ms ease, border-color 180ms ease;
 }
 .realmheart-companion-settings-switch:checked {
+  background-image: none;
   background-color: @rh_taskbar_gold;
   border-color: transparent;
 }
