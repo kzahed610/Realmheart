@@ -807,9 +807,10 @@ private:
     bool live_assistant_interrupted_ = false;
     bool live_delegation_active_ = false;
     // Workspace snapshot publishing (owner 2026-12-29): latest compact
-    // line pushed into LIVE delegation frames; meaningful-change notes
-    // (workspace switch / focused-app change, throttled 120s) go to
-    // the live model as silent client notes while an epoch runs.
+    // line pushed into LIVE delegation frames; every line change also
+    // reaches the live model as a silent client note while an epoch
+    // runs (8s min interval, leading + trailing edge so no change is
+    // ever dropped; test #10 continual-context fix 2026-12-29).
     std::string live_workspace_line_;
     // Fresh-rotation one-shots (owner-hit 2026-12-28): suppress the
     // epoch-end summary spawn when a fresh start immediately follows
@@ -817,10 +818,13 @@ private:
     // turn); greet audibly on fresh LiveStarted instead of dead air.
     bool live_skip_summary_once_ = false;
     bool live_fresh_greeting_pending_ = false;
-    int live_note_workspace_ = -1;
-    std::string live_note_app_;
+    std::string live_last_notified_line_; // last [Desktop] line the model was told
     gint64 live_last_desktop_note_us_ = 0;
+    guint live_desktop_note_source_ = 0; // trailing-edge flush / epoch-start note
     void publish_live_workspace(const services::HyprlandSessionSnapshot& snapshot);
+    void send_live_desktop_note(const std::string& line, gint64 now_us);
+    void schedule_live_desktop_note_flush(guint delay_ms);
+    static gboolean on_live_desktop_note_timeout(gpointer data);
     GSubprocess* live_player_ = nullptr;
     GOutputStream* live_player_out_ = nullptr; // borrowed from live_player_
     std::string live_applied_model_; // controller config snapshot (Settings change -> recreate)

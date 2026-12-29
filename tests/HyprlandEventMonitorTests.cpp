@@ -30,6 +30,16 @@ void test_workspace_event_filter() {
             "window title changes must refresh overview cards");
     require(!HyprlandEventMonitor::is_workspace_event("activewindow>>kitty,title"),
             "focus-only application changes must not refresh workspaces");
+    // Focus events are a separate opt-in class (companion Live desktop
+    // context + quiet focus tracking, owner 2026-12-29 test #10).
+    require(HyprlandEventMonitor::is_focus_event("activewindow>>kitty,title"),
+            "activewindow must classify as a focus event");
+    require(HyprlandEventMonitor::is_focus_event("activewindowv2>>abc,kitty"),
+            "activewindowv2 must classify as a focus event");
+    require(HyprlandEventMonitor::is_focus_event("fullscreen>>1,abc"),
+            "fullscreen changes must classify as focus events");
+    require(!HyprlandEventMonitor::is_focus_event("workspacev2>>2,code"),
+            "workspace events must not double-classify as focus events");
 }
 
 void test_modern_socket_path_resolution() {

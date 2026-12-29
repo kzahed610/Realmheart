@@ -880,6 +880,10 @@ CompanionController::~CompanionController() {
         g_source_remove(live_mode_swap_source_);
         live_mode_swap_source_ = 0;
     }
+    if (live_desktop_note_source_ != 0) {
+        g_source_remove(live_desktop_note_source_);
+        live_desktop_note_source_ = 0;
+    }
     live_controller_.reset(); // joins the live worker before marshal cleanup
     voice_setup_cancel_.store(true);
     if (voice_setup_thread_.joinable()) {
@@ -5414,13 +5418,58 @@ void CompanionController::refresh_quiet_state() {
     fire_core(CompanionEvent::quiet_context_changed(active, reason));
 }
 
+namespace {
+// Minimum spacing between [Desktop] client notes to the live model.
+// Changes inside the window are NOT dropped (owner test #10 fix
+// 2026-12-29): the trailing-edge flush sends the latest line when
+// the window expires, so the model always converges on current
+// context instead of silently lagging one change behind.
+constexpr gint64 kLiveDesktopNoteMinIntervalUs = 8'000'000LL;
+} // namespace
+
+void CompanionController::send_live_desktop_note(const std::string& line, gint64 now_us) {
+    live_last_notified_line_ = line;
+    live_last_desktop_note_us_ = now_us;
+    g_message("companion live: desktop note: %s", line.c_str());
+    live_controller_->send_client_note("[Desktop] " + line + ".");
+}
+
+void CompanionController::schedule_live_desktop_note_flush(guint delay_ms) {
+    if (live_desktop_note_source_ != 0) {
+        return; // already pending; the flush reads the latest line
+    }
+    live_desktop_note_source_ =
+        g_timeout_add(delay_ms, &CompanionController::on_live_desktop_note_timeout, this);
+}
+
+gboolean CompanionController::on_live_desktop_note_timeout(gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    self->live_desktop_note_source_ = 0;
+    if (!self->alive_->load() || !self->live_active_ || self->live_controller_ == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    const std::string line = self->live_workspace_line_;
+    if (line.empty() || line == self->live_last_notified_line_) {
+        return G_SOURCE_REMOVE;
+    }
+    const gint64 now = g_get_monotonic_time();
+    const gint64 elapsed = now - self->live_last_desktop_note_us_;
+    if (elapsed < kLiveDesktopNoteMinIntervalUs) {
+        self->schedule_live_desktop_note_flush(
+            static_cast<guint>((kLiveDesktopNoteMinIntervalUs - elapsed) / 1000));
+        return G_SOURCE_REMOVE;
+    }
+    self->send_live_desktop_note(line, now);
+    return G_SOURCE_REMOVE;
+}
+
 void CompanionController::publish_live_workspace(
     const services::HyprlandSessionSnapshot& snapshot) {
     // Compact one-line desktop snapshot for LIVE delegation frames
-    // (owner 2026-12-29). Meaningful changes (workspace switch or
-    // focused-app change, throttled 120s) also reach the live model
-    // as a silent client note while an epoch runs — workspace
-    // awareness without per-turn token churn.
+    // (owner 2026-12-29). Every line change also reaches the live
+    // model as a silent client note while an epoch runs — leading
+    // edge immediately, trailing edge at the min interval so rapid
+    // bursts coalesce without ever dropping the latest state.
     const services::HyprlandSessionWindow* focused = nullptr;
     for (const auto& window : snapshot.windows) {
         if (window.active) {
@@ -5443,17 +5492,19 @@ void CompanionController::publish_live_workspace(
     if (live_controller_ != nullptr) {
         live_controller_->set_workspace_context(line);
     }
-    if (!live_active_ || focused == nullptr || live_controller_ == nullptr || line.empty()) {
+    if (!live_active_ || live_controller_ == nullptr || line.empty()) {
         return;
     }
-    const bool meaningful = focused->workspace_id != live_note_workspace_ ||
-                            focused->app_id != live_note_app_;
+    if (line == live_last_notified_line_) {
+        return; // model already told this exact state (primer/earlier note)
+    }
     const gint64 now = g_get_monotonic_time();
-    if (meaningful && now - live_last_desktop_note_us_ >= 120000000LL) {
-        live_last_desktop_note_us_ = now;
-        live_note_workspace_ = focused->workspace_id;
-        live_note_app_ = focused->app_id;
-        live_controller_->send_client_note("[Desktop] " + line + ".");
+    const gint64 elapsed = now - live_last_desktop_note_us_;
+    if (elapsed >= kLiveDesktopNoteMinIntervalUs) {
+        send_live_desktop_note(line, now);
+    } else {
+        schedule_live_desktop_note_flush(
+            static_cast<guint>((kLiveDesktopNoteMinIntervalUs - elapsed) / 1000));
     }
 }
 
@@ -5464,10 +5515,13 @@ void CompanionController::start_quiet_producer() {
     state->cancellable = g_cancellable_new();
     quiet_watch_ = state;
 
+    // Focus events included: quiet needs fullscreen-focus changes and
+    // Live desktop context needs pure focus switches (test #10).
     quiet_monitor_ = std::make_unique<services::HyprlandEventMonitor>(
         [state]() {
             g_idle_add(&on_quiet_idle, new QuietWatchHolder{state});
-        });
+        },
+        /*include_focus_events=*/true);
     quiet_monitor_->start();
 
     g_bus_get(G_BUS_TYPE_SESSION, state->cancellable, &on_quiet_bus,
@@ -5938,8 +5992,12 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     // Force re-push (controller may have been recreated) + fresh
     // meaningful-change tracking for the new epoch.
     live_workspace_line_.clear();
-    live_note_workspace_ = -1;
-    live_note_app_.clear();
+    live_last_notified_line_.clear();
+    live_last_desktop_note_us_ = 0;
+    if (live_desktop_note_source_ != 0) {
+        g_source_remove(live_desktop_note_source_);
+        live_desktop_note_source_ = 0;
+    }
     if (hypr_snapshot_cache_.has_value()) {
         publish_live_workspace(*hypr_snapshot_cache_);
     }
@@ -6126,6 +6184,13 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
               voice_config().live_voice.c_str(), voice_config().live_mirror_to_home ? 1 : 0);
     fire_core(CompanionEvent::live_session_started());
     live_controller_->start_epoch(full_seed);
+    if (!live_workspace_line_.empty()) {
+        // Epoch-start context (test #10 fix): the seed/primer carries
+        // no desktop line, so tell the model where things stand once
+        // setup has had time to complete; the flush reads the latest
+        // line, so a change in the first seconds still lands.
+        schedule_live_desktop_note_flush(3000);
+    }
     if (!fresh) {
         maybe_start_live_summary(); // pending-retry from any failed prior epoch
     }
@@ -6150,6 +6215,10 @@ void CompanionController::stop_live_epoch() {
         return;
     }
     live_active_ = false;
+    if (live_desktop_note_source_ != 0) {
+        g_source_remove(live_desktop_note_source_);
+        live_desktop_note_source_ = 0;
+    }
     live_player_stop(true);
     live_finalize_assistant(live_assistant_interrupted_);
     live_finalize_user_utterance();
@@ -6398,6 +6467,10 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 return;
             }
             live_active_ = false;
+            if (live_desktop_note_source_ != 0) {
+                g_source_remove(live_desktop_note_source_);
+                live_desktop_note_source_ = 0;
+            }
             live_player_stop(true);
             live_finalize_assistant(live_assistant_interrupted_);
             live_finalize_user_utterance();

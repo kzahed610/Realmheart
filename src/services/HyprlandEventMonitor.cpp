@@ -35,8 +35,9 @@ bool connect_socket(const std::filesystem::path& path, int& socket_fd) {
 
 } // namespace
 
-HyprlandEventMonitor::HyprlandEventMonitor(ChangedCallback callback)
-    : callback_(std::move(callback)) {}
+HyprlandEventMonitor::HyprlandEventMonitor(ChangedCallback callback,
+                                           bool include_focus_events)
+    : callback_(std::move(callback)), include_focus_events_(include_focus_events) {}
 
 HyprlandEventMonitor::~HyprlandEventMonitor() {
     stop();
@@ -81,6 +82,17 @@ bool HyprlandEventMonitor::is_workspace_event(std::string_view line) {
         "openwindow>>", "closewindow>>",
         "movewindow>>", "movewindowv2>>",
         "windowtitle>>", "windowtitlev2>>",
+    };
+    for (const auto prefix : prefixes) {
+        if (line.starts_with(prefix)) return true;
+    }
+    return false;
+}
+
+bool HyprlandEventMonitor::is_focus_event(std::string_view line) {
+    constexpr std::string_view prefixes[] = {
+        "activewindow>>", "activewindowv2>>",
+        "fullscreen>>",
     };
     for (const auto prefix : prefixes) {
         if (line.starts_with(prefix)) return true;
@@ -133,7 +145,11 @@ void HyprlandEventMonitor::run(std::stop_token stop_token) {
             while ((newline = pending.find('\n')) != std::string::npos) {
                 const std::string line = pending.substr(0, newline);
                 pending.erase(0, newline + 1);
-                if (is_workspace_event(line) && callback_) callback_();
+                if ((is_workspace_event(line) ||
+                     (include_focus_events_ && is_focus_event(line))) &&
+                    callback_) {
+                    callback_();
+                }
             }
             if (pending.size() > 64 * 1024) pending.clear();
             if (disconnected) break;
