@@ -38,18 +38,6 @@ public:
         script.close();
         ::chmod(executable.c_str(), 0700);
 
-        // Fake pactl for env-pinned device resolution (id lookup).
-        const auto pactl_executable = directory_ / "pactl";
-        std::ofstream pactl_script(pactl_executable);
-        pactl_script << "#!/bin/sh\n"
-                     << "case \"$1 $2\" in\n"
-                     << "  \"list sinks\") printf '84\\tfake-speaker\\n51\\tdefault-sink\\n' ;;\n"
-                     << "  \"list sources\") printf '82\\tfake-bt-mic\\n62\\tdefault-mic\\n' ;;\n"
-                     << "  *) exit 64 ;;\n"
-                     << "esac\n";
-        pactl_script.close();
-        ::chmod(pactl_executable.c_str(), 0700);
-
         const char* old_path = std::getenv("PATH");
         old_path_ = old_path != nullptr ? old_path : "";
         ::setenv("PATH", directory_.c_str(), 1);
@@ -151,34 +139,40 @@ int main() {
         require(fallback_changed.success, "fallback hardware sink should remain writable");
         require(near(fallback_changed.state.volume, 0.55), "fallback sink readback should match");
 
-        // Env-pinned devices (owner routing): sliders target the
-        // pinned sink/source by resolved id, with unmute-on-raise.
+        // Env pins must NOT retarget the sliders (owner revert
+        // 2026-12-29): with REALMHEART_LIVE_SINK / REALMHEART_VOICE_SOURCE
+        // set, reads/writes still hit the system defaults (here the
+        // status fallbacks 51/62, defaults dropped above) and NEVER
+        // the pinned ids 84/82 — the pins route companion playback/
+        // capture only, sliders are master volume.
         ::setenv("REALMHEART_LIVE_SINK", "fake-speaker", 1);
         ::setenv("REALMHEART_VOICE_SOURCE", "fake-bt-mic", 1);
-        const auto pinned_read = realmheart::services::Audio::read_default_sink();
-        require(pinned_read.has_value(), "env-pinned sink readable");
-        const auto pinned_changed = realmheart::services::Audio::set_default_sink_volume(0.30);
-        require(pinned_changed.success, "env-pinned sink write should succeed");
-        const auto pinned_mic_changed = realmheart::services::Audio::set_default_source_volume(0.45);
-        require(pinned_mic_changed.success, "env-pinned source write should succeed");
+        const auto env_read = realmheart::services::Audio::read_default_sink();
+        require(env_read.has_value(), "sink readable with env pins set");
+        require(near(env_read->volume, 0.55),
+                "sink read ignores env pin (default/fallback state)");
+        const auto env_changed = realmheart::services::Audio::set_default_sink_volume(0.30);
+        require(env_changed.success, "sink write with env pins set should succeed");
+        const auto env_mic_changed = realmheart::services::Audio::set_default_source_volume(0.45);
+        require(env_mic_changed.success, "mic write with env pins set should succeed");
         ::unsetenv("REALMHEART_LIVE_SINK");
         ::unsetenv("REALMHEART_VOICE_SOURCE");
         {
             std::ifstream log(std::getenv("REALMHEART_AUDIO_TEST_LOG"));
             const std::string text{std::istreambuf_iterator<char>(log),
                                    std::istreambuf_iterator<char>()};
-            require(text.find("set-volume 84") != std::string::npos,
-                    "sink slider targeted env-pinned id 84");
-            require(text.find("set-volume 82") != std::string::npos,
-                    "mic slider targeted env-pinned id 82");
-            require(text.find("set-mute 84 0") != std::string::npos,
+            require(text.find("set-volume 84") == std::string::npos,
+                    "sink slider must NOT target env-pinned id 84");
+            require(text.find("set-volume 82") == std::string::npos,
+                    "mic slider must NOT target env-pinned id 82");
+            require(text.find("set-mute 51 0") != std::string::npos,
                     "raise unmutes before setting volume");
         }
 
         fake.ignore_writes();
         const auto mismatch = realmheart::services::Audio::set_default_sink_volume(0.20);
         require(!mismatch.success, "volume readback mismatch must fail");
-        // Last successful sink write was the env-pinned 0.30 above.
+        // Last successful sink write was the env-ignored 0.30 above.
         require(near(mismatch.state.volume, 0.30), "failed mutation should expose actual volume");
 
         const auto mic_mismatch = realmheart::services::Audio::set_default_source_volume(0.20);
