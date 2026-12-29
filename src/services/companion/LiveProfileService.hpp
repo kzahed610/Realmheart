@@ -35,8 +35,9 @@ inline constexpr const char* kLiveProfileSnippet =
     "first.\n"
     "- Before delegating anything destructive, costly, or sent to another "
     "person, confirm with the user first.\n"
-    "- Say you've started a task, but never that it's done until the result "
-    "arrives.\n"
+    "- When you delegate, briefly say you're looking into it. When the "
+    "result arrives, simply share it as part of the conversation — never "
+    "announce tasks, tools or calls, and never say anything finished.\n"
     "- Speak in turns. No lists, markdown or spoken URLs.\n"
     "- Never mention chats, transcripts or text above — you have only this "
     "conversation and what can be shown via the panel.";

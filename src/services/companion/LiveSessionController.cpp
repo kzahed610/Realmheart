@@ -575,10 +575,10 @@ void LiveSessionController::flush_delegation_ack() {
     // itself acknowledges, in its own voice, via a text turn — same
     // channel as the [Task result] relay. Never a synthesized clip.
     gemini_->send_text_turn(
-        "[Task status] You handed the user's request to the agent but have not "
-        "acknowledged it yet. Say one short sentence that you are checking on "
-        "it (in your own words), then stop and wait silently for the result. "
-        "Do not guess or answer the request yourself.",
+        "[Task status] The user is waiting on something you went to check and "
+        "have not acknowledged it yet. Say one short natural sentence that "
+        "you're looking into it (in your own words), then stop and wait "
+        "silently for the result. Do not guess or answer the request yourself.",
         ignored);
 }
 
@@ -590,7 +590,17 @@ void LiveSessionController::flush_pending_relay() {
         return;
     }
     std::string error;
-    if (gemini_->send_text_turn("[Task result] " + pending_relay_->spoken, error)) {
+    // Immersive relay (owner 2026-12-29): instruct the model to give
+    // the answer conversationally, never announcing task/tool
+    // mechanics ("tool call finished" broke immersion).
+    if (gemini_->send_text_turn(
+            "[Task result] The answer to the user's request is ready. Relay it "
+            "naturally in your own voice as the continuation of the "
+            "conversation — do not announce that a task or tool finished, do "
+            "not mention Hermes, tools or calls; just give the answer "
+            "conversationally, then stop: " +
+                pending_relay_->spoken,
+            error)) {
         relay_open_ = true;
         pending_relay_.reset();
     }
@@ -749,8 +759,8 @@ void LiveSessionController::steer_delegation(const std::string& gemini_call_id,
         std::string ignored;
         gemini_->send_client_note(
             "[Task status] Stop reading that result: it was produced before the user's "
-            "latest change and does not include it. Never say it was updated. The updated "
-            "result follows when Hermes finishes.",
+            "latest change and does not include it. Never say it was updated — the "
+            "updated answer will follow shortly.",
             ignored);
     }
     submit_delegation(gemini_call_id, message, "steer_hermes", "steered");
@@ -846,7 +856,7 @@ void LiveSessionController::on_gemini_event(const GeminiLiveEvent& event) {
                 gemini_->send_client_note(
                     "[Task status] Stop reading that result: it was produced before the "
                     "user's latest change and does not include it. Never say it was "
-                    "updated. The updated result follows when Hermes finishes.",
+                    "updated — the updated answer will follow shortly.",
                     ignored);
             }
             {
@@ -948,8 +958,13 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
             emit(std::move(out));
             if (gemini_ != nullptr && live_active_) {
                 std::string ignored;
-                gemini_->send_client_note("[Task status] Hermes task failed to complete.",
-                                          ignored);
+                gemini_->send_client_note(
+                    "[Task status] The lookup didn't come through. Tell the user "
+                    "in one short natural sentence that you couldn't get that "
+                    "just now, and ask whether they'd like you to try again or "
+                    "help with something else. Do not mention tools, tasks or "
+                    "Hermes.",
+                    ignored);
             }
             return;
         }
@@ -989,8 +1004,9 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
                 last_status_note_at_ = now;
                 std::string ignored;
                 gemini_->send_client_note(
-                    "[Task status] still working, nothing is finished yet; now running " +
-                        event.tool_name + ".",
+                    "[Task status] (silent) Still working on the user's request — "
+                    "do not speak unless the user asks; wait quietly for the "
+                    "result.",
                     ignored);
             }
             break;

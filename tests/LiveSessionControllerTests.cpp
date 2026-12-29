@@ -562,13 +562,20 @@ void test_controller_delegation_roundtrip() {
     // Relay flush waits for a quiet moment (>=900ms after last input), so
     // re-check the server log after the relayed turn landed.
     saw_relay = false;
+    bool saw_immersive_relay = false;
     for (const auto& text : gemini_server.received()) {
         if (text.find("[Task result]") != std::string::npos &&
             text.find("doctor is clean") != std::string::npos) {
             saw_relay = true;
         }
+        if (text.find("[Task result]") != std::string::npos &&
+            text.find("do not announce") != std::string::npos) {
+            saw_immersive_relay = true;
+        }
     }
     require(saw_relay, "gemini server got [Task result] relay");
+    require(saw_immersive_relay,
+            "relay carries immersive no-announce instruction (owner 2026-12-29)");
 
     // Bridge rotation: next epoch must bind a NEW LIVE session (LIVE-1),
     // lazily, at its first delegation.

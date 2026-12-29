@@ -6227,6 +6227,9 @@ void CompanionController::stop_live_epoch() {
     }
     live_speaking_ = false;
     live_delegation_active_ = false;
+    // Clean strip state (owner 2026-12-29): no stale "Calling Hermes…"
+    // caption may linger into the post-mute strip.
+    set_subtitle("");
     refresh_strip_speaker();
     live_pointer_pending_ = true; // lazy prefix on next Standard send
     requeue_live_alert_to_home();
@@ -6471,6 +6474,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 g_source_remove(live_desktop_note_source_);
                 live_desktop_note_source_ = 0;
             }
+            set_subtitle(""); // clean strip state, as in stop_live_epoch
             live_player_stop(true);
             live_finalize_assistant(live_assistant_interrupted_);
             live_finalize_user_utterance();
