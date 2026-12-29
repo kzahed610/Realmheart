@@ -825,6 +825,11 @@ private:
     void send_live_desktop_note(const std::string& line, gint64 now_us);
     void schedule_live_desktop_note_flush(guint delay_ms);
     static gboolean on_live_desktop_note_timeout(gpointer data);
+    // UI sound effects (owner 2026-12-29): sfx/<cue>.wav via paplay,
+    // REALMHEART_SFX_DIR override, REALMHEART_SFX=off disables.
+    std::string sfx_last_path_;
+    gint64 sfx_last_us_ = 0;
+    void play_sfx(const char* cue);
     GSubprocess* live_player_ = nullptr;
     GOutputStream* live_player_out_ = nullptr; // borrowed from live_player_
     std::string live_applied_model_; // controller config snapshot (Settings change -> recreate)

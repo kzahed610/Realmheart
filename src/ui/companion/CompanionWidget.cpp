@@ -585,8 +585,8 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
 // M-15: pre-recorded canned clips (assets/companion/clips/<key>.wav),
 // resolved with the same exe-relative layouts as the wake spotter
 // helper. Missing clip -> caller falls back to live synthesis.
-[[nodiscard]] std::optional<std::filesystem::path> resolve_canned_clip(
-    const std::string& key) {
+[[nodiscard]] std::optional<std::filesystem::path> resolve_companion_wav(
+    const std::string& subdir, const std::string& key) {
     if (key.empty() || key.find('/') != std::string::npos) {
         return std::nullopt;
     }
@@ -598,9 +598,9 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
     buffer[len] = '\0';
     const std::filesystem::path dir = std::filesystem::path(buffer).parent_path();
     const std::filesystem::path candidates[] = {
-        dir / ".." / "share" / "realmheart" / "assets" / "companion" / "clips" / (key + ".wav"),
-        dir / ".." / "assets" / "companion" / "clips" / (key + ".wav"),
-        dir / "assets" / "companion" / "clips" / (key + ".wav"),
+        dir / ".." / "share" / "realmheart" / "assets" / "companion" / subdir / (key + ".wav"),
+        dir / ".." / "assets" / "companion" / subdir / (key + ".wav"),
+        dir / "assets" / "companion" / subdir / (key + ".wav"),
     };
     for (const auto& candidate : candidates) {
         std::error_code ec;
@@ -609,6 +609,27 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
         }
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> resolve_canned_clip(
+    const std::string& key) {
+    return resolve_companion_wav("clips", key);
+}
+
+// UI sound effects (owner 2026-12-29): assets/companion/sfx/<cue>.wav,
+// REALMHEART_SFX_DIR overrides the folder for sound-choice iteration.
+[[nodiscard]] std::optional<std::filesystem::path> resolve_sfx_clip(
+    const std::string& cue) {
+    if (const char* dir_env = std::getenv("REALMHEART_SFX_DIR");
+        dir_env != nullptr && dir_env[0] != '\0') {
+        std::error_code ec;
+        const std::filesystem::path candidate =
+            std::filesystem::path(dir_env) / (cue + ".wav");
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return resolve_companion_wav("sfx", cue);
 }
 
 struct VoiceMarshalHolder {
@@ -4693,6 +4714,7 @@ bool CompanionController::surface_incoming_reply(const std::string& spoken_text,
         pending_proactive_reply_ = !transcript_text.empty() ? transcript_text : spoken_text;
         return false;
     }
+    play_sfx("surface");
     if (proactive_surface_voice_ && !spoken_text.empty()) {
         // Live desk first: active epoch injects, idle+Live-selected
         // initiates an epoch (60s auto-mute built in). Voice-delivered
@@ -5759,6 +5781,7 @@ void CompanionController::on_wake_spotted() {
     if (voice_phase_ != VoicePhase::Spotting) {
         return;
     }
+    play_sfx("wake");
     if (voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
         live_available()) {
         if (start_live_epoch(true, false)) {
@@ -5820,6 +5843,23 @@ struct LivePlayerHolder {
 
 void on_live_player_done(GObject* source, GAsyncResult* result, gpointer data) {
     auto* holder = static_cast<LivePlayerHolder*>(data);
+    GError* error = nullptr;
+    (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    if (holder != nullptr && holder->player != nullptr) {
+        g_object_unref(holder->player);
+    }
+    delete holder;
+}
+
+struct SfxPlayerHolder {
+    GSubprocess* player = nullptr;
+};
+
+void on_sfx_player_done(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* holder = static_cast<SfxPlayerHolder*>(data);
     GError* error = nullptr;
     (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
     if (error != nullptr) {
@@ -6315,6 +6355,62 @@ void CompanionController::live_new_session() {
     (void)start_live_epoch(false, true);
 }
 
+void CompanionController::play_sfx(const char* cue) {
+    // Fire-and-forget paplay/pw-play of sfx/<cue>.wav on the agent
+    // sink (REALMHEART_LIVE_SINK, same routing as live playback).
+    // Missing file/player = silent no-op (failure isolation);
+    // same-file double-fires within 350ms (wake + strip reveal) skip.
+    if (cue == nullptr || cue[0] == '\0') {
+        return;
+    }
+    if (const char* off = std::getenv("REALMHEART_SFX");
+        off != nullptr && std::string(off) == "off") {
+        return;
+    }
+    const auto path = resolve_sfx_clip(cue);
+    if (!path.has_value()) {
+        return;
+    }
+    const std::string path_str = path->string();
+    const gint64 now = g_get_monotonic_time();
+    if (path_str == sfx_last_path_ && now - sfx_last_us_ < 350000) {
+        return;
+    }
+    sfx_last_path_ = path_str;
+    sfx_last_us_ = now;
+    gchar* player_bin = g_find_program_in_path("paplay");
+    const bool is_paplay = player_bin != nullptr;
+    if (!is_paplay) {
+        player_bin = g_find_program_in_path("pw-play");
+    }
+    if (player_bin == nullptr) {
+        return;
+    }
+    const char* sink_env = std::getenv("REALMHEART_LIVE_SINK");
+    const bool has_sink = is_paplay && sink_env != nullptr && sink_env[0] != '\0';
+    GError* error = nullptr;
+    GSubprocess* player =
+        has_sink ? g_subprocess_new(static_cast<GSubprocessFlags>(
+                                        G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                        G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+                                    &error, player_bin, "--device", sink_env,
+                                    path_str.c_str(), nullptr)
+                 : g_subprocess_new(static_cast<GSubprocessFlags>(
+                                        G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                        G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+                                    &error, player_bin, path_str.c_str(), nullptr);
+    g_free(player_bin);
+    if (player == nullptr) {
+        if (error != nullptr) {
+            g_error_free(error);
+        }
+        return;
+    }
+    g_message("companion sfx: %s -> %s", cue, path_str.c_str());
+    auto* holder = new SfxPlayerHolder{player};
+    g_subprocess_wait_async(player, nullptr, &on_sfx_player_done, holder);
+}
+
 void CompanionController::live_player_start() {
     if (live_player_ != nullptr) {
         return;
@@ -6665,8 +6761,7 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                     event.request_text.empty()
                         ? event.result_text
                         : "[Task: " + event.request_text + "]\n" + event.result_text;
-                surface_incoming_reply("Your Hermes task finished. " + event.text, transcript,
-                                       /*user_owned=*/true);
+                surface_incoming_reply(event.text, transcript, /*user_owned=*/true);
             }
             break;
         case Kind::DelegationFailed:
@@ -6680,8 +6775,8 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                     event.request_text.empty()
                         ? "[Hermes task failed] " + event.text
                         : "[Task failed: " + event.request_text + "] " + event.text;
-                surface_incoming_reply("That Hermes task didn't finish.", transcript,
-                                       /*user_owned=*/true);
+                surface_incoming_reply("Sorry, I couldn't finish that one just now.",
+                                       transcript, /*user_owned=*/true);
             } else {
                 set_subtitle("Hermes backend unavailable");
             }
@@ -7762,6 +7857,7 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         }
     }
     if (strip) {
+        play_sfx("strip");
         if (strip_eq_source_ == 0) {
             strip_eq_source_ = g_timeout_add(120, on_strip_eq_tick, this);
         }
