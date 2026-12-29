@@ -34,6 +34,15 @@ void realmheart_vertical_reveal_clip_set_revealed_immediately(
     gboolean revealed
 );
 
+// Constant-size mode (owner 2026-12-29): reveal as a plain
+// top-anchored unfurl at full width — no synthetic pill formation,
+// no horizontal size morph. Toggled by the companion while its
+// voice strip is active so open/close never changes the pill size.
+void realmheart_vertical_reveal_clip_set_constant_size(
+    RealmheartVerticalRevealClip* self,
+    gboolean constant_size
+);
+
 gboolean realmheart_vertical_reveal_clip_is_concealed(
     RealmheartVerticalRevealClip* self
 );

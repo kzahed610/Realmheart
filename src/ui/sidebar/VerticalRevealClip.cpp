@@ -16,6 +16,7 @@ struct _RealmheartVerticalRevealClip {
     guint closing_duration_ms = 0;
     guint initial_strip_px = 0;
     guint tick_id = 0;
+    bool constant_size = false;
 };
 
 G_DEFINE_TYPE(
@@ -152,6 +153,11 @@ IntroGeometry intro_geometry(RealmheartVerticalRevealClip* self) {
 
 float revealed_height(RealmheartVerticalRevealClip* self) {
     if (self->progress <= 0.0) return 0.0F;
+    if (self->constant_size) {
+        // Full width at every progress; only the revealed height
+        // moves (top-anchored unfurl / bottom-edge retreat).
+        return widget_height(self) * static_cast<float>(self->progress);
+    }
     if (self->progress < kStripFormationEnd) {
         return intro_geometry(self).height;
     }
@@ -404,7 +410,7 @@ void vertical_reveal_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
         return;
     }
 
-    if (self->progress < kStripFormationEnd) {
+    if (!self->constant_size && self->progress < kStripFormationEnd) {
         snapshot_intro_shape(self, snapshot);
         snapshot_child_intro_blend(self, widget, snapshot);
         return;
@@ -426,7 +432,7 @@ gboolean vertical_reveal_contains(GtkWidget* widget, double x, double y) {
     if (self->progress <= kProgressEpsilon) return FALSE;
 
     const double visible_height = static_cast<double>(revealed_height(self));
-    if (self->progress < kStripFormationEnd) {
+    if (!self->constant_size && self->progress < kStripFormationEnd) {
         const IntroGeometry geometry = intro_geometry(self);
         return x >= geometry.x
             && y >= 0.0
@@ -559,6 +565,15 @@ void realmheart_vertical_reveal_clip_set_revealed_immediately(
     self->animation_start_us = 0;
     self->animation_duration_us = 0;
     set_progress(self, target);
+}
+
+void realmheart_vertical_reveal_clip_set_constant_size(
+    RealmheartVerticalRevealClip* self,
+    gboolean constant_size
+) {
+    g_return_if_fail(REALMHEART_IS_VERTICAL_REVEAL_CLIP(self));
+    self->constant_size = constant_size != FALSE;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
 gboolean realmheart_vertical_reveal_clip_is_concealed(

@@ -1328,6 +1328,7 @@ void CompanionController::build_window() {
     gtk_widget_set_hexpand(strip_spacer, TRUE);
     gtk_box_append(GTK_BOX(strip_box_), strip_spacer);
     auto* strip_mute = gtk_button_new_with_label("mute");
+    strip_mute_btn_ = strip_mute;
     gtk_widget_add_css_class(strip_mute, "realmheart-companion-strip-mute");
     gtk_widget_set_valign(strip_mute, GTK_ALIGN_CENTER);
     g_signal_connect(strip_mute, "clicked", G_CALLBACK(on_strip_mute_clicked), this);
@@ -1339,6 +1340,11 @@ void CompanionController::build_window() {
     // centred) is CLIPPED by an overlay whose main-child spacer
     // carries the animated width: true centred expansion.
     strip_clip_spacer_ = gtk_label_new("");
+    // Centred (owner 2026-12-29): without halign the spacer FILLs the
+    // overlay, the clip rect stays full-width, and the width anim is
+    // a no-op (exit then starts from full length = flicker).
+    gtk_widget_set_halign(strip_clip_spacer_, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(strip_clip_spacer_, GTK_ALIGN_CENTER);
     strip_clip_overlay_ = gtk_overlay_new();
     gtk_overlay_set_child(GTK_OVERLAY(strip_clip_overlay_), strip_clip_spacer_);
     gtk_overlay_add_overlay(GTK_OVERLAY(strip_clip_overlay_), strip_box_);
@@ -2424,9 +2430,9 @@ void CompanionController::apply_caption_text(const std::string& text) {
             gtk_widget_measure(strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
                                &nat_min, &nat_nat, nullptr, nullptr);
             const int desired = std::clamp(nat_nat, 150, kStripPillMaxWidth);
-            const int cur = strip_clip_overlay_ != nullptr
-                                  ? gtk_widget_get_width(strip_clip_overlay_)
-                                  : 0;
+            const int cur = strip_clip_spacer_ != nullptr
+                                ? gtk_widget_get_width(strip_clip_spacer_)
+                                : 0;
             if (cur > 0 && desired != cur) {
                 strip_animating_ = true;
                 begin_strip_width_anim(cur, desired, true, 420000);
@@ -7690,7 +7696,15 @@ gboolean CompanionController::on_strip_enter_phase2(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     if (!self->strip_settle_applied_) {
-        if (g_get_monotonic_time() - self->strip_anim_start_us_ < 235000) {
+        // Swap only once fully concealed (constant-size unfurl has no
+        // formation zone to hide behind; a mid-close swap flashed the
+        // incoming mode's slice at the wrong window size).
+        const bool concealed =
+            self->reveal_ != nullptr &&
+            realmheart_vertical_reveal_clip_is_concealed(
+                REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_));
+        if (!concealed &&
+            g_get_monotonic_time() - self->strip_anim_start_us_ < 700000) {
             return G_SOURCE_CONTINUE; // clip still closing (phase1)
         }
         self->strip_settle_applied_ = true;
@@ -7722,18 +7736,12 @@ gboolean CompanionController::on_strip_enter_phase3(gpointer data) {
         self->strip_animating_ = false;
         return G_SOURCE_REMOVE; // mode already applied in phase2
     }
-    // Vertical entrance: pill slides down from the top edge while
-    // its internal width expands from centre (no horizontal drift).
+    // Vertical entrance at CONSTANT size (owner 2026-12-29): no
+    // width animation — the pill keeps its default size (spacer set
+    // by apply_voice_strip_mode) and the clip's top-anchored unfurl
+    // provides the motion.
     realmheart_vertical_reveal_clip_set_revealed(
         REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_), TRUE);
-    int nat_min = 0;
-    int nat_nat = 0;
-    if (self->strip_box_ != nullptr) {
-        gtk_widget_measure(self->strip_box_, GTK_ORIENTATION_HORIZONTAL, -1,
-                           &nat_min, &nat_nat, nullptr, nullptr);
-    }
-    const int to_w = std::clamp(nat_nat, 150, kStripPillMaxWidth);
-    self->begin_strip_width_anim(150, to_w, true);
     return G_SOURCE_REMOVE;
 }
 
@@ -7743,7 +7751,12 @@ gboolean CompanionController::on_strip_exit_phase2(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     if (!self->strip_settle_applied_) {
-        if (g_get_monotonic_time() - self->strip_settle_start_us_ < 235000) {
+        const bool concealed =
+            self->reveal_ != nullptr &&
+            realmheart_vertical_reveal_clip_is_concealed(
+                REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_));
+        if (!concealed &&
+            g_get_monotonic_time() - self->strip_settle_start_us_ < 700000) {
             return G_SOURCE_CONTINUE; // clip still closing (exit phase1)
         }
         self->strip_settle_applied_ = true;
@@ -7772,6 +7785,13 @@ gboolean CompanionController::on_strip_exit_phase2(gpointer data) {
 
 void CompanionController::set_voice_strip(bool strip) {
     if (voice_strip_ == strip || strip_animating_) {
+        if (strip_animating_ && strip_anim_to_strip_ == strip) {
+            // Already animating toward this mode (epoch start +
+            // StartListening double-call): let it run instead of
+            // cancel-settling into an instant swap (owner 2026-12-29:
+            // enter read as an abrupt left-side pop-in).
+            return;
+        }
         if (strip_animating_ && voice_strip_ != strip) {
             // Mid-animation reversal: cancel and settle instantly.
             if (strip_anim_source_ != 0) {
@@ -7810,20 +7830,30 @@ void CompanionController::set_voice_strip(bool strip) {
     // reverse shrinks to centre, then chat slides back open.
     strip_animating_ = true;
     strip_anim_start_us_ = g_get_monotonic_time();
+    strip_anim_to_strip_ = strip;
+    // Constant-size for the whole transition (both directions);
+    // apply_voice_strip_mode re-decides for the settled mode (chat
+    // reopening keeps its formation morph when coming from hidden).
+    if (reveal_ != nullptr) {
+        realmheart_vertical_reveal_clip_set_constant_size(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), TRUE);
+    }
     if (strip) {
         realmheart_vertical_reveal_clip_set_revealed(
             REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), FALSE);
-        // Swap at ~235ms (progress ~0.30): deliberately BEFORE the
-        // clip's pill-formation zone (<0.282), whose centred pill
-        // slice clipping through the top shoulders read as a
-        // weird top artefact (owner-hit bug 12-13s).
+        // Phase2 swaps modes only once the clip is fully concealed
+        // (constant-size mode has no formation zone to hide a
+        // mid-close swap behind — it flashed the incoming slice).
         strip_phase_source_ = g_timeout_add(16, on_strip_enter_phase2, this);
     } else {
-        strip_anim_to_strip_ = false;
-        const int cur_pill_w = strip_clip_overlay_ != nullptr
-                                   ? gtk_widget_get_width(strip_clip_overlay_)
-                                   : 0;
-        begin_strip_width_anim(cur_pill_w > 0 ? cur_pill_w : kStripPillMaxWidth, 150, false);
+        // No size animation (owner 2026-12-29): the pill keeps its
+        // default size and clips away upward; phase2 swaps modes
+        // once fully concealed, then chat unfurls back in.
+        strip_settle_applied_ = false;
+        strip_settle_start_us_ = g_get_monotonic_time();
+        realmheart_vertical_reveal_clip_set_revealed(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), FALSE);
+        strip_phase_source_ = g_timeout_add(16, on_strip_exit_phase2, this);
     }
 }
 
@@ -7832,6 +7862,12 @@ void CompanionController::apply_voice_strip_mode(bool strip) {
         return;
     }
     voice_strip_ = strip;
+    // Constant-size reveals while the strip is up (owner 2026-12-29):
+    // no pill-formation size morph on open/close.
+    if (reveal_ != nullptr) {
+        realmheart_vertical_reveal_clip_set_constant_size(
+            REALMHEART_VERTICAL_REVEAL_CLIP(reveal_), strip);
+    }
     // Caption reveal state is per-surface: restart it clean in the
     // new mode (the other label still holds the partial text).
     if (caption_reveal_source_ != 0) {
@@ -7944,8 +7980,24 @@ void CompanionController::expand_voice_strip() {
 }
 
 void CompanionController::on_strip_button_pressed(GtkGestureClick* /*gesture*/, int /*n_press*/,
-                                                  double /*x*/, double /*y*/, gpointer data) {
-    static_cast<CompanionController*>(data)->expand_voice_strip();
+                                                  double x, double y, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr) {
+        return;
+    }
+    // Presses on the mute chip belong to the button (close), never
+    // expand-to-chat (owner 2026-12-29: the pill-wide gesture stole
+    // mute presses, so closing opened the main widget instead).
+    if (self->strip_mute_btn_ != nullptr && self->overlay_ != nullptr &&
+        gtk_widget_get_visible(self->strip_mute_btn_)) {
+        graphene_rect_t bounds{};
+        if (gtk_widget_compute_bounds(self->strip_mute_btn_, self->overlay_, &bounds) &&
+            x >= bounds.origin.x && x < bounds.origin.x + bounds.size.width &&
+            y >= bounds.origin.y && y < bounds.origin.y + bounds.size.height) {
+            return;
+        }
+    }
+    self->expand_voice_strip();
 }
 
 void CompanionController::on_voice_frame(const std::int16_t* samples, std::size_t count) {

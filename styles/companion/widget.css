@@ -1074,6 +1074,10 @@ entry.realmheart-companion-settings-entry:focus-within {
   color: @rh_text_muted;
   font-size: 11px;
   padding: 4px 12px;
+  /* Generous hit area (owner 2026-12-29): the chip is the strip's
+     close affordance — misses used to land on the expand gesture. */
+  min-width: 48px;
+  min-height: 28px;
 }
 .realmheart-companion-strip-mute:hover {
   color: @rh_taskbar_gold;

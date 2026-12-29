@@ -558,6 +558,7 @@ private:
     GtkWidget* strip_box_ = nullptr;
     GtkWidget* strip_clip_overlay_ = nullptr; // pill clip container (strip width anim)
     GtkWidget* strip_clip_spacer_ = nullptr; // overlay main child carrying anim width
+    GtkWidget* strip_mute_btn_ = nullptr; // press-exclusion zone for the expand gesture
     GtkWidget* strip_bars_ = nullptr;
     guint strip_eq_source_ = 0;
     GtkWidget* strip_agent_avatar_ = nullptr; // speaker-dependent PFP swap
