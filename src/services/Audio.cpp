@@ -98,9 +98,57 @@ std::optional<std::string> sink_id_from_status(
     return preferred_hardware_sink ? preferred_hardware_sink : first_sink;
 }
 
+// Env-pinned device resolution (owner routing 2026-12-28): when the
+// user pins agent playback/capture to specific devices
+// (REALMHEART_LIVE_SINK / REALMHEART_VOICE_SOURCE — the same envs the
+// companion audio paths honor), the volume sliders + OSD target those
+// devices instead of the system defaults, which may be entirely
+// different hardware by design. Resolution: pactl name -> numeric id.
+std::optional<std::string> pactl_id_for_name(
+    const char* kind,
+    const std::string& name,
+    const realmheart::core::CommandOptions& options
+) {
+    const auto result = realmheart::core::run_capture(
+        {"pactl", "list", kind, "short"},
+        options
+    );
+    if (!result.succeeded() || result.truncated) return std::nullopt;
+    std::istringstream lines(result.output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string id;
+        std::string entry_name;
+        if (!(fields >> id >> entry_name)) continue;
+        if (entry_name == name) return id;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> env_sink_target(
+    const realmheart::core::CommandOptions& options
+) {
+    const char* pinned = std::getenv("REALMHEART_LIVE_SINK");
+    if (pinned == nullptr || pinned[0] == '\0') return std::nullopt;
+    return pactl_id_for_name("sinks", pinned, options);
+}
+
+std::optional<std::string> env_source_target(
+    const realmheart::core::CommandOptions& options
+) {
+    const char* pinned = std::getenv("REALMHEART_VOICE_SOURCE");
+    if (pinned == nullptr || pinned[0] == '\0' ||
+        std::string_view(pinned) == kDefaultSource) {
+        return std::nullopt;
+    }
+    return pactl_id_for_name("sources", pinned, options);
+}
+
 std::optional<std::string> writable_sink_target(
     const realmheart::core::CommandOptions& options
 ) {
+    if (const auto pinned = env_sink_target(options)) return pinned;
     if (read_sink(kDefaultSink, options)) return std::string(kDefaultSink);
     return sink_id_from_status(options);
 }
@@ -158,6 +206,7 @@ std::optional<std::string> source_id_from_status(
 std::optional<std::string> writable_source_target(
     const realmheart::core::CommandOptions& options
 ) {
+    if (const auto pinned = env_source_target(options)) return pinned;
     if (read_sink(kDefaultSource, options)) return std::string(kDefaultSource);
     return source_id_from_status(options);
 }
@@ -169,6 +218,15 @@ AudioMutationResult set_volume_on_target(
 ) {
     AudioMutationResult mutation;
     const double requested = std::clamp(volume, 0.0, 1.0);
+    if (requested > 0.0) {
+        // Raising the slider must be audible: wpctl set-volume does
+        // not clear mute (owner-hit: slider "did nothing" on a muted
+        // BT sink). Best-effort unmute before the write.
+        (void)realmheart::core::run_capture(
+            {"wpctl", "set-mute", target, "0"},
+            options
+        );
+    }
     const auto write = realmheart::core::run_capture(
         {"wpctl", "set-volume", target, std::to_string(requested)},
         options
@@ -196,6 +254,9 @@ std::optional<AudioState> Audio::read_default_sink(
     const realmheart::core::CommandOptions& options
 ) {
     if (!realmheart::core::command_exists("wpctl")) return std::nullopt;
+    if (const auto pinned = env_sink_target(options)) {
+        if (const auto state = read_sink(*pinned, options)) return state;
+    }
     if (const auto direct = read_sink(kDefaultSink, options)) return direct;
     const auto fallback = sink_id_from_status(options);
     return fallback ? read_sink(*fallback, options) : std::nullopt;
@@ -224,6 +285,9 @@ std::optional<AudioState> Audio::read_default_source(
     const realmheart::core::CommandOptions& options
 ) {
     if (!realmheart::core::command_exists("wpctl")) return std::nullopt;
+    if (const auto pinned = env_source_target(options)) {
+        if (const auto state = read_sink(*pinned, options)) return state;
+    }
     if (const auto direct = read_sink(kDefaultSource, options)) return direct;
     const auto fallback = source_id_from_status(options);
     return fallback ? read_sink(*fallback, options) : std::nullopt;

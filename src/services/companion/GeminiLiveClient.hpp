@@ -28,8 +28,11 @@ struct GeminiLiveConfig {
     std::string model = "gemini-4-live";
     std::string voice = "Kore";
     std::string system_instruction; // persona + profile (built by caller)
-    long long compression_trigger_tokens = 30000;
-    long long compression_target_tokens = 12000;
+    // Server-side compression (owner 2026-12-29): trigger 40k ->
+    // retained target 15k (fewer mid-conversation compressions; the
+    // 10k verbatim seed still leaves ~28k headroom at epoch start).
+    long long compression_trigger_tokens = 40000;
+    long long compression_target_tokens = 15000;
     bool google_search = false; // plan D10: off in v1
     std::string turn_detection; // "" (balanced) | "patient" | "snappy"
     std::string resume_handle;  // optional RAM-only handle for reconnects

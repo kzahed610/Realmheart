@@ -248,6 +248,7 @@ std::string ThemeStyles::build_css(const services::Palette& palette) {
         "window.realmheart-mana-cores-window,\n"
         "window.realmheart-companion-window,\n"
         "window.realmheart-companion-hotspot-window,\n"
+        "window.realmheart-companion-reminder-window,\n"
         "window.realmheart-broken-seal-window {\n"
         "  background-color: transparent;\n"
         "  background-image: none;\n"

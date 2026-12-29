@@ -73,6 +73,9 @@ class CheckerTests(unittest.TestCase):
             self.assertEqual(r["actions"], [])  # main fires once
             keys = [p["dedupe_key"] for p in gate.payloads]
             self.assertEqual(keys, [f"reminder:rem-1:pre:{DUE}", f"reminder:rem-1:{DUE}"])
+            # Due fire pops the widget (urgent); pre-due is a gentle card.
+            self.assertEqual(gate.payloads[0]["urgency"], "normal")
+            self.assertEqual(gate.payloads[1]["urgency"], "urgent")
             # post-check: no signal defined -> unverifiable, consumed
             r = rc.run_check(root, now=lambda: DUE + 900, gate_process=gate)
             self.assertEqual(r["actions"][0]["outcome"], "unverifiable")

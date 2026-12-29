@@ -960,9 +960,22 @@ def _card_budget_used(root: Path, now) -> int:
                          _local_today(now))
 
 
-def deliver_card(notice_id: str, summary: str, urgency: str) -> str:
+def _reminder_id_from_dedupe(dedupe_key: str) -> str:
+    """Reminder ids ride occurrence dedupe keys (reminder:<rid>:<due>)."""
+    parts = str(dedupe_key or "").split(":")
+    if len(parts) >= 2 and parts[0] == "reminder" and parts[1]:
+        return parts[1]
+    return ""
+
+
+def deliver_card(notice_id: str, summary: str, urgency: str, kind: str = "",
+                 reminder_id: str = "") -> str:
     """Returns 'delivered' or 'unreachable:<entry>'. Never raises."""
     payload = {"tool": "inbox_card", "id": notice_id, "summary": summary, "urgency": urgency}
+    if kind:
+        payload["kind"] = kind
+    if reminder_id:
+        payload["reminder_id"] = reminder_id
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(5)
@@ -1020,7 +1033,11 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
         _append_audit(root, entry)
 
     paused = (root / "pause").exists()
-    if paused:
+    # Reminders exempt (owner 2026-12-29): a user-created reminder is a
+    # commitment the user asked for, not agent-initiated proactivity —
+    # the sentinel pauses the latter, never the former. Quiet-context
+    # holding below still applies to reminders.
+    if paused and route != "reminder":
         # Audit only: a paused drop must not poison the dedupe ledger.
         result.update(verdict="SILENT", reason="paused")
         _audit({"ts": ts, **result})
@@ -1231,11 +1248,15 @@ def process(payload: dict, root: Path, simulate: bool = False, now=time.time,
                     now=now)
             except Exception:
                 pass
-    elif not _card_budget_reserve(root, now, max_cards):
+    elif route != "reminder" and not _card_budget_reserve(root, now, max_cards):
         # M-25: flocked reserve is the authoritative budget gate.
+        # Reminders exempt (owner 2026-12-29): user-created commitments
+        # always show (RD4) — budget exhaustion must never eat one.
         result["card"] = "skipped:budget"
     else:
-        result["card"] = deliver_card(f"gate-{occurrence_digest[:12]}", summary[:300], urgency)
+        result["card"] = deliver_card(
+            f"gate-{occurrence_digest[:12]}", summary[:300], urgency, kind=route,
+            reminder_id=_reminder_id_from_dedupe(str(payload.get("dedupe_key") or "")))
         if result["card"] != "delivered":
             _card_budget_release(root, now)  # rollback: delivered-only counting
     if pending_verdict == "ESCALATE" and quiet_now:

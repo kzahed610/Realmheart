@@ -42,10 +42,13 @@ Signal: {signal_summary}
 State (as of {as_of}): pending notices {pending_summary}; open consult agendas {agenda_summary}; schedule now: {schedule_line}.
 Noticing (script-observed evidence only, Lane B): {noticed_summary}
 Lane B rules: judge only from the Noticed lines and records already named above — do NOT go looking beyond them and do NOT run new probes this wake. Allowed outcomes: ignore it; OR seed at most ONE consult agenda item (deduped as usual, provenance "heartbeat-noticed") for something genuinely useful later; OR surface it in your one card only if it is time-sensitive. Most wakes: Lane B contributes nothing, and that is success.
+Conversation context: {conversation_section}
+User context: {user_context_summary}
+Availability: if the user context shows deep work (editor, terminal, meeting, or a fullscreen-focused app), prefer agenda-seeding or a card-only alert over a spoken one — speak only when genuinely time-sensitive (a reminder due soon, a schedule commitment at risk). Do not uselessly disturb the user mid-work.
 Check the agendas and recent activity yourself (records above + agenda tool) and find anything that might need doing; the script's signal is a hint, not a verdict.
 Long-horizon seeding (§21A, note-first, M-26): you may also seed up to 3 long-horizon agenda items for later resumed passes, but only genuine follow-ups spotted in the records above, deduped against open agendas, the rejected file, and the ledger first. Seed via ~/.config/realmheart/proactivity/scripts/gate/agenda.py add --horizon long --cost-estimate "<rough cost>" --checkpoint "<where a resumed pass starts>" — silence is success: seeding sends no card. Actively offer a seeded item only when its relevance window is closing.
 Preference capture (§21B, M-26): if the user overrides a mined prior live, or reacts to a card/agenda during this run, record it via ~/.config/realmheart/proactivity/scripts/gate/preferences.py append (action-class, user-response, inferred, confidence, source). Live reactions override mined priors; never-again taps already promote automatically.
-Schedule burden check: also glance at the schedule hypothesis for commitments coming up in the next day. For each, ask whether its GOAL can be met with less burden \u2014 consider reshaping or skipping anything whose purpose survives without it, attending with your assistance so the user spends near-zero energy, doing preparatory work yourself, or any other route you can think of; the shape of the help is your judgment, not a fixed menu. SUGGEST only (agenda consult or your one card): never decline, reschedule, attend, or automate anything on the user's behalf without explicit acceptance, only propose alternatives you can execute reliably without errors (if reliability is doubtful, say so instead of promising), and never optimise away the actual goal of a commitment.
+Schedule burden check: also glance at the schedule hypothesis for commitments coming up in the next day, and at state/reminders.json for anything due soon (that due-ness also judges time-sensitivity above). For each, ask whether its GOAL can be met with less burden \u2014 consider reshaping or skipping anything whose purpose survives without it, attending with your assistance so the user spends near-zero energy, doing preparatory work yourself, or any other route you can think of; the shape of the help is your judgment, not a fixed menu. SUGGEST only (agenda consult or your one card): never decline, reschedule, attend, or automate anything on the user's behalf without explicit acceptance, only propose alternatives you can execute reliably without errors (if reliability is doubtful, say so instead of promising), and never optimise away the actual goal of a commitment.
 If nothing needs attention, reply exactly HEARTBEAT_OK and do nothing else. Do not infer or repeat old tasks from prior chats.
 If something needs attention: diagnosis first, read-only. Autonomous work happens on a COPY of the original: verify the copy works, then propose via one card; apply to originals only after the user accepts. Never expose user data externally. Send at most one card.
 If a sooner recheck is warranted, write ~/.config/realmheart/proactivity/state/heartbeat-reschedule.json with {"interval_s": 300} (5 min), 600 (10 min), or 3600 (60 min) — one-shot, then the default resumes."""
@@ -204,12 +207,18 @@ def collect_signals(root: Path, state: dict) -> tuple[list[str], dict]:
         signals.append(f"{rate_notes} rate-limit note(s)")
     if collector_ts and last_collector and collector_ts - last_collector >= 4 * 3600 and collector_ts > last_collector:
         signals.append("user active again after a long absence")
+    focused = context.get("focused") if isinstance(context, dict) else None
     snapshot = {
         "pending_count": pending_count,
         "consult_open": consult_open,
         "consult_ids": open_ids,
         "rate_notes": rate_notes,
         "collector_ts": collector_ts,
+        # User-context evidence for the wake instruction (availability
+        # judgement): focused app class + workspace from the collector.
+        "focused_class": str(focused.get("class", "")) if isinstance(focused, dict) else "",
+        "workspace": str(context.get("workspace", "")) if isinstance(context, dict) else "",
+        "window_count": len(context.get("windows") or []) if isinstance(context, dict) else 0,
     }
     return signals, snapshot
 
@@ -246,6 +255,60 @@ def _post_wake(payload: dict, secret: str, ts: int, opener=None) -> str:
     except Exception as exc:
         return f"wake_error:{type(exc).__name__}"
     return "wake_posted" if 200 <= status < 300 else f"wake_error:http_{status}"
+
+
+def _companion_state_dir() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return base / "realmheart" / "companion"
+
+
+def _conversation_section(ts: int) -> str:
+    """Mode-aware conversation pointer (owner design 2026-12-29):
+    evidence (live transcript freshness) wins over config intent.
+    Live flavour when a recent live conversation is recorded, else
+    the HOME session pointer; config mode noted when they disagree."""
+    comp = _companion_state_dir()
+    mode = "standard"
+    try:
+        cfg = json.loads((comp / "voice.json").read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            mode = str(cfg.get("live", {}).get("mode", "standard") or "standard")
+    except (OSError, ValueError, AttributeError):
+        pass
+    live_dir = comp / "live"
+    transcript = live_dir / "transcript.jsonl"
+    summary = live_dir / "summary.txt"
+    live_fresh = False
+    try:
+        live_fresh = transcript.is_file() and (ts - int(transcript.stat().st_mtime)) < 86400
+    except OSError:
+        live_fresh = False
+    home_text = ("skim the HOME companion session's recent turns "
+                 "(session_search) to understand what the user was doing")
+    if live_fresh:
+        text = (f"read the live summary at {summary} first, then the recent tail of "
+                f"{transcript} (records carry epoch and delegation_id) to understand "
+                f"what the user was doing and saying — the LIVE session holds only "
+                f"delegations, the store is the full record")
+        if mode != "live":
+            text += f". (Live mode is not selected, but a live conversation was recorded recently.)"
+        return text
+    if mode == "live":
+        return home_text + (" (Live mode is selected but no recent live conversation "
+                            "is recorded in the store.)")
+    return home_text
+
+
+def _user_context_summary(snapshot: dict, ts: int) -> str:
+    cls = snapshot.get("focused_class", "")
+    ws = snapshot.get("workspace", "")
+    count = snapshot.get("window_count", 0)
+    cts = int(snapshot.get("collector_ts", 0) or 0)
+    if not cts:
+        return "no collector context (unknown focus)"
+    age_min = max(0, (ts - cts) // 60)
+    focus = f"focused {cls} on workspace {ws}" if cls else f"workspace {ws}"
+    return f"{focus}; {count} window(s) open; collector last active {age_min}m ago"
 
 
 def _schedule_line(root: Path, now_ts: int) -> str:
@@ -541,7 +604,10 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
                    .replace("{agenda_summary}", f"{snapshot['consult_open']} consult open")
                    .replace("{schedule_line}", _schedule_line(root, ts))
                    .replace("{noticed_summary}",
-                            "; ".join(noticed_lines) or "nothing noticed"))
+                            "; ".join(noticed_lines) or "nothing noticed")
+                    .replace("{conversation_section}", _conversation_section(ts))
+                    .replace("{user_context_summary}",
+                             _user_context_summary(snapshot, ts)))
     result["instruction_len"] = len(instruction)
     if simulate:
         if pending_reschedule_s is not None:

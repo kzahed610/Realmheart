@@ -509,6 +509,7 @@ void test_controller_delegation_roundtrip() {
 
     controller.start_epoch({LiveSeedTurn{true, "earlier context"}});
     require(wait_for(LiveControllerEvent::Kind::LiveStarted), "controller emits LiveStarted");
+    controller.set_workspace_context("focused code on workspace 3; 4 windows open");
 
     controller.send_audio(std::vector<std::uint8_t>(3200, 0x10));
     require(wait_for(LiveControllerEvent::Kind::DelegationStarted, "check the doctor"),
@@ -534,6 +535,8 @@ void test_controller_delegation_roundtrip() {
             submit_shape = submit_shape &&
                            ctx.find("COMPLETELY") != std::string::npos &&
                            ctx.find("under 300 words") != std::string::npos &&
+                           ctx.find("Desktop now: focused code on workspace 3") !=
+                               std::string::npos &&
                            ctx.find("concisely") == std::string::npos &&
                            ctx.find("/tmp/realmheart-live-store-test/live/transcript.jsonl") !=
                                std::string::npos &&
@@ -581,6 +584,26 @@ void test_controller_delegation_roundtrip() {
     };
     const int finished_before = count_kind(LiveControllerEvent::Kind::DelegationFinished);
     controller.rotate_bridge_session();
+    {
+        // Eager rotation (owner 2026-12-28): the successor LIVE session
+        // is bound immediately, before any new delegation.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        bool eager = false;
+        while (std::chrono::steady_clock::now() < deadline && !eager) {
+            int creates_now = 0;
+            for (const auto& [method, params] : gateway.requests()) {
+                (void)params;
+                if (method == "session.create") {
+                    ++creates_now;
+                }
+            }
+            eager = creates_now >= 2;
+            if (!eager) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        require(eager, "bridge rotation binds LIVE successor eagerly");
+    }
     controller.send_audio(std::vector<std::uint8_t>(3200, 0x10));
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);

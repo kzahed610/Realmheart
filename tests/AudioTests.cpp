@@ -27,20 +27,35 @@ public:
         const auto executable = directory_ / "wpctl";
         std::ofstream script(executable);
         script << "#!/bin/sh\n"
+               << "[ -n \"$REALMHEART_AUDIO_TEST_LOG\" ] && printf '%s\\n' \"$*\" >> \"$REALMHEART_AUDIO_TEST_LOG\"\n"
                << "case \"$1\" in\n"
-               << "  get-volume) if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] || [ \"$2\" = '62' ]; then if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] && [ \"$REALMHEART_AUDIO_SOURCE_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; IFS= read -r value < \"$REALMHEART_AUDIO_TEST_SOURCE_STATE\"; printf 'Volume: %s\\n' \"$value\"; exit 0; fi; if [ \"$2\" = '@DEFAULT_AUDIO_SINK@' ] && [ \"$REALMHEART_AUDIO_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; IFS= read -r value < \"$REALMHEART_AUDIO_TEST_STATE\"; printf 'Volume: %s\\n' \"$value\" ;;\n"
-               << "  set-volume) if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] || [ \"$2\" = '62' ]; then if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] && [ \"$REALMHEART_AUDIO_SOURCE_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; if [ \"$REALMHEART_AUDIO_IGNORE_WRITES\" != 1 ]; then printf '%s' \"$3\" > \"$REALMHEART_AUDIO_TEST_SOURCE_STATE\"; fi; exit 0; fi; if [ \"$2\" = '@DEFAULT_AUDIO_SINK@' ] && [ \"$REALMHEART_AUDIO_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; if [ \"$REALMHEART_AUDIO_IGNORE_WRITES\" != 1 ]; then printf '%s' \"$3\" > \"$REALMHEART_AUDIO_TEST_STATE\"; fi ;;\n"
+               << "  set-mute) exit 0 ;;\n"
+               << "  get-volume) if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] || [ \"$2\" = '62' ] || [ \"$2\" = '82' ]; then if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] && [ \"$REALMHEART_AUDIO_SOURCE_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; IFS= read -r value < \"$REALMHEART_AUDIO_TEST_SOURCE_STATE\"; printf 'Volume: %s\\n' \"$value\"; exit 0; fi; if [ \"$2\" = '@DEFAULT_AUDIO_SINK@' ] && [ \"$REALMHEART_AUDIO_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; IFS= read -r value < \"$REALMHEART_AUDIO_TEST_STATE\"; printf 'Volume: %s\\n' \"$value\" ;;\n"
+               << "  set-volume) if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] || [ \"$2\" = '62' ] || [ \"$2\" = '82' ]; then if [ \"$2\" = '@DEFAULT_AUDIO_SOURCE@' ] && [ \"$REALMHEART_AUDIO_SOURCE_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; if [ \"$REALMHEART_AUDIO_IGNORE_WRITES\" != 1 ]; then printf '%s' \"$3\" > \"$REALMHEART_AUDIO_TEST_SOURCE_STATE\"; fi; exit 0; fi; if [ \"$2\" = '@DEFAULT_AUDIO_SINK@' ] && [ \"$REALMHEART_AUDIO_DEFAULT_MISSING\" = 1 ]; then exit 2; fi; if [ \"$REALMHEART_AUDIO_IGNORE_WRITES\" != 1 ]; then printf '%s' \"$3\" > \"$REALMHEART_AUDIO_TEST_STATE\"; fi ;;\n"
                << "  status) [ \"$2\" = '-n' ] || exit 64; printf 'Audio\\n  Sinks:\\n   * 51. Built-in Audio Analog Stereo [vol: 0.50]\\n  Sources:\\n   * 62. Digital Microphone [vol: 1.00]\\n' ;;\n"
                << "  *) printf 'unexpected arguments: %s\\n' \"$*\"; exit 64 ;;\n"
                << "esac\n";
         script.close();
         ::chmod(executable.c_str(), 0700);
 
+        // Fake pactl for env-pinned device resolution (id lookup).
+        const auto pactl_executable = directory_ / "pactl";
+        std::ofstream pactl_script(pactl_executable);
+        pactl_script << "#!/bin/sh\n"
+                     << "case \"$1 $2\" in\n"
+                     << "  \"list sinks\") printf '84\\tfake-speaker\\n51\\tdefault-sink\\n' ;;\n"
+                     << "  \"list sources\") printf '82\\tfake-bt-mic\\n62\\tdefault-mic\\n' ;;\n"
+                     << "  *) exit 64 ;;\n"
+                     << "esac\n";
+        pactl_script.close();
+        ::chmod(pactl_executable.c_str(), 0700);
+
         const char* old_path = std::getenv("PATH");
         old_path_ = old_path != nullptr ? old_path : "";
         ::setenv("PATH", directory_.c_str(), 1);
         ::setenv("REALMHEART_AUDIO_TEST_STATE", state_file_.c_str(), 1);
         ::setenv("REALMHEART_AUDIO_TEST_SOURCE_STATE", source_state_file_.c_str(), 1);
+        ::setenv("REALMHEART_AUDIO_TEST_LOG", (directory_ / "wpctl.log").c_str(), 1);
         ::unsetenv("REALMHEART_AUDIO_IGNORE_WRITES");
         ::unsetenv("REALMHEART_AUDIO_DEFAULT_MISSING");
         ::unsetenv("REALMHEART_AUDIO_SOURCE_DEFAULT_MISSING");
@@ -48,6 +63,9 @@ public:
 
     ~TemporaryFakeWpctl() {
         ::setenv("PATH", old_path_.c_str(), 1);
+        ::unsetenv("REALMHEART_AUDIO_TEST_LOG");
+        ::unsetenv("REALMHEART_LIVE_SINK");
+        ::unsetenv("REALMHEART_VOICE_SOURCE");
         ::unsetenv("REALMHEART_AUDIO_TEST_STATE");
         ::unsetenv("REALMHEART_AUDIO_IGNORE_WRITES");
         ::unsetenv("REALMHEART_AUDIO_DEFAULT_MISSING");
@@ -133,14 +151,39 @@ int main() {
         require(fallback_changed.success, "fallback hardware sink should remain writable");
         require(near(fallback_changed.state.volume, 0.55), "fallback sink readback should match");
 
+        // Env-pinned devices (owner routing): sliders target the
+        // pinned sink/source by resolved id, with unmute-on-raise.
+        ::setenv("REALMHEART_LIVE_SINK", "fake-speaker", 1);
+        ::setenv("REALMHEART_VOICE_SOURCE", "fake-bt-mic", 1);
+        const auto pinned_read = realmheart::services::Audio::read_default_sink();
+        require(pinned_read.has_value(), "env-pinned sink readable");
+        const auto pinned_changed = realmheart::services::Audio::set_default_sink_volume(0.30);
+        require(pinned_changed.success, "env-pinned sink write should succeed");
+        const auto pinned_mic_changed = realmheart::services::Audio::set_default_source_volume(0.45);
+        require(pinned_mic_changed.success, "env-pinned source write should succeed");
+        ::unsetenv("REALMHEART_LIVE_SINK");
+        ::unsetenv("REALMHEART_VOICE_SOURCE");
+        {
+            std::ifstream log(std::getenv("REALMHEART_AUDIO_TEST_LOG"));
+            const std::string text{std::istreambuf_iterator<char>(log),
+                                   std::istreambuf_iterator<char>()};
+            require(text.find("set-volume 84") != std::string::npos,
+                    "sink slider targeted env-pinned id 84");
+            require(text.find("set-volume 82") != std::string::npos,
+                    "mic slider targeted env-pinned id 82");
+            require(text.find("set-mute 84 0") != std::string::npos,
+                    "raise unmutes before setting volume");
+        }
+
         fake.ignore_writes();
         const auto mismatch = realmheart::services::Audio::set_default_sink_volume(0.20);
         require(!mismatch.success, "volume readback mismatch must fail");
-        require(near(mismatch.state.volume, 0.55), "failed mutation should expose actual volume");
+        // Last successful sink write was the env-pinned 0.30 above.
+        require(near(mismatch.state.volume, 0.30), "failed mutation should expose actual volume");
 
         const auto mic_mismatch = realmheart::services::Audio::set_default_source_volume(0.20);
         require(!mic_mismatch.success, "microphone readback mismatch must fail");
-        require(near(mic_mismatch.state.volume, 0.60),
+        require(near(mic_mismatch.state.volume, 0.45),
                 "failed microphone mutation should expose actual volume");
     } catch (const std::exception& error) {
         std::cerr << "AudioTests failed: " << error.what() << '\n';

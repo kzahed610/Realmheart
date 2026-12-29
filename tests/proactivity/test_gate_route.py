@@ -104,6 +104,24 @@ class GateTests(unittest.TestCase):
             r = gate.process(payload, root, now=lambda: 1_700_000_100)
             self.assertEqual(r["verdict"], "PASS")
 
+    def test_reminder_id_from_dedupe(self) -> None:
+        self.assertEqual(gate._reminder_id_from_dedupe("reminder:rem-abc:1700000000"), "rem-abc")
+        self.assertEqual(gate._reminder_id_from_dedupe("reminder:rem-abc:pre:1700000000"), "rem-abc")
+        self.assertEqual(gate._reminder_id_from_dedupe("other:x"), "")
+        self.assertEqual(gate._reminder_id_from_dedupe(""), "")
+
+    def test_reminder_route_bypasses_pause(self) -> None:
+        # Owner 2026-12-29: user-created reminders are commitments, not
+        # agent-initiated proactivity — the sentinel must not hold them.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES)
+            (root / "pause").touch()
+            payload = {"route": "reminder", "title": "Timer done", "body": "",
+                       "urgency": "urgent", "dedupe_key": "reminder:rem-x:1700000000"}
+            r = gate.process(payload, root, now=lambda: 1_700_000_000)
+            self.assertEqual(r["verdict"], "PASS")
+
     def test_pass_route_bypasses_drop_rules(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -957,6 +975,25 @@ class EscalateTests(unittest.TestCase):
             # pending record still written (budget never loses alerts)
             pending = json.loads((root / "state/pending-approvals.json").read_text())
             self.assertEqual(len(pending), 1)
+
+    def test_reminder_route_exempt_from_card_budget(self) -> None:
+        # Owner 2026-12-29: user-created reminders always show (RD4) —
+        # budget exhaustion must never eat one.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_rules(root, DEFAULT_RULES + "interrupt_budget:\n  max_cards_per_day: 1\n")
+            state = root / "state"
+            state.mkdir(parents=True)
+            import time as _t
+            today = _t.strftime("%Y-%m-%d", _t.localtime(1_700_000_000))
+            (state / "card-budget.json").write_text(
+                json.dumps({"date": today, "cards": 1}), encoding="utf-8")
+            r = gate.process(
+                {"route": "reminder", "title": "Timer", "body": "", "urgency": "urgent",
+                 "dedupe_key": "reminder:rem-x:1700000000"},
+                root, now=lambda: 1_700_000_000)
+            self.assertEqual(r["verdict"], "PASS")
+            self.assertNotEqual(r["card"], "skipped:budget")
 
     def test_main_malformed_payload_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

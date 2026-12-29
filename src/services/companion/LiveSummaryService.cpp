@@ -392,6 +392,7 @@ void LiveSummaryJob::run_async(std::filesystem::path store_dir, BridgeConfig bri
         const std::optional<LiveSummary> existing = store.read_summary(error);
         std::vector<LiveRecord> pending =
             live_summary_pending_records(records, existing.has_value() ? &*existing : nullptr);
+        long long barrier_epoch = 0;
         {
             // Fresh-rotation barrier (owner design 2026-12-27): records at
             // or before the barrier epoch are pre-rotation history and must
@@ -399,11 +400,32 @@ void LiveSummaryJob::run_async(std::filesystem::path store_dir, BridgeConfig bri
             // deleting the summary at fresh start makes ALL records pending
             // again and the old context resurrects one epoch later.
             std::ifstream barrier_in(store_dir / "fresh-barrier.txt");
-            long long barrier_epoch = 0;
             if (barrier_in && (barrier_in >> barrier_epoch)) {
                 std::erase_if(pending, [barrier_epoch](const LiveRecord& record) {
                     return record.epoch <= barrier_epoch;
                 });
+            }
+        }
+        {
+            // Lazy generation gate (owner 2026-12-29): when the whole
+            // post-barrier transcription fits the seed limit, the next
+            // epoch injects it verbatim — a summary adds nothing, so
+            // don't spend a Hermes turn generating one. Generation only
+            // engages once the transcript outgrows the seed budget.
+            std::size_t transcript_est = 0;
+            for (const LiveRecord& record : records) {
+                if (record.epoch <= barrier_epoch) {
+                    continue;
+                }
+                if (record.role != LiveRole::User && record.role != LiveRole::Assistant) {
+                    continue;
+                }
+                transcript_est += live_estimate_tokens(record.text);
+            }
+            if (transcript_est <= kLiveTranscriptSeedLimitTokens) {
+                outcome.nothing_pending = true;
+                finish(true, "under seed limit");
+                return;
             }
         }
         if (pending.empty()) {

@@ -213,6 +213,20 @@ void LiveSessionController::rotate_bridge_session() {
     enqueue(std::move(command));
 }
 
+void LiveSessionController::set_workspace_context(std::string line) {
+    Command command;
+    command.kind = Command::Kind::WorkspaceContext;
+    command.text = std::move(line);
+    enqueue(std::move(command));
+}
+
+std::string LiveSessionController::workspace_segment() const {
+    if (workspace_context_.empty()) {
+        return {};
+    }
+    return " Desktop now: " + workspace_context_ + ".";
+}
+
 void LiveSessionController::submit_hidden_alert(std::string text) {
     Command command;
     command.kind = Command::Kind::HiddenAlert;
@@ -249,7 +263,7 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
         "that relays requests to you via ask_hermes. Reply in complete plain "
         "spoken prose (no markdown, tables, lists, symbols or URLs), under "
         "300 words; use the companion panel tool for anything visual." +
-        live_transcript_pointer(false) + "]";
+        live_transcript_pointer(false) + workspace_segment() + "]";
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -263,7 +277,8 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
         "with a message suitable to be spoken to the user by a voice "
         "assistant (it will be paraphrased when spoken; write complete plain "
         "spoken prose under 300 words and include key details/IDs for "
-        "follow-ups).\nAlert: " +
+        "follow-ups. Reply with ONLY that message \u2014 no process "
+        "narration, no internal ids or tool details).\nAlert: " +
         text;
     const auto outcome =
         bridge_->submit_prompt(token, prompt, prompt, true, {}, "voice-live", voice_context);
@@ -645,13 +660,13 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
                "instead of long text. Proactive messages from the system may "
                "appear in this context \u2014 they were already delivered to "
                "the user by the live model" +
-               live_transcript_pointer(true) + "]")
+               live_transcript_pointer(true) + workspace_segment() + "]")
             : ("[Live voice session: the user is speaking with a live voice "
                "model that relays requests to you via ask_hermes. Reply "
                "completely in plain spoken prose (no markdown, code blocks, "
                "tables, lists, symbols or URLs), under 300 words; use the "
                "companion panel tool for anything visual." +
-               live_transcript_pointer(false) + "]");
+               live_transcript_pointer(false) + workspace_segment() + "]");
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -1038,10 +1053,26 @@ void LiveSessionController::worker_loop() {
                     break;
                 case Command::Kind::RotateBridge:
                     // Cancel any in-flight delegation (its completion is
-                    // swallowed by the cancelled flag), then rotate lazily
-                    // at next ensure_bridge so epoch restart never stalls.
+                    // swallowed by the cancelled flag), then rotate the
+                    // LIVE Hermes session. Eager bind when connected
+                    // (owner 2026-12-28: LIVE-N should exist immediately,
+                    // not only at the next delegation); lazy fallback via
+                    // ensure_bridge when disconnected/not yet bound.
                     cancel_delegation_internal();
                     bridge_rotate_pending_ = true;
+                    if (bridge_ != nullptr && bridge_->connected() &&
+                        !bridge_->session_id().empty()) {
+                        std::string rot_error;
+                        if (bridge_->bind_new_session(rot_error)) {
+                            bridge_rotate_pending_ = false;
+                            delegations_since_primer_ = 999;
+                            live_frame_session_id_.clear();
+                            bridge_backoff_s_ = 5;
+                        }
+                    }
+                    break;
+                case Command::Kind::WorkspaceContext:
+                    workspace_context_ = command.text;
                     break;
                 case Command::Kind::HiddenAlert:
                     if (delegation_.has_value() && !delegation_->cancelled) {

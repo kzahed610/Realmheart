@@ -211,11 +211,20 @@ private:
     bool live_initiated_proactive_ = false;
     gint64 live_last_user_ts_us_ = 0;
     guint live_idle_watch_source_ = 0;
-    bool live_deliver_proactive_speech(const std::string& text);
+    // user_owned: the text answers the user's own request (detached
+    // delegation result) — the pause sentinel must not block epoch
+    // initiation for it (owner-hit 2026-12-29: reminder result fell
+    // back to garbled TTS instead of re-triggering the live model).
+    // direct: inject the text into the live model verbatim on epoch
+    // start instead of a hidden-alert phrasing turn (user-owned
+    // results are already final agent text — no narration round-trip).
+    bool live_deliver_proactive_speech(const std::string& text, bool user_owned = false,
+                                       bool direct = false);
     // In-flight hidden alert submitted to the LIVE bridge (owner design:
     // session agent phrases it, reply injected). Requeued to HOME queue
     // if the epoch ends before the reply lands.
     bool live_alert_via_live_ = false;
+    bool live_direct_inject_ = false; // pending proactive text injects verbatim (no phrasing turn)
     std::string live_alert_text_;
     void requeue_live_alert_to_home();
     // Heartbeat activity stamp (throttled 5s): live turns must count as
@@ -280,7 +289,41 @@ private:
     void flush_inflight_reply();
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
-    void present_inbox_card(const std::string& notice_id, const std::string& summary);
+    // bypass_pause: user-created reminders present even while the
+    // proactivity sentinel is present (owner 2026-12-29).
+    void present_inbox_card(const std::string& notice_id, const std::string& summary,
+                            bool bypass_pause = false);
+    // Separate reminder mini-widget (owner 2026-12-29): its own
+    // top-centre layer surface, queued pills, persists until
+    // dismissed; manual main-widget opens are refused while any
+    // reminder is pending (voice strip/wake exempt).
+    GtkWidget* reminder_window_ = nullptr;
+    GtkWidget* reminder_label_ = nullptr;
+    GtkWidget* reminder_dismiss_ = nullptr;
+    struct ReminderQueueEntry {
+        std::string id;           // gate occurrence id (pill identity)
+        std::string summary;      // card text shown on the pill
+        std::string reminder_id;  // store id for outcome writes ("" if unknown)
+    };
+    std::deque<ReminderQueueEntry> reminder_queue_;
+    [[nodiscard]] bool reminder_blocking() const { return !reminder_queue_.empty(); }
+    void ensure_reminder_window();
+    void show_reminder_head();
+    void enqueue_reminder(std::string id, std::string summary, std::string reminder_id = "");
+    // Queue persistence (owner 2026-12-29): pills must survive shell
+    // restarts — until explicitly dealt with, never auto-expire.
+    void save_reminder_queue();
+    void load_reminder_queue();
+    // ✓ = done (store entry consumed + archived to the Done archive),
+    // ✕ = not done (store entry kept with completion="dismissed" for
+    // heartbeat follow-up; panel migrates it to the Dismissed archive,
+    // never Done — owner 2026-12-29).
+    // Both append to state/reminder-outcomes.jsonl.
+    static void on_reminder_confirmed(GtkButton* /*button*/, gpointer data);
+    static void on_reminder_dismissed(GtkButton* /*button*/, gpointer data);
+    std::string apply_reminder_mark(const std::string& rid, bool done);
+    void record_reminder_outcome(const std::string& rid, const std::string& title,
+                                  const std::string& outcome, const std::string& detail);
     void dismiss_inbox_card(const std::string& notice_id);
     CompanionAnnotation& ensure_annotation();
     void begin_manual_capture();
@@ -445,7 +488,7 @@ private:
     GtkWidget* reminders_selected_row_ = nullptr;
     GtkWidget* cards_preview_pane_ = nullptr;
     GtkWidget* reminders_preview_pane_ = nullptr;
-    bool reminders_show_done_ = false;
+    int reminders_view_mode_ = 0; // 0 active, 1 done archive, 2 dismissed archive
     void refresh_cards_view();
     void refresh_reminders_view();
     void show_card_preview(GtkWidget* row);
@@ -454,13 +497,13 @@ private:
                                     gdouble x, gdouble y, gpointer data);
     static void on_reminder_row_pressed(GtkGestureClick* gesture, gint n_press,
                                         gdouble x, gdouble y, gpointer data);
-    static void on_done_tab_clicked(GtkButton* button, gpointer data);
+    static void on_reminders_tab_clicked(GtkButton* button, gpointer data);
     static void on_row_remove_clicked(GtkButton* button, gpointer data);
     void open_remove_dialog(const std::string& kind, const std::string& key,
                             const std::string& title, const std::string& detail);
     void commit_removal(const std::string& kind, const std::string& key,
                         const std::string& title, const std::string& reason);
-    void migrate_done_reminders();
+    void migrate_finished_reminders();
     void update_rail_badges();
     [[nodiscard]] std::string proactivity_root() const;
     GtkWidget* settings_page_ = nullptr;
@@ -763,6 +806,21 @@ private:
     std::string live_assistant_text_;  // assembled model speech this turn
     bool live_assistant_interrupted_ = false;
     bool live_delegation_active_ = false;
+    // Workspace snapshot publishing (owner 2026-12-29): latest compact
+    // line pushed into LIVE delegation frames; meaningful-change notes
+    // (workspace switch / focused-app change, throttled 120s) go to
+    // the live model as silent client notes while an epoch runs.
+    std::string live_workspace_line_;
+    // Fresh-rotation one-shots (owner-hit 2026-12-28): suppress the
+    // epoch-end summary spawn when a fresh start immediately follows
+    // (the barrier would discard its result after a wasted Hermes
+    // turn); greet audibly on fresh LiveStarted instead of dead air.
+    bool live_skip_summary_once_ = false;
+    bool live_fresh_greeting_pending_ = false;
+    int live_note_workspace_ = -1;
+    std::string live_note_app_;
+    gint64 live_last_desktop_note_us_ = 0;
+    void publish_live_workspace(const services::HyprlandSessionSnapshot& snapshot);
     GSubprocess* live_player_ = nullptr;
     GOutputStream* live_player_out_ = nullptr; // borrowed from live_player_
     std::string live_applied_model_; // controller config snapshot (Settings change -> recreate)

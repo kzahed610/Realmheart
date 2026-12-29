@@ -303,13 +303,13 @@ void test_setup_builder() {
     require(compression != nullptr && compression->is_object(), "compression present");
     if (compression != nullptr) {
         require(field_ptr(*compression, "triggerTokens") != nullptr &&
-                    field_ptr(*compression, "triggerTokens")->as_int(0) == 30000,
-                "compression trigger 30000");
+                    field_ptr(*compression, "triggerTokens")->as_int(0) == 40000,
+                "compression trigger 40000 (owner 2026-12-29)");
         const JsonValue* sliding = field_ptr(*compression, "slidingWindow");
         require(sliding != nullptr &&
                     field_ptr(*sliding, "targetTokens") != nullptr &&
-                    field_ptr(*sliding, "targetTokens")->as_int(0) == 12000,
-                "compression target 12000");
+                    field_ptr(*sliding, "targetTokens")->as_int(0) == 15000,
+                "compression target 15000");
     }
     {
         GeminiLiveConfig patient = config;

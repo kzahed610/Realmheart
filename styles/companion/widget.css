@@ -1080,3 +1080,66 @@ entry.realmheart-companion-settings-entry:focus-within {
   border-color: @rh_taskbar_gold;
 }
 
+/* Reminder mini-widget (owner 2026-12-29): separate top-centre pill
+   surface, shares the strip pill language. */
+.realmheart-companion-reminder-window {
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+.realmheart-companion-reminder-pill {
+  background-image: none;
+  background-color: @rh_surface_variant;
+  border: 1px solid @rh_taskbar_gold;
+  border-radius: 18px;
+  /* Generous inset (owner 2026-12-29) so the title sits well away
+     from the top/left corners and icons clear the right edge. */
+  padding: 12px 16px 12px 20px;
+  box-shadow: 0 6px 18px alpha(@rh_background, 0.45);
+}
+.realmheart-companion-reminder-label {
+  color: @rh_text;
+  font-size: 13px;
+  font-weight: 600;
+}
+.realmheart-companion-reminder-title {
+  color: @rh_taskbar_gold;
+  font-size: 15px;
+  font-weight: 800;
+}
+/* Fancy divider under the title: gold gradient fading out at the
+   far ends, brightening toward the centre diamond. */
+.realmheart-companion-reminder-hdivider-l {
+  background-color: transparent;
+  background-image: linear-gradient(to right, transparent, alpha(@rh_taskbar_gold, 0.9));
+  min-height: 1px;
+}
+.realmheart-companion-reminder-hdivider-r {
+  background-color: transparent;
+  background-image: linear-gradient(to right, alpha(@rh_taskbar_gold, 0.9), transparent);
+  min-height: 1px;
+}
+.realmheart-companion-reminder-hdiamond {
+  color: @rh_taskbar_gold;
+  font-size: 9px;
+}
+.realmheart-companion-reminder-dismiss {
+  background-image: none;
+  border-radius: 999px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  background-color: transparent;
+  color: @rh_text_muted;
+  border: 1px solid transparent;
+  transition: color 150ms ease-in-out, border-color 150ms ease-in-out;
+}
+.realmheart-companion-reminder-dismiss:hover {
+  color: @rh_taskbar_gold;
+}
+.realmheart-companion-reminder-vdivider {
+  background-color: alpha(@rh_outline, 0.55);
+  min-width: 1px;
+}
+

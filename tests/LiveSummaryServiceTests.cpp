@@ -422,6 +422,15 @@ void test_runner_roundtrip() {
 
     LiveMemoryStore store(dir);
     std::string error;
+    // Padding record (>10k-token transcript) so the lazy-generation
+    // gate engages (owner 2026-12-29); appended FIRST so the prompt's
+    // newest-kept cap still includes the Tokyo records below.
+    std::string padding;
+    for (int i = 0; i < 700; ++i) {
+        padding += "Sentence number one two three four five six seven eight nine ten eleven. ";
+    }
+    require(store.append_transcript(rec(3, "e3-t0", LiveRole::Assistant, padding), error),
+            "seed padding record over seed limit");
     require(store.append_transcript(rec(3, "e3-t1", LiveRole::User, "what time in Tokyo?"),
                                     error),
             "seed user record");
@@ -538,6 +547,14 @@ void test_summary_barrier_roundtrip() {
     std::string error;
     require(store.append_transcript(rec(5, "e5-t1", LiveRole::User, "PRE-BARRIER-SECRET"), error),
             "seed pre-barrier record");
+    // Post-barrier padding over the seed limit so generation engages
+    // under the lazy gate (owner 2026-12-29).
+    std::string padding;
+    for (int i = 0; i < 700; ++i) {
+        padding += "Sentence number one two three four five six seven eight nine ten eleven. ";
+    }
+    require(store.append_transcript(rec(6, "e6-t0", LiveRole::Assistant, padding), error),
+            "seed post-barrier padding over limit");
     require(store.append_transcript(rec(6, "e6-t1", LiveRole::User, "post barrier question"),
                                     error),
             "seed post-barrier record");
@@ -656,6 +673,62 @@ void test_standard_context_runner_roundtrip() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// Lazy generation gate (owner 2026-12-29): a transcript under the seed
+// limit needs no summary — the job must finish nothing_pending without
+// touching the gateway at all.
+void test_under_seed_limit_skips_generation() {
+    const std::string dir = "/tmp/realmheart-live-underlimit-test-" +
+                            std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    LiveMemoryStore store(dir);
+    std::string error;
+    require(store.append_transcript(rec(1, "e1-t1", LiveRole::User, "hi"), error),
+            "under-limit: seed user");
+    require(store.append_transcript(rec(1, "e1-t2", LiveRole::Assistant, "hello back"), error),
+            "under-limit: seed assistant");
+
+    int fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "under-limit: socketpair");
+    FakeGateway gateway(fds[1]);
+    gateway.start();
+    const int client_fd = fds[0];
+    BridgeConfig config;
+    config.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.rpc_timeout_ms = 5000;
+    config.attach_timeout_ms = 5000;
+    config.transport_factory = [client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(client_fd));
+    };
+
+    std::mutex mutex;
+    LiveSummaryOutcome outcome;
+    bool done = false;
+    LiveSummaryJob::run_async(dir, config, [&](LiveSummaryOutcome o) {
+        std::lock_guard<std::mutex> lock(mutex);
+        outcome = std::move(o);
+        done = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (done) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        require(done && outcome.ok && outcome.nothing_pending,
+                "under-limit: nothing pending (seed verbatim instead)");
+    }
+    require(gateway.requests().empty(), "under-limit: gateway never contacted");
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -666,6 +739,7 @@ int main() {
     test_cap_and_pointer();
     test_standard_context_helpers();
     test_runner_roundtrip();
+    test_under_seed_limit_skips_generation();
     test_summary_barrier_roundtrip();
     test_standard_context_runner_roundtrip();
     std::cout << checks << " checks, " << failures << " failures\n";

@@ -109,25 +109,43 @@ int main() {
         records.push_back(cut);
         records.push_back(rec(1, LiveRole::User, "newest question", "f"));
 
+        // Either/or seed (owner 2026-12-29): transcript fits the limit
+        // -> FULL verbatim only, summary ignored entirely.
         const auto seed = assemble_live_seed("Yesterday we talked.", records, 2000, 1000);
-        require(seed.size() == 5, "seed has summary + 4 conversation turns");
-        if (seed.size() == 5) {
-            require(seed[0].from_user &&
-                        seed[0].text.find("Yesterday we talked.") != std::string::npos &&
-                        seed[0].text.find("background data") != std::string::npos,
-                    "seed[0] is the labelled summary as a user turn");
-            require(!seed[1].from_user == false && seed[1].text == "oldest words here",
-                    "seed tail is chronological (oldest first)");
-            require(seed[3].text.find("[interrupted mid-speech]") != std::string::npos,
+        require(seed.size() == 4, "fits-limit seed is verbatim-only, no summary turn");
+        if (seed.size() == 4) {
+            require(seed[0].from_user && seed[0].text == "oldest words here",
+                    "verbatim seed is chronological (oldest first)");
+            require(seed[2].text.find("[interrupted mid-speech]") != std::string::npos,
                     "interrupted assistant turn is marked in seed");
-            require(seed[4].text == "newest question", "seed tail ends at newest turn");
+            require(seed[3].text == "newest question", "verbatim seed ends at newest turn");
+            bool any_summary = false;
+            for (const auto& turn : seed) {
+                any_summary = any_summary ||
+                              turn.text.find("Yesterday we talked.") != std::string::npos;
+            }
+            require(!any_summary, "fits-limit seed never injects the summary");
         }
 
-        // Tight tail budget keeps only the newest fitting turns.
+        // Over the limit: summary + last 3 turns verbatim only.
+        const auto over = assemble_live_seed("Yesterday we talked.", records, 2000, 5);
+        require(over.size() == 4, "over-limit seed is summary + last 3 turns");
+        if (over.size() == 4) {
+            require(over[0].from_user &&
+                        over[0].text.find("Yesterday we talked.") != std::string::npos &&
+                        over[0].text.find("background data") != std::string::npos,
+                    "over-limit seed[0] is the labelled summary");
+            require(over[1].text == "recent answer" &&
+                        over[2].text.find("[interrupted mid-speech]") != std::string::npos &&
+                        over[3].text == "newest question",
+                    "over-limit seed keeps last 3 turns verbatim");
+        }
+
+        // Over the limit with no summary: last 3 turns only.
         const auto tight = assemble_live_seed("", records, 2000, 5);
-        require(tight.size() == 1 && tight[0].text == "newest question" &&
-                    tight[0].from_user,
-                "tight tail budget keeps newest turn only");
+        require(tight.size() == 3 && tight[0].text == "recent answer" &&
+                    tight[2].text == "newest question" && tight[2].from_user,
+                "tight budget without summary keeps last 3 turns only");
 
         // Ledger: delegation/result only, one-line collapsed.
         std::vector<LiveRecord> ledger_records = records;

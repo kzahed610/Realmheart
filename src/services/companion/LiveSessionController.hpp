@@ -131,6 +131,10 @@ public:
     // widget to inject into the live model). Queued behind any active
     // delegation; superseded by a newer alert while queued.
     void submit_hidden_alert(std::string text);
+    // Latest one-line desktop snapshot (focused app/workspace) from
+    // the widget: appended to delegation/alert frames so requests
+    // like "that window" resolve. Empty clears.
+    void set_workspace_context(std::string line);
     // Rotate the LIVE Hermes session (LIVE-1, LIVE-2, ...): lazily bound
     // at the next delegation via bind_new_session, so the delegation agent
     // starts clean instead of accumulating every epoch's context.
@@ -139,7 +143,7 @@ public:
 
 private:
     struct Command {
-        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, RotateBridge, HiddenAlert, Shutdown };
+        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, RotateBridge, HiddenAlert, WorkspaceContext, Shutdown };
         Kind kind = Kind::Start;
         std::vector<LiveSeedTurn> seed_turns;
         std::vector<std::uint8_t> audio;
@@ -171,6 +175,7 @@ private:
     void submit_alert_now(const std::string& text);
     void flush_pending_alert();
     std::string pending_alert_text_;
+    std::string workspace_context_; // latest desktop snapshot line (widget-pushed)
     std::string active_alert_token_;
     std::string active_alert_text_;
     long long alert_seq_ = 0;
@@ -186,6 +191,7 @@ private:
     // full guidance in the primer, one-liner in short frames/alerts.
     // Empty when no store dir is configured.
     [[nodiscard]] std::string live_transcript_pointer(bool full_guidance) const;
+    [[nodiscard]] std::string workspace_segment() const; // " Desktop now: …." or ""
     [[nodiscard]] std::string context_tail(std::size_t max_chars) const;
     [[nodiscard]] std::vector<LiveSeedTurn> reseed_turns() const;
 

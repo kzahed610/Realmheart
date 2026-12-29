@@ -39,6 +39,9 @@ public:
 
     [[nodiscard]] const JsonValue* find(std::string_view key) const;
     [[nodiscard]] const Array* as_array() const;
+    [[nodiscard]] const Object* as_object() const {
+        return std::get_if<Object>(&storage_);
+    }
     [[nodiscard]] std::string as_string(std::string_view fallback = "") const;
     [[nodiscard]] double as_number(double fallback = 0.0) const;
     [[nodiscard]] long long as_int(long long fallback = 0) const;

@@ -765,8 +765,24 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     : application_(application), monitor_index_(monitor_index) {
     proactive_surface_voice_ = proactive_surface_voice_pref();
     load_companion_env();
+    // Sweep orphaned throwaway-session pins (profile/summary jobs
+    // killed by a shell restart mid-flight leave theirs behind; no
+    // job can be in flight yet at construction).
+    {
+        std::error_code ec;
+        const std::filesystem::path live_dir =
+            services::companion::companion_voice_dir() / "live";
+        for (const auto& entry : std::filesystem::directory_iterator(live_dir, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.starts_with("profile-session-pin-") ||
+                name.starts_with("summary-session-pin-")) {
+                std::filesystem::remove(entry.path(), ec);
+            }
+        }
+    }
     build_window();
     build_hotspot();
+    load_reminder_queue(); // re-show undismissed reminders after restart
     fire_core(services::companion::CompanionEvent::component_enabled());
     // The bridge worker drives real gateway reachability from here.
     start_bridge_worker();
@@ -911,6 +927,12 @@ CompanionController::~CompanionController() {
         gtk_window_destroy(GTK_WINDOW(hotspot_window_));
         hotspot_window_ = nullptr;
     }
+    if (reminder_window_ != nullptr) {
+        gtk_window_destroy(GTK_WINDOW(reminder_window_));
+        reminder_window_ = nullptr;
+        reminder_label_ = nullptr;
+        reminder_dismiss_ = nullptr;
+    }
 }
 
 void CompanionController::note_proactivity_paused() {
@@ -923,6 +945,9 @@ void CompanionController::note_proactivity_paused() {
 }
 
 void CompanionController::toggle() {
+    if (!revealed_ && reminder_blocking()) {
+        return; // deal with the reminder mini-widget first (owner 2026-12-29)
+    }
     if (revealed_) {
         fire_core(services::companion::CompanionEvent::user_closed_widget());
     } else if (proactivity_paused()) {
@@ -957,6 +982,9 @@ void CompanionController::toggle() {
 }
 
 void CompanionController::show() {
+    if (!revealed_ && reminder_blocking()) {
+        return; // deal with the reminder mini-widget first (owner 2026-12-29)
+    }
     if (!revealed_ && proactivity_paused()) {
         note_proactivity_paused();
         return;
@@ -1930,7 +1958,8 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
             case EffectKind::PresentNudge:
                 // Typed-origin nudges (HOME lane) never route into the
                 // live model (owner 2026-12-28): text surfacing only.
-                if (!effect.from_voice || !live_deliver_proactive_speech(effect.text)) {
+                if (!effect.from_voice ||
+                    !live_deliver_proactive_speech(effect.text, effect.from_voice)) {
                     append_transcript(effect.text, false);
                 }
                 break;
@@ -2900,11 +2929,12 @@ void CompanionController::append_transcript(const std::string& text, bool from_u
     scroll_transcript_bottom();
 }
 
-void CompanionController::present_inbox_card(const std::string& notice_id, const std::string& summary) {
+void CompanionController::present_inbox_card(const std::string& notice_id,
+                                             const std::string& summary, bool bypass_pause) {
     if (inbox_box_ == nullptr || notice_id.empty()) {
         return;
     }
-    if (proactivity_paused()) {
+    if (!bypass_pause && proactivity_paused()) {
         // HCW-007(a) + M-06: pause suppresses presentation even while
         // revealed, but the card is RE-QUEUED (deduped by id) and
         // flushed on unpause instead of vanishing without trace.
@@ -2921,6 +2951,413 @@ void CompanionController::present_inbox_card(const std::string& notice_id, const
     }
     flush_paused_cards(); // M-06: unpause flushes anything queued
     present_inbox_card_now(notice_id, summary);
+}
+
+void CompanionController::ensure_reminder_window() {
+    if (reminder_window_ != nullptr) {
+        return;
+    }
+    // Separate mini-widget surface (owner 2026-12-29): own layer
+    // window so a due reminder pops over everything without opening
+    // (or being buried in) the main widget. Created lazily on first
+    // reminder; destroyed only with the controller.
+    reminder_window_ = gtk_application_window_new(application_);
+    gtk_window_set_decorated(GTK_WINDOW(reminder_window_), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(reminder_window_), FALSE);
+    gtk_widget_add_css_class(reminder_window_, "realmheart-companion-reminder-window");
+
+    LayerSurfaceSpec spec;
+    spec.surface_namespace = "realmheart-companion-reminder";
+    spec.layer = LayerSurfaceLevel::Overlay;
+    spec.keyboard_mode = LayerKeyboardMode::None;
+    spec.anchor_top = true;
+    spec.anchor_left = true;
+    spec.exclusive_zone = 0;
+    spec.margin_top = 10;
+    spec.monitor_index = monitor_index_;
+    apply_layer_surface(GTK_WINDOW(reminder_window_), spec);
+    gtk_window_set_default_size(GTK_WINDOW(reminder_window_), 480, 92);
+    // Centre the fixed-width pill (same realised-margin trick as the
+    // hotspot: double-anchoring pins to the left corner).
+    g_signal_connect(reminder_window_, "realize",
+                     G_CALLBACK(+[](GtkWidget* widget, gpointer data) {
+                         auto* self = static_cast<CompanionController*>(data);
+                         if (GdkMonitor* monitor =
+                                 resolve_layer_surface_monitor(widget, self->monitor_index_)) {
+                             GdkRectangle geometry{};
+                             gdk_monitor_get_geometry(monitor, &geometry);
+                             const int margin =
+                                 std::max(0, (geometry.width - 480) / 2);
+                             gtk_layer_set_margin(GTK_WINDOW(widget),
+                                                  GTK_LAYER_SHELL_EDGE_LEFT,
+                                                  static_cast<guint>(margin));
+                         }
+                     }),
+                     this);
+
+    // Pill content: collapsed one-liner row <-> expanded column with
+    // a thin header strip (chevron + dismiss) over scrolling text
+    // capped at 58px (owner 2026-12-29: dynamic height).
+    // Single shrunk row only (owner 2026-12-29 redesign): label +
+    // ✓ (done) + ✕ (not done / dismissed). No expanded state.
+    // Layout (owner 2026-12-29): title top-left, two-line text under
+    // it, vertical divider, then ✓ over ✕ in a right-hand column.
+    auto* pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_add_css_class(pill, "realmheart-companion-reminder-pill");
+
+    auto* textcol = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_hexpand(textcol, TRUE);
+    auto* title = gtk_label_new("Reminder");
+    gtk_widget_add_css_class(title, "realmheart-companion-reminder-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_append(GTK_BOX(textcol), title);
+    // Fancy centred divider under the title (owner 2026-12-29): a
+    // gold-gradient rule either side of a small diamond, spanning
+    // only the central ~60% of the text column (expand spacers flank
+    // the fixed ~223px segment).
+    auto* hrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    auto* hspacer_l = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(hspacer_l, TRUE);
+    auto* hsep_l = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(hsep_l, "realmheart-companion-reminder-hdivider-l");
+    gtk_widget_set_size_request(hsep_l, 106, -1);
+    gtk_widget_set_valign(hsep_l, GTK_ALIGN_CENTER);
+    auto* hdiamond = gtk_label_new("\u25c6");
+    gtk_widget_add_css_class(hdiamond, "realmheart-companion-reminder-hdiamond");
+    gtk_widget_set_valign(hdiamond, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_start(hdiamond, 5);
+    gtk_widget_set_margin_end(hdiamond, 5);
+    auto* hsep_r = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(hsep_r, "realmheart-companion-reminder-hdivider-r");
+    gtk_widget_set_size_request(hsep_r, 106, -1);
+    gtk_widget_set_valign(hsep_r, GTK_ALIGN_CENTER);
+    auto* hspacer_r = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(hspacer_r, TRUE);
+    gtk_box_append(GTK_BOX(hrow), hspacer_l);
+    gtk_box_append(GTK_BOX(hrow), hsep_l);
+    gtk_box_append(GTK_BOX(hrow), hdiamond);
+    gtk_box_append(GTK_BOX(hrow), hsep_r);
+    gtk_box_append(GTK_BOX(hrow), hspacer_r);
+    gtk_box_append(GTK_BOX(textcol), hrow);
+    reminder_label_ = gtk_label_new("");
+    gtk_widget_add_css_class(reminder_label_, "realmheart-companion-reminder-label");
+    // Two visible lines before truncation (owner 2026-12-29): wrap on;
+    // no ellipsize mode (GTK would force single-line layout) —
+    // truncation to two lines is manual in show_reminder_head.
+    gtk_label_set_wrap(GTK_LABEL(reminder_label_), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(reminder_label_), PANGO_WRAP_WORD_CHAR);
+    gtk_widget_set_hexpand(reminder_label_, TRUE);
+    gtk_widget_set_valign(reminder_label_, GTK_ALIGN_START);
+    gtk_label_set_xalign(GTK_LABEL(reminder_label_), 0.0f);
+    gtk_label_set_yalign(GTK_LABEL(reminder_label_), 0.0f);
+    gtk_box_append(GTK_BOX(textcol), reminder_label_);
+    gtk_box_append(GTK_BOX(pill), textcol);
+    // Vertical divider between text and the action icons.
+    auto* vdivider = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    gtk_widget_add_css_class(vdivider, "realmheart-companion-reminder-vdivider");
+    gtk_widget_set_margin_top(vdivider, 8);
+    gtk_widget_set_margin_bottom(vdivider, 8);
+    gtk_box_append(GTK_BOX(pill), vdivider);
+
+    const auto make_action_button = [](const char* glyph, const char* tooltip, gpointer data,
+                                       GCallback handler) {
+        auto* btn = gtk_button_new_with_label(glyph);
+        gtk_widget_add_css_class(btn, "realmheart-companion-reminder-dismiss");
+        gtk_widget_set_tooltip_text(btn, tooltip);
+        gtk_widget_set_cursor_from_name(btn, "pointer");
+        gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
+        gtk_widget_set_size_request(btn, -1, 28);
+        g_signal_connect(btn, "clicked", handler, data);
+        return btn;
+    };
+    auto* btncol = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_valign(btncol, GTK_ALIGN_CENTER);
+    // Breathing room between the vertical divider and the icons
+    // (owner 2026-12-29): 12px here + 12px pill spacing = 24px gap.
+    gtk_widget_set_margin_start(btncol, 12);
+    gtk_widget_set_margin_end(btncol, 4);
+    gtk_box_append(GTK_BOX(btncol),
+                   make_action_button("\u2713", "Done \u2014 mark reminder complete", this,
+                                      G_CALLBACK(on_reminder_confirmed)));
+    reminder_dismiss_ = make_action_button("\u2715", "Dismiss \u2014 not done", this,
+                                           G_CALLBACK(on_reminder_dismissed));
+    gtk_box_append(GTK_BOX(btncol), reminder_dismiss_);
+    gtk_box_append(GTK_BOX(pill), btncol);
+
+    gtk_window_set_child(GTK_WINDOW(reminder_window_), pill);
+    gtk_widget_set_visible(reminder_window_, FALSE);
+}
+
+void CompanionController::show_reminder_head() {
+    ensure_reminder_window();
+    if (reminder_queue_.empty()) {
+        if (reminder_window_ != nullptr) {
+            gtk_widget_set_visible(reminder_window_, FALSE);
+        }
+        return;
+    }
+    if (reminder_label_ != nullptr) {
+        // Two-line budget (owner 2026-12-29): GTK labels ignore wrap
+        // when ellipsize is set (single-line mode), so truncate MANUALLY:
+        // binary-search the longest prefix fitting two wrapped lines
+        // at content width (~360px), then append the ellipsis ourselves.
+        const std::string full = reminder_queue_.front().summary;
+        const auto measure_h = [&]() {
+            int min_h = 0;
+            int nat_h = 0;
+            gtk_widget_measure(reminder_label_, GTK_ORIENTATION_VERTICAL, 360, &min_h, &nat_h,
+                               nullptr, nullptr);
+            return nat_h;
+        };
+        gtk_label_set_text(GTK_LABEL(reminder_label_), full.c_str());
+        int nat_h = measure_h();
+        if (nat_h > 40) {
+            std::size_t lo = 0;
+            std::size_t hi = full.size();
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo + 1) / 2;
+                std::string probe = full.substr(0, mid);
+                gtk_label_set_text(GTK_LABEL(reminder_label_), probe.c_str());
+                if (measure_h() <= 40) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            // Don't split a UTF-8 sequence at the cut.
+            while (lo > 0 && lo < full.size() &&
+                   (static_cast<unsigned char>(full[lo]) & 0xC0) == 0x80) {
+                --lo;
+            }
+            gtk_label_set_text(GTK_LABEL(reminder_label_),
+                               (full.substr(0, lo) + "\u2026").c_str());
+            nat_h = measure_h();
+        }
+        const int text_h = nat_h > 0 ? std::clamp(nat_h, 19, 40) : 19;
+        gtk_widget_set_size_request(reminder_label_, -1, text_h);
+        // Window: text + title (~20) + divider row (~12) + spacing 8 +
+        // pill padding 24 (12 top/bottom) + border 2; icon column
+        // floors it. Floor 92px keeps one-line reminders uncrowded.
+        gtk_window_set_default_size(GTK_WINDOW(reminder_window_), 480,
+                                    std::max(text_h + 66, 92));
+        gtk_widget_queue_resize(reminder_window_);
+    }
+    gtk_widget_set_visible(reminder_window_, TRUE);
+    gtk_window_present(GTK_WINDOW(reminder_window_));
+}
+
+void CompanionController::enqueue_reminder(std::string id, std::string summary,
+                                           std::string reminder_id) {
+    for (const auto& queued : reminder_queue_) {
+        if (queued.id == id) {
+            return; // already showing/queued
+        }
+    }
+    const bool was_empty = reminder_queue_.empty();
+    g_message("companion reminder: queued id=%s reminder=%s depth=%zu", id.c_str(),
+              reminder_id.c_str(), reminder_queue_.size() + 1);
+    reminder_queue_.push_back(
+        ReminderQueueEntry{std::move(id), std::move(summary), std::move(reminder_id)});
+    save_reminder_queue();
+    if (was_empty) {
+        show_reminder_head();
+    }
+}
+
+void CompanionController::save_reminder_queue() {
+    using namespace services::companion;
+    JsonValue::Array rows;
+    for (const auto& entry : reminder_queue_) {
+        JsonValue::Object row;
+        row.emplace_back("id", JsonValue(entry.id));
+        row.emplace_back("summary", JsonValue(entry.summary));
+        row.emplace_back("reminder_id", JsonValue(entry.reminder_id));
+        rows.push_back(JsonValue(std::move(row)));
+    }
+    const std::filesystem::path path =
+        services::companion::companion_voice_dir() / "reminder-queue.json";
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    if (g_file_set_contents(tmp.c_str(), JsonValue(std::move(rows)).dump().c_str(), -1,
+                            nullptr)) {
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+    }
+}
+
+void CompanionController::load_reminder_queue() {
+    using namespace services::companion;
+    const std::filesystem::path path =
+        services::companion::companion_voice_dir() / "reminder-queue.json";
+    gchar* contents = nullptr;
+    gsize length = 0;
+    if (!g_file_get_contents(path.c_str(), &contents, &length, nullptr)) {
+        return;
+    }
+    std::string parse_error;
+    const auto parsed = JsonValue::parse(std::string(contents, length), &parse_error);
+    g_free(contents);
+    if (!parsed.has_value() || !parsed->is_array()) {
+        return;
+    }
+    for (const JsonValue& row : *parsed->as_array()) {
+        const JsonValue* id = row.find("id");
+        const JsonValue* summary = row.find("summary");
+        const JsonValue* rid = row.find("reminder_id");
+        if (id != nullptr && summary != nullptr && !id->as_string().empty()) {
+            reminder_queue_.push_back(ReminderQueueEntry{
+                id->as_string(), summary->as_string(),
+                rid != nullptr ? rid->as_string() : std::string{}});
+        }
+    }
+    if (!reminder_queue_.empty()) {
+        g_message("companion reminder: restored %zu queued reminder(s) after restart",
+                  reminder_queue_.size());
+        show_reminder_head();
+    }
+}
+
+std::string CompanionController::apply_reminder_mark(const std::string& rid, bool done) {
+    // Returns the store title ("" when unknown). Done removes the
+    // store entry (checker post-check never fires) and archives the
+    // row to reminders-done.jsonl; not-done stamps
+    // completion="dismissed" (checker treats non-dict completion as
+    // unverifiable and consumes silently at post-check; the outcomes
+    // ledger below is the follow-up record for the heartbeat agent,
+    // and the panel migrates the stamped row to the Dismissed
+    // archive — never Done, owner 2026-12-29).
+    using namespace services::companion;
+    const char* cfg = g_get_user_config_dir();
+    if (cfg == nullptr || rid.empty()) {
+        return {};
+    }
+    const std::filesystem::path path =
+        std::filesystem::path(cfg) / "realmheart" / "proactivity" / "state" / "reminders.json";
+    gchar* contents = nullptr;
+    gsize length = 0;
+    if (!g_file_get_contents(path.c_str(), &contents, &length, nullptr)) {
+        return {};
+    }
+    std::string parse_error;
+    auto parsed = JsonValue::parse(std::string(contents, length), &parse_error);
+    g_free(contents);
+    if (!parsed.has_value() || !parsed->is_array()) {
+        return {};
+    }
+    std::string title;
+    JsonValue::Array kept;
+    std::vector<JsonValue> archive_done; // ✓ rows bound for reminders-done.jsonl
+    for (const JsonValue& row : *parsed->as_array()) {
+        const JsonValue* id = row.find("id");
+        JsonValue adjusted = row;
+        if (id != nullptr && id->as_string() == rid) {
+            const JsonValue* found_title = row.find("title");
+            if (found_title != nullptr) {
+                title = found_title->as_string();
+            }
+            if (done) {
+                archive_done.push_back(row); // consumed + archived as done
+                continue;
+            }
+            // Stamp completion=dismissed (replace whatever signal it held).
+            JsonValue::Object fields;
+            bool stamped = false;
+            for (const auto& [key, value] : *adjusted.as_object()) {
+                if (key == "completion") {
+                    fields.emplace_back(key, JsonValue(std::string("dismissed")));
+                    stamped = true;
+                } else {
+                    fields.emplace_back(key, value);
+                }
+            }
+            if (!stamped) {
+                fields.emplace_back("completion", JsonValue(std::string("dismissed")));
+            }
+            adjusted = JsonValue(std::move(fields));
+        }
+        kept.push_back(std::move(adjusted));
+    }
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    if (g_file_set_contents(tmp.c_str(), JsonValue(std::move(kept)).dump().c_str(), -1,
+                            nullptr)) {
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+    }
+    if (!archive_done.empty()) {
+        const std::filesystem::path done_path =
+            path.parent_path() / "reminders-done.jsonl";
+        const int fd = ::open(done_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) {
+            for (const auto& row : archive_done) {
+                const std::string line = row.dump() + "\n";
+                (void)::write(fd, line.data(), line.size());
+            }
+            ::close(fd);
+        }
+    }
+    return title;
+}
+
+void CompanionController::record_reminder_outcome(const std::string& rid,
+                                                  const std::string& title,
+                                                  const std::string& outcome,
+                                                  const std::string& detail) {
+    using namespace services::companion;
+    const char* cfg = g_get_user_config_dir();
+    if (cfg == nullptr) {
+        return;
+    }
+    JsonValue::Object entry;
+    entry.emplace_back("ts", JsonValue(static_cast<long long>(g_get_real_time() / 1000000)));
+    entry.emplace_back("id", JsonValue(rid));
+    entry.emplace_back("title", JsonValue(title));
+    entry.emplace_back("outcome", JsonValue(outcome));
+    entry.emplace_back("detail", JsonValue(detail));
+    const std::filesystem::path dir =
+        std::filesystem::path(cfg) / "realmheart" / "proactivity" / "state";
+    const int fd = ::open((dir / "reminder-outcomes.jsonl").c_str(),
+                          O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) {
+        return;
+    }
+    const std::string line = JsonValue(std::move(entry)).dump() + "\n";
+    (void)::write(fd, line.data(), line.size());
+    ::close(fd);
+}
+
+void CompanionController::on_reminder_confirmed(GtkButton* /*button*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->reminder_queue_.empty()) {
+        return;
+    }
+    const ReminderQueueEntry entry = self->reminder_queue_.front();
+    if (!entry.reminder_id.empty()) {
+        const std::string title = self->apply_reminder_mark(entry.reminder_id, true);
+        self->record_reminder_outcome(entry.reminder_id, title, "done",
+                                       "confirmed from reminder pill");
+    }
+    self->reminder_queue_.pop_front();
+    self->save_reminder_queue();
+    g_message("companion reminder: confirmed id=%s reminder=%s remaining=%zu",
+              entry.id.c_str(), entry.reminder_id.c_str(), self->reminder_queue_.size());
+    self->show_reminder_head();
+}
+
+void CompanionController::on_reminder_dismissed(GtkButton* /*button*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || self->reminder_queue_.empty()) {
+        return;
+    }
+    const ReminderQueueEntry entry = self->reminder_queue_.front();
+    if (!entry.reminder_id.empty()) {
+        const std::string title = self->apply_reminder_mark(entry.reminder_id, false);
+        self->record_reminder_outcome(entry.reminder_id, title, "dismissed",
+                                       "dismissed without marking done (pill X)");
+    }
+    self->reminder_queue_.pop_front();
+    self->save_reminder_queue();
+    g_message("companion reminder: dismissed id=%s reminder=%s remaining=%zu",
+              entry.id.c_str(), entry.reminder_id.c_str(), self->reminder_queue_.size());
+    self->show_reminder_head();
 }
 
 void CompanionController::flush_paused_cards() {
@@ -4239,9 +4676,6 @@ bool CompanionController::surface_incoming_reply(const std::string& spoken_text,
     g_message("companion: surfacing incoming reply (voice_pref=%d live=%d strip=%d text=%zu)",
               proactive_surface_voice_ ? 1 : 0, live_active_ ? 1 : 0,
               voice_strip_ ? 1 : 0, transcript_text.size());
-    if (!transcript_text.empty()) {
-        append_transcript(transcript_text, false);
-    }
     // Paused sentinel / quiet context: record exists, but no reveal,
     // no speech, no epoch initiation (design invariants). Stash for
     // the next ShowWidget consumption (unpause / quiet-exit paths).
@@ -4249,13 +4683,19 @@ bool CompanionController::surface_incoming_reply(const std::string& spoken_text,
     // user's own request: the pause sentinel does not hold them —
     // only quiet does.
     if (core_.quiet_active() || (!user_owned && proactivity_paused())) {
+        if (!transcript_text.empty()) {
+            append_transcript(transcript_text, false);
+        }
         pending_proactive_reply_ = !transcript_text.empty() ? transcript_text : spoken_text;
         return false;
     }
     if (proactive_surface_voice_ && !spoken_text.empty()) {
         // Live desk first: active epoch injects, idle+Live-selected
-        // initiates an epoch (60s auto-mute built in).
-        if (live_deliver_proactive_speech(spoken_text)) {
+        // initiates an epoch (60s auto-mute built in). Voice-delivered
+        // results are NOT appended to the HOME transcript (owner-hit
+        // 2026-12-29: task/reminder output polluting main chat) — the
+        // live store Result record + HOME pointer ledger carry them.
+        if (live_deliver_proactive_speech(spoken_text, user_owned, user_owned)) {
             return true;
         }
         // Standard TTS via the wake-flow pattern (ShowWidget proactive
@@ -4277,10 +4717,13 @@ bool CompanionController::surface_incoming_reply(const std::string& spoken_text,
             return true;
         }
     }
-    // Text method (chosen, or voice unavailable): reveal through the
-    // core so surface and state stay in sync. While a live epoch owns
-    // the strip, the transcript row above is the record — the full
-    // widget is one user-open away, never yanked over the strip.
+    // Text method (chosen, or voice unavailable): record + reveal
+    // through the core so surface and state stay in sync. While a
+    // live epoch owns the strip, the transcript row is the record —
+    // the full widget is one user-open away, never yanked over it.
+    if (!transcript_text.empty()) {
+        append_transcript(transcript_text, false);
+    }
     fire_core(services::companion::CompanionEvent::user_opened_widget());
     if (!revealed_ && !live_active_) {
         set_revealed(true);
@@ -4937,6 +5380,7 @@ void CompanionController::refresh_quiet_state() {
             // H12: cache for per-send window-context traces.
             hypr_snapshot_cache_ = snapshot;
             hypr_snapshot_at_ms_ = g_get_real_time() / 1000;
+            publish_live_workspace(snapshot);
             const auto in_list = [](const std::vector<std::string>& list,
                                     const std::string& app_id) {
                 return std::find(list.begin(), list.end(), app_id) != list.end();
@@ -4968,6 +5412,49 @@ void CompanionController::refresh_quiet_state() {
     quiet_fired_active_ = active;
     quiet_fired_reason_ = reason;
     fire_core(CompanionEvent::quiet_context_changed(active, reason));
+}
+
+void CompanionController::publish_live_workspace(
+    const services::HyprlandSessionSnapshot& snapshot) {
+    // Compact one-line desktop snapshot for LIVE delegation frames
+    // (owner 2026-12-29). Meaningful changes (workspace switch or
+    // focused-app change, throttled 120s) also reach the live model
+    // as a silent client note while an epoch runs — workspace
+    // awareness without per-turn token churn.
+    const services::HyprlandSessionWindow* focused = nullptr;
+    for (const auto& window : snapshot.windows) {
+        if (window.active) {
+            focused = &window;
+            break;
+        }
+    }
+    std::string line;
+    if (focused != nullptr) {
+        line = "focused " + focused->app_id + " on workspace " +
+               std::to_string(focused->workspace_id) + "; " +
+               std::to_string(snapshot.windows.size()) + " windows open";
+    } else if (!snapshot.windows.empty()) {
+        line = std::to_string(snapshot.windows.size()) + " windows open";
+    }
+    if (line == live_workspace_line_) {
+        return;
+    }
+    live_workspace_line_ = line;
+    if (live_controller_ != nullptr) {
+        live_controller_->set_workspace_context(line);
+    }
+    if (!live_active_ || focused == nullptr || live_controller_ == nullptr || line.empty()) {
+        return;
+    }
+    const bool meaningful = focused->workspace_id != live_note_workspace_ ||
+                            focused->app_id != live_note_app_;
+    const gint64 now = g_get_monotonic_time();
+    if (meaningful && now - live_last_desktop_note_us_ >= 120000000LL) {
+        live_last_desktop_note_us_ = now;
+        live_note_workspace_ = focused->workspace_id;
+        live_note_app_ = focused->app_id;
+        live_controller_->send_client_note("[Desktop] " + line + ".");
+    }
 }
 
 void CompanionController::start_quiet_producer() {
@@ -5448,6 +5935,14 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
         return false;
     }
     ensure_live_controller();
+    // Force re-push (controller may have been recreated) + fresh
+    // meaningful-change tracking for the new epoch.
+    live_workspace_line_.clear();
+    live_note_workspace_ = -1;
+    live_note_app_.clear();
+    if (hypr_snapshot_cache_.has_value()) {
+        publish_live_workspace(*hypr_snapshot_cache_);
+    }
     LiveMemoryStore store(companion_voice_dir() / "live");
     std::string error;
     const std::vector<LiveRecord> records = store.load_transcript(0, nullptr, error);
@@ -5475,16 +5970,33 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     const std::optional<services::companion::LiveSummary> summary_opt =
         fresh ? std::nullopt : store.read_summary(error);
     const std::string summary_text = summary_opt.has_value() ? summary_opt->text : std::string{};
+    long long barrier_epoch = 0;
+    {
+        std::ifstream barrier_in(store.dir() / "fresh-barrier.txt");
+        (void)(barrier_in && (barrier_in >> barrier_epoch));
+    }
     {
         // Cold-start prep gate (owner design 2026-12-27): only the very
         // first-ever Live use (no profile and/or no summary with records
         // pending) waits for background prep; steady state always serves
         // stale immediately. 90s timeout forces start regardless.
+        // Summary-cold only when a summary is actually NEEDED (owner
+        // 2026-12-29 lazy regime): a missing summary under the seed
+        // limit is fine — the verbatim transcript seeds the epoch.
+        // (Previously every post-fresh wake blocked here for 90s.)
+        std::size_t post_barrier_est = 0;
+        for (const LiveRecord& record : records) {
+            if (record.epoch > barrier_epoch &&
+                (record.role == LiveRole::User || record.role == LiveRole::Assistant)) {
+                post_barrier_est += live_estimate_tokens(record.text);
+            }
+        }
         const bool cold_profile = !store.read_profile().has_value();
         const bool cold_summary =
-            !summary_opt.has_value() &&
-            !live_summary_pending_records(records, nullptr).empty();
+            !summary_opt.has_value() && post_barrier_est > kLiveTranscriptSeedLimitTokens;
         if (!fresh && !live_prep_forced_ && (cold_profile || cold_summary)) {
+            g_message("companion live: prep gate engaged (cold_profile=%d cold_summary=%d est=%zu)",
+                      cold_profile ? 1 : 0, cold_summary ? 1 : 0, post_barrier_est);
             maybe_start_live_summary();
             maybe_start_live_profile_refresh();
             live_prep_pending_wake_ = true;
@@ -5504,9 +6016,21 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
         }
     }
     live_prep_forced_ = false;
-    const std::vector<LiveSeedTurn> seed =
-        fresh ? std::vector<LiveSeedTurn>{}
-              : assemble_live_seed(summary_text, records, 2000, 6000);
+    // Either/or seed (owner 2026-12-29): full verbatim transcription
+    // when it fits kLiveTranscriptSeedLimitTokens, else summary +
+    // last turns. Records scoped post-barrier so a fresh rotation's
+    // pre-history never resurrects through the verbatim path.
+    std::vector<LiveSeedTurn> seed;
+    if (!fresh) {
+        std::vector<LiveRecord> seed_records;
+        for (const LiveRecord& record : records) {
+            if (record.epoch > barrier_epoch) {
+                seed_records.push_back(record);
+            }
+        }
+        seed = assemble_live_seed(summary_text, seed_records, 2000,
+                                  kLiveTranscriptSeedLimitTokens);
+    }
     std::vector<LiveSeedTurn> full_seed;
     if (!fresh && voice_config().live_mirror_to_home && !transcript_text_.empty()) {
         // Standard -> Live bridge: small transcripts ride verbatim (tail),
@@ -5588,6 +6112,7 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     // AFTER strip/reveal: captions route to the strip label only in strip
     // mode, so this must not precede set_voice_strip(true).
     set_subtitle(fresh ? "New session \u2014 connecting\u2026" : "Connecting\u2026");
+    live_fresh_greeting_pending_ = fresh; // greet on LiveStarted (no dead air)
     live_started_received_ = false;
     live_connect_speech_seen_ = false;
     live_connect_above_ = 0;
@@ -5601,7 +6126,9 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
               voice_config().live_voice.c_str(), voice_config().live_mirror_to_home ? 1 : 0);
     fire_core(CompanionEvent::live_session_started());
     live_controller_->start_epoch(full_seed);
-    maybe_start_live_summary(); // pending-retry from any failed prior epoch
+    if (!fresh) {
+        maybe_start_live_summary(); // pending-retry from any failed prior epoch
+    }
     {
         // Profile staleness (hash check): serve stale this epoch, regen in
         // background for the next epoch (controller recreates on change).
@@ -5635,7 +6162,16 @@ void CompanionController::stop_live_epoch() {
     live_pointer_pending_ = true; // lazy prefix on next Standard send
     requeue_live_alert_to_home();
     persist_live_usage();
-    maybe_start_live_summary(); // epoch-end summary generation
+    live_fresh_greeting_pending_ = false;
+    live_direct_inject_ = false;
+    if (live_skip_summary_once_) {
+        // Fresh rotation follows immediately (live_new_session): the
+        // barrier written at fresh start would discard this job's
+        // result — don't spawn a wasted Hermes summary turn.
+        live_skip_summary_once_ = false;
+    } else {
+        maybe_start_live_summary(); // epoch-end summary generation
+    }
 }
 
 void CompanionController::live_mute_teardown() {
@@ -5692,11 +6228,15 @@ void CompanionController::live_new_session() {
     if (!live_active_) {
         return;
     }
+    // Fresh rotation: no epoch-end summary for the old epoch (it
+    // would be barrier-discarded after a wasted Hermes turn).
+    live_skip_summary_once_ = true;
     stop_live_epoch();
     if (live_controller_ != nullptr) {
-        // Rotate the LIVE Hermes session too (lazily bound at next
-        // delegation): the new epoch's delegations start from a clean
-        // LIVE-N agent instead of accumulating every prior epoch.
+        // Rotate the LIVE Hermes session too (bound eagerly when the
+        // bridge is connected, lazy fallback otherwise): the new
+        // epoch's delegations start from a clean LIVE-N agent instead
+        // of accumulating every prior epoch.
         live_controller_->rotate_bridge_session();
     }
     fire_core(services::companion::CompanionEvent::live_session_ended());
@@ -5803,6 +6343,19 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
     switch (event.kind) {
         case Kind::LiveStarted:
             live_started_received_ = true;
+            if (live_fresh_greeting_pending_) {
+                // Fresh new-session: audible ack instead of dead air
+                // while the user waits for a model that never speaks
+                // first unprompted (owner-hit 2026-12-28).
+                live_fresh_greeting_pending_ = false;
+                if (live_controller_ != nullptr) {
+                    live_controller_->send_text_turn(
+                        "[System] The user just started a fresh new session. Greet "
+                        "them briefly in your own voice and confirm you are starting "
+                        "clean \u2014 make no reference to any earlier conversation "
+                        "and claim no memory beyond your profile.");
+                }
+            }
             if (live_connect_watch_source_ != 0) {
                 g_source_remove(live_connect_watch_source_);
                 live_connect_watch_source_ = 0;
@@ -5811,9 +6364,18 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 set_subtitle("");
             }
             if (!live_proactive_pending_.empty() && live_controller_ != nullptr) {
-                live_controller_->submit_hidden_alert(live_proactive_pending_);
-                live_alert_via_live_ = true;
-                live_alert_text_ = live_proactive_pending_;
+                if (live_direct_inject_) {
+                    // User-owned final text: inject verbatim, no hidden
+                    // phrasing turn (owner-hit 2026-12-29: narration +
+                    // internal ids leaked into speech).
+                    live_controller_->send_text_turn(
+                        live_proactive_turn_text(live_proactive_pending_));
+                } else {
+                    live_controller_->submit_hidden_alert(live_proactive_pending_);
+                    live_alert_via_live_ = true;
+                    live_alert_text_ = live_proactive_pending_;
+                }
+                live_direct_inject_ = false;
                 live_proactive_pending_.clear();
                 live_last_user_ts_us_ = g_get_monotonic_time();
             }
@@ -6253,6 +6815,7 @@ void CompanionController::maybe_release_live_prep() {
         return; // other prep job still running; its completion re-checks
     }
     live_prep_pending_wake_ = false;
+    g_message("companion live: prep gate released, starting epoch");
     if (live_prep_timeout_source_ != 0) {
         g_source_remove(live_prep_timeout_source_);
         live_prep_timeout_source_ = 0;
@@ -6286,6 +6849,10 @@ void CompanionController::handle_live_summary_done(services::companion::LiveSumm
         return;
     }
     if (outcome.nothing_pending) {
+        // Under-seed-limit finishes are the common case now: they must
+        // still release a prep-gated start (owner-hit 2026-12-29 —
+        // previously only the 90s timeout did).
+        maybe_release_live_prep();
         return;
     }
     if (!outcome.ok) {
@@ -6331,6 +6898,15 @@ void CompanionController::maybe_start_live_profile_refresh() {
     if (sources.empty()) {
         g_message("companion live: profile refresh skipped (no Hermes sources)");
         return;
+    }
+    // Stale guard for ALL callers (prep gate calls unconditionally):
+    // a fresh profile must not spawn a pointless regen turn.
+    {
+        services::companion::LiveMemoryStore store(
+            services::companion::companion_voice_dir() / "live");
+        if (!store.profile_stale(sources)) {
+            return;
+        }
     }
     live_profile_inflight_ = true;
     // Repaint status NOW ("refreshing…", button disabled): generation takes
@@ -6543,8 +7119,13 @@ void CompanionController::touch_activity_stamp() {
     if (fd < 0) {
         return;
     }
+    // Wall-clock seconds (NOT monotonic): the heartbeat checker
+    // compares this against time.time() (epoch), and the plugin's
+    // post_llm_call hook writes the same file with time.time(). The
+    // monotonic value previously written here made the checker see
+    // ~57 years of idleness whenever the widget touched last.
     const std::string body =
-        "{\"ts\": " + std::to_string(static_cast<long long>(now_us / 1000000)) + "}\n";
+        "{\"ts\": " + std::to_string(static_cast<long long>(g_get_real_time() / 1000000)) + "}\n";
     (void)::write(fd, body.data(), body.size());
     ::close(fd);
 }
@@ -6563,7 +7144,8 @@ void CompanionController::requeue_live_alert_to_home() {
     }
 }
 
-bool CompanionController::live_deliver_proactive_speech(const std::string& text) {
+bool CompanionController::live_deliver_proactive_speech(const std::string& text, bool user_owned,
+                                                        bool direct) {
     if (text.empty()) {
         return false;
     }
@@ -6579,11 +7161,12 @@ bool CompanionController::live_deliver_proactive_speech(const std::string& text)
         return true;
     }
     if (voice_config().live_mode != services::companion::LiveVoiceMode::Live ||
-        !live_available() || proactivity_paused()) {
+        !live_available() || (proactivity_paused() && !user_owned)) {
         return false;
     }
     // Idle + Live selected: initiate the conversation (like a wake).
     live_proactive_pending_ = text;
+    live_direct_inject_ = direct;
     live_initiated_proactive_ = true;
     live_last_user_ts_us_ = g_get_monotonic_time();
     if (live_idle_watch_source_ == 0) {
@@ -6597,6 +7180,7 @@ bool CompanionController::live_deliver_proactive_speech(const std::string& text)
         return true; // prep gate holds the wake intent; flush follows start
     }
     live_proactive_pending_.clear();
+    live_direct_inject_ = false;
     live_initiated_proactive_ = false;
     return false;
 }
@@ -8644,6 +9228,19 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         const auto level = urgency == "urgent" ? services::companion::Urgency::Urgent
                            : urgency == "low"  ? services::companion::Urgency::Low
                                                : services::companion::Urgency::Normal;
+        // Reminders (kind=reminder from the gate) are user-created
+        // commitments: they present + pop even while the proactivity
+        // sentinel is present (owner 2026-12-29) — except into quiet
+        // contexts, which keep the core queueing behaviour.
+        if (str_field("kind") == "reminder" && !core_.quiet_active()) {
+            // Record in Cards view, pop the separate mini-widget;
+            // main widget stays closed (and manual opens are refused)
+            // until the reminder is dismissed (owner 2026-12-29).
+            present_inbox_card(id, summary, /*bypass_pause=*/true);
+            enqueue_reminder(id, summary, str_field("reminder_id"));
+            update_rail_badges();
+            return "card presented";
+        }
         fire_core(services::companion::CompanionEvent::proactive_notice(
             id, summary, services::companion::NoticeSource::PluginTool, level));
         return "card presented";
@@ -10657,10 +11254,12 @@ void CompanionController::on_reminder_row_pressed(GtkGestureClick* gesture,
     }
 }
 
-void CompanionController::on_done_tab_clicked(GtkButton*, gpointer data) {
+void CompanionController::on_reminders_tab_clicked(GtkButton* button, gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
-    if (self == nullptr) return;
-    self->reminders_show_done_ = !self->reminders_show_done_;
+    if (self == nullptr || button == nullptr) return;
+    // Target view (0 active / 1 done / 2 dismissed) rides on the button.
+    self->reminders_view_mode_ = static_cast<int>(reinterpret_cast<intptr_t>(
+        g_object_get_data(G_OBJECT(button), "pv-view-mode")));
     self->refresh_reminders_view();
 }
 
@@ -10751,10 +11350,15 @@ void CompanionController::show_reminder_preview(GtkWidget* row) {
                        row_preview_text(row, "pv-meta"));
 }
 
-void CompanionController::migrate_done_reminders() {
+void CompanionController::migrate_finished_reminders() {
+    // Finished rows leave the active store for a destination archive
+    // (owner 2026-12-29): completion="dismissed" (pill ✕ — NOT done)
+    // goes to reminders-dismissed.jsonl; every other non-pending
+    // completion goes to reminders-done.jsonl. The two never mix.
     const std::string root = proactivity_root();
     const std::string active_path = root + "/state/reminders.json";
     const std::string done_path = root + "/state/reminders-done.jsonl";
+    const std::string dismissed_path = root + "/state/reminders-dismissed.jsonl";
     StateLock lock(active_path + ".lock");
     if (lock.fd < 0) {
         return;
@@ -10762,8 +11366,10 @@ void CompanionController::migrate_done_reminders() {
     auto items = read_json_array(active_path);
     std::vector<services::companion::JsonValue> remaining;
     std::vector<services::companion::JsonValue> done;
+    std::vector<services::companion::JsonValue> dismissed;
     for (const auto& item : items) {
         if (!item.is_object()) {
+            remaining.push_back(item); // never drop unreadable rows
             continue;
         }
         const auto* comp = item.find("completion");
@@ -10778,27 +11384,34 @@ void CompanionController::migrate_done_reminders() {
             lower == "pending";
         if (pending) {
             remaining.push_back(item);
+        } else if (lower == "dismissed") {
+            dismissed.push_back(item);
         } else {
             done.push_back(item);
         }
     }
-    if (done.empty()) {
+    if (done.empty() && dismissed.empty()) {
         return;
     }
-    // Dedupe against the archive (idempotent on repeated views).
-    std::set<std::string> archived;
-    for (const auto& entry : read_jsonl_tail(done_path, 2000)) {
-        const std::string key = record_key(entry, "reminder");
-        if (!key.empty()) {
-            archived.insert(key);
+    // Dedupe against each archive (idempotent on repeated views).
+    const auto append_new = [&](const std::string& path,
+                                const std::vector<services::companion::JsonValue>& rows) {
+        std::set<std::string> archived;
+        for (const auto& entry : read_jsonl_tail(path, 2000)) {
+            const std::string key = record_key(entry, "reminder");
+            if (!key.empty()) {
+                archived.insert(key);
+            }
         }
-    }
-    for (const auto& item : done) {
-        const std::string key = record_key(item, "reminder");
-        if (archived.insert(key).second) {
-            append_jsonl_line(done_path, item);
+        for (const auto& item : rows) {
+            const std::string key = record_key(item, "reminder");
+            if (archived.insert(key).second) {
+                append_jsonl_line(path, item);
+            }
         }
-    }
+    };
+    append_new(done_path, done);
+    append_new(dismissed_path, dismissed);
     write_json_array_atomic(active_path, remaining);
 }
 
@@ -11037,7 +11650,7 @@ void CompanionController::refresh_reminders_view() {
     if (reminders_list_box_ == nullptr) {
         return;
     }
-    migrate_done_reminders();
+    migrate_finished_reminders();
     clear_box_children(reminders_list_box_);
     if (reminders_heading_box_ != nullptr) {
         clear_box_children(reminders_heading_box_);
@@ -11048,6 +11661,8 @@ void CompanionController::refresh_reminders_view() {
     auto rows = parse_reminders(root + "/state/reminders.json");
     auto done_entries = read_jsonl_tail(
         root + "/state/reminders-done.jsonl", 2000);
+    auto dismissed_entries = read_jsonl_tail(
+        root + "/state/reminders-dismissed.jsonl", 2000);
     // Filter removed keys from both active and archived rows.
     std::vector<ReminderRow> active;
     for (auto& row : rows) {
@@ -11064,6 +11679,12 @@ void CompanionController::refresh_reminders_view() {
     for (const auto& entry : done_entries) {
         if (removed.count(record_key(entry, "reminder")) == 0) {
             archived.push_back(entry);
+        }
+    }
+    std::vector<services::companion::JsonValue> dismissed_archived;
+    for (const auto& entry : dismissed_entries) {
+        if (removed.count(record_key(entry, "reminder")) == 0) {
+            dismissed_archived.push_back(entry);
         }
     }
     if (reminders_heading_box_ != nullptr) {
@@ -11096,16 +11717,26 @@ void CompanionController::refresh_reminders_view() {
                    : std::string("no due time");
     };
 
-    // Clickable tab row: "Done · N" / "← Active" swaps the list
-    // between active reminders and the separate finished archive.
-    auto* tab = gtk_button_new_with_label(
-        reminders_show_done_
-            ? ("\u2190 Active \u00b7 " + std::to_string(active.size())).c_str()
-            : ("Done \u00b7 " + std::to_string(archived.size())).c_str());
-    gtk_widget_add_css_class(tab, "realmheart-companion-list-tab");
-    gtk_widget_set_halign(tab, GTK_ALIGN_START);
-    g_signal_connect(tab, "clicked", G_CALLBACK(on_done_tab_clicked), this);
-    gtk_box_append(GTK_BOX(reminders_list_box_), tab);
+    // Clickable tab row: buttons for the other two views (Active /
+    // Done archive / Dismissed archive — owner 2026-12-29: dismissed
+    // is NOT done and gets its own archive, never the Done tab).
+    auto* tab_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(tab_row, GTK_ALIGN_START);
+    const auto append_tab = [&](int mode, const std::string& label) {
+        if (mode == reminders_view_mode_) {
+            return;
+        }
+        auto* tab = gtk_button_new_with_label(label.c_str());
+        gtk_widget_add_css_class(tab, "realmheart-companion-list-tab");
+        g_object_set_data(G_OBJECT(tab), "pv-view-mode",
+                          reinterpret_cast<gpointer>(static_cast<intptr_t>(mode)));
+        g_signal_connect(tab, "clicked", G_CALLBACK(on_reminders_tab_clicked), this);
+        gtk_box_append(GTK_BOX(tab_row), tab);
+    };
+    append_tab(0, "\u2190 Active \u00b7 " + std::to_string(active.size()));
+    append_tab(1, "Done \u00b7 " + std::to_string(archived.size()));
+    append_tab(2, "Dismissed \u00b7 " + std::to_string(dismissed_archived.size()));
+    gtk_box_append(GTK_BOX(reminders_list_box_), tab_row);
 
     GtkWidget* first_row = nullptr;
     const auto append_row = [&](const std::string& key,
@@ -11163,8 +11794,8 @@ void CompanionController::refresh_reminders_view() {
         }
     };
 
-    if (reminders_show_done_) {
-        // Finished archive lives in reminders-done.jsonl; newest first.
+    if (reminders_view_mode_ == 1) {
+        // Done archive lives in reminders-done.jsonl; newest first.
         for (auto it = archived.rbegin(); it != archived.rend(); ++it) {
             bool overdue = false;
             const std::string meta = format_meta(
@@ -11176,6 +11807,18 @@ void CompanionController::refresh_reminders_view() {
                        json_str_field(*it, "title"), meta,
                        completion.empty() ? "Done" : completion,
                        "DONE", false, true);
+        }
+    } else if (reminders_view_mode_ == 2) {
+        // Dismissed archive (pill ✕ — explicitly NOT done) lives in
+        // reminders-dismissed.jsonl; newest first.
+        for (auto it = dismissed_archived.rbegin(); it != dismissed_archived.rend();
+             ++it) {
+            bool overdue = false;
+            const std::string meta = format_meta(
+                json_int_field(*it, "due_ts"), overdue);
+            append_row(record_key(*it, "reminder"),
+                       json_str_field(*it, "title"), meta,
+                       "Dismissed \u2014 not done", "DISMISSED", false, false);
         }
     } else {
         struct Section {
@@ -11804,7 +12447,11 @@ void CompanionController::bridge_worker_loop() {
         "log (logs/audit.jsonl), and configuration (config/). "
         "~/.local/state/realmheart/companion/ holds companion state: voice configuration, "
         "the session pin, and the .env secrets file (never read secrets aloud or put "
-        "them on cards). These state files are JSON/JSONL — read them directly when "
+        "them on cards). Live voice conversations (a separate LIVE session lane) are "
+        "recorded in full at companion/live/transcript.jsonl with a distilled summary "
+        "at companion/live/summary.txt — when the user references something said in a "
+        "live voice conversation, read those records (they carry epoch + delegation "
+        "ids) instead of guessing. These state files are JSON/JSONL — read them directly when "
         "useful instead of guessing. When creating scheduled work, also send a creation "
         "notice via companion_inbox_card (what + when). Nudge pattern for scheduled "
         "work: a hidden 'prep:' message shortly before the event (via "

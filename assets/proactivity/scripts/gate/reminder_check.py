@@ -185,7 +185,7 @@ def _run_pass(root: Path, store: list, ts: int, simulate: bool,
                     "route": "reminder",
                     "title": f"Still pending: {title}",
                     "body": f"Reminder due {_fmt_local(due_ts)} shows no sign of being done ({detail}).",
-                    "urgency": "normal",
+                    "urgency": "urgent",
                     "dedupe_key": f"reminder:{rid}:nudge:{due_ts}",
                 }, simulate)
                 if _keep_pending(verdict):
@@ -228,7 +228,9 @@ def _run_pass(root: Path, store: list, ts: int, simulate: bool,
                 "route": "reminder",
                 "title": title,
                 "body": str(rem.get("body", ""))[:2000],
-                "urgency": "normal",
+                # Due fire pops the widget (urgent); pre-due stays a
+                # gentle normal card (owner-hit 2026-12-29).
+                "urgency": "urgent",
                 "dedupe_key": f"reminder:{rid}:{due_ts}",
             }, simulate)
             actions.append({"id": rid, "action": "fire", "verdict": verdict})

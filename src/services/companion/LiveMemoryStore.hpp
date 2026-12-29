@@ -58,11 +58,18 @@ struct LiveSummary {
     std::int64_t generated_ts = 0;
 };
 
-// Assemble the seed for a new live epoch: previous-epoch summary first (as
-// labelled DATA, never folded into the system instruction), then the newest
-// conversation records filling the tail budget, in chronological order.
-// Delegation/Result/Meta records are excluded here (they travel as ledger
-// lines instead). Budgets are in live_estimate_tokens units.
+// Full-transcription seed limit (owner 2026-12-29): at or under this
+// token estimate the seed is the ENTIRE verbatim conversation and no
+// summary is generated or injected; over it, the local summary carries
+// the context. Shared by seed assembly and the summary-job gate.
+inline constexpr std::size_t kLiveTranscriptSeedLimitTokens = 10000;
+
+// Assemble the seed for a new live epoch, either/or (owner 2026-12-29):
+// transcript fits the limit -> full verbatim conversation only (any
+// summary ignored); over the limit -> labelled summary DATA (never
+// folded into the system instruction) + the last 3 conversation turns
+// verbatim. Delegation/Result/Meta records are excluded here (they
+// travel as ledger lines instead). Budgets in live_estimate_tokens.
 [[nodiscard]] std::vector<LiveSeedTurn> assemble_live_seed(
     const std::string& summary_text, const std::vector<LiveRecord>& records,
     std::size_t summary_max_tokens, std::size_t tail_budget_tokens);

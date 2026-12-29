@@ -265,6 +265,68 @@ class HeartbeatTests(unittest.TestCase):
             self.assertIn("ts", data)
 
 
+    def _wake_instruction(self, root: Path, env: Path, now: int) -> str:
+        bodies: list = []
+        def opener(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+        r = hb.run_check(root, force=True, now=lambda: now, env_file=env, opener=opener)
+        self.assertEqual(r["action"], "fired")
+        return json.loads(bodies[0])["instruction"]
+
+    def test_conversation_section_live_mode(self) -> None:
+        # Owner design 2026-12-29: fresh live transcript -> live flavour
+        # pointing at summary + transcript store, regardless of config.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            home = root / "state-home"
+            comp = home / "realmheart" / "companion"
+            (comp / "live").mkdir(parents=True)
+            (comp / "voice.json").write_text(
+                json.dumps({"live": {"mode": "standard"}}), encoding="utf-8")
+            tr = comp / "live" / "transcript.jsonl"
+            tr.write_text('{"role":"user","text":"hi"}\n', encoding="utf-8")
+            import os as _os
+            _os.utime(tr, (T0 + 1700, T0 + 1700))
+            (root / "state" / "context.json").write_text(json.dumps({
+                "ts": T0 + 100, "workspace": 3,
+                "focused": {"class": "code"},
+                "windows": [{"class": "code"}, {"class": "zen"}],
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(home)}):
+                instruction = self._wake_instruction(root, env, T0 + 1800)
+            self.assertIn("transcript.jsonl", instruction)
+            self.assertIn("summary.txt", instruction)
+            self.assertIn("focused code on workspace 3", instruction)
+            self.assertIn("2 window(s) open", instruction)
+
+    def test_conversation_section_standard_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            home = root / "state-home"
+            comp = home / "realmheart" / "companion"
+            comp.mkdir(parents=True)
+            (comp / "voice.json").write_text(
+                json.dumps({"live": {"mode": "standard"}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(home)}):
+                instruction = self._wake_instruction(root, env, T0 + 1800)
+            self.assertIn("HOME companion session", instruction)
+            self.assertIn("session_search", instruction)
+            self.assertNotIn("transcript.jsonl", instruction)
+            self.assertIn("no collector context", instruction)
+
+    def test_template_order_conversation_before_outcomes(self) -> None:
+        conv = hb.WAKE_TEMPLATE.index("{conversation_section}")
+        ok = hb.WAKE_TEMPLATE.index("HEARTBEAT_OK")
+        self.assertLess(conv, ok)
+        self.assertIn("Availability:", hb.WAKE_TEMPLATE)
+        self.assertIn("state/reminders.json", hb.WAKE_TEMPLATE)
+
+
 class LaneBNoticeTests(unittest.TestCase):
     """Phase 1 Lane B: script-tier evidence lines (collect_notices)."""
 
