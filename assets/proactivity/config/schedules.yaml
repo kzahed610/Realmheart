@@ -3,6 +3,11 @@
 heartbeat:
   enabled: false
   every: 30m
+  # True idle rhythm (2026-12-30): while Hermes stays idle the agent
+  # wakes once per `every` interval; this cap bounds wakes/day
+  # (48 = one per half-hour around the clock). Code default when
+  # the key is absent: 12.
+  max_wakes_per_day: 48
   windows: []
   # Lane B noticing thresholds (script-tier evidence lines at wakes;
   # notices enrich wakes, they never trigger one alone).

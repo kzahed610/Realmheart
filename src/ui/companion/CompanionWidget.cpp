@@ -9843,6 +9843,49 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         return ack + suffix;
     }
+    if (tool == "boot_briefing") {
+        // Owner direction 2026-12-30: no card, no webhook wake. The
+        // two-layer packet (short speakable brief + full ledger) goes
+        // straight to the chosen session only: LIVE selected -> the
+        // LIVE desk (agent handles it, Live model speaks a short
+        // line); otherwise HOME via the hidden queue, whose reply
+        // surfaces by the chosen method. Quiet holds silently (the
+        // script retries later); the pause sentinel holds too.
+        const std::string brief = str_field("brief");
+        if (brief.empty()) {
+            return "Error: boot_briefing needs brief";
+        }
+        if (core_.quiet_active()) {
+            return "held:quiet";
+        }
+        if (proactivity_paused()) {
+            return "held:paused";
+        }
+        const std::string ledger = str_field("ledger");
+        std::string packet =
+            "[Boot briefing — first activity of the day. Greet the user "
+            "briefly with the top items and be ready to brief on "
+            "schedule/pending detail from the ledger when asked.]\n" +
+            brief;
+        if (!ledger.empty()) {
+            packet += "\n\nLedger (full envelope for detail on demand):\n" + ledger;
+        }
+        if (voice_config().enabled &&
+            voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+            live_available()) {
+            if (live_deliver_proactive_speech(packet, /*user_owned=*/false,
+                                              /*direct=*/false)) {
+                return "delivered:live";
+            }
+            // Live starts would surface via HOME below instead.
+        }
+        if (pending_hidden_.size() >= 16) {
+            return "Error: hidden queue full";
+        }
+        pending_hidden_.push_back(PendingHidden{packet, false, true});
+        pump_hidden_queue();
+        return "delivered:home";
+    }
     if (tool == "inbox_card") {
         std::string id = str_field("id");
         if (id.empty()) {

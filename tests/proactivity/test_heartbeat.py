@@ -1,8 +1,9 @@
 """Slice 9: heartbeat checker timeline tests + plugin stamp test.
 
 Deterministic synthetic timeline (no live runs): silent while
-active, fires once per idle stretch on first-check/signal,
-never twice for the same stretch, reschedule is one-shot.
+active, fires on first check/new signals, then on a true
+30-minute idle rhythm while the stretch continues; reschedule
+is one-shot.
 """
 
 from __future__ import annotations
@@ -73,15 +74,16 @@ class HeartbeatTests(unittest.TestCase):
             self.assertEqual(r["wake"], "wake_posted")
             self.assertEqual(len(posts), 1)
 
-            # same stretch, later: no new signal -> silent, no re-wake
-            r = hb.run_check(root, now=lambda: T0 + 3600, env_file=env, opener=opener)
+            # same stretch, 15m after the wake: rhythm not yet due and
+            # no new signal -> silent (periodic needs a full interval)
+            r = hb.run_check(root, now=lambda: T0 + 2700, env_file=env, opener=opener)
             self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
             self.assertEqual(len(posts), 1)
 
             # new pending item in same stretch -> signal fires again
             (root / "state" / "pending-approvals.json").write_text(
                 json.dumps([{"id": "x", "title": "New thing"}]), encoding="utf-8")
-            r = hb.run_check(root, now=lambda: T0 + 3900, env_file=env, opener=opener)
+            r = hb.run_check(root, now=lambda: T0 + 3000, env_file=env, opener=opener)
             self.assertEqual(r["action"], "fired")
             self.assertEqual(len(posts), 2)
 
@@ -90,6 +92,101 @@ class HeartbeatTests(unittest.TestCase):
             r = hb.run_check(root, now=lambda: T0 + 4000 + 1800, env_file=env, opener=opener)
             self.assertEqual(r["action"], "fired")
             self.assertEqual(len(posts), 3)
+
+    def test_periodic_idle_rhythm_fires_each_interval(self) -> None:
+        # Owner direction 2026-12-30: while Hermes stays idle, a wake
+        # is due once per interval after the last wake even with no
+        # new signal; the shipped-config cap (48) covers a full day.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "config" / "schedules.yaml").write_text(
+                "heartbeat:\n  enabled: true\n  every: 30m\n"
+                "  max_wakes_per_day: 48\n", encoding="utf-8")
+            self._stamp(root, T0)
+            posts: list = []
+            def opener(req, timeout=None):
+                posts.append(req)
+                return FakeResp()
+            r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+            self.assertFalse(r["periodic"])
+            # 15m after the wake: rhythm slot not reached -> silent
+            r = hb.run_check(root, now=lambda: T0 + 2700, env_file=env, opener=opener)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
+            # 30m after the wake, still idle: periodic rhythm fires
+            r = hb.run_check(root, now=lambda: T0 + 3600, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+            self.assertTrue(r["periodic"])
+            self.assertTrue(any("periodic idle check" in s for s in r["signals"]))
+            self.assertEqual(len(posts), 2)
+            # next slot fires again; activity resets the rhythm anchor
+            r = hb.run_check(root, now=lambda: T0 + 5400, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+            self.assertTrue(r["periodic"])
+            self._stamp(root, T0 + 5500)
+            r = hb.run_check(root, now=lambda: T0 + 5500 + 900, env_file=env, opener=opener)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "not_due"))
+
+    def _mining_db(self, root: Path) -> Path:
+        import sqlite3
+        db = root / "state.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE sessions (id TEXT, title TEXT, "
+                    "ended_at INTEGER, message_count INTEGER)")
+        con.execute("CREATE TABLE messages (id INTEGER, session_id TEXT)")
+        con.executemany(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+            [("sess-new", "Trip planning", T0 + 100, 12),
+             ("sess-denied", "Banking secrets", None, 9),
+             ("sess-tiny", "Two messages only", None, 2)])
+        con.executemany(
+            "INSERT INTO messages VALUES (?, ?)",
+            [(100, "sess-new"), (101, "sess-new"), (102, "sess-new"),
+             (200, "sess-denied"), (201, "sess-denied"),
+             (300, "sess-tiny"), (301, "sess-tiny")])
+        con.commit()
+        con.close()
+        return db
+
+    def test_recent_session_mining_signal_and_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "config" / "denylist.yaml").write_text(
+                "title_substrings:\n  - banking\n", encoding="utf-8")
+            db = self._mining_db(root)
+            self._stamp(root, T0)
+            bodies: list = []
+            def opener(req, timeout=None):
+                bodies.append(req.data.decode("utf-8"))
+                return FakeResp()
+            r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env,
+                             opener=opener, db_path=db)
+            self.assertEqual(r["action"], "fired")
+            self.assertEqual(r["mining_sessions"], ["sess-new"])
+            self.assertTrue(any("recent session" in s for s in r["signals"]))
+            instruction = json.loads(bodies[0])["instruction"]
+            self.assertIn("sess-new", instruction)
+            self.assertIn("discuss_notes.py", instruction)
+            self.assertNotIn("Banking secrets", instruction)
+            # marker advanced on the posted wake: same scope, no re-signal
+            r = hb.run_check(root, now=lambda: T0 + 2700, env_file=env,
+                             opener=opener, db_path=db)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
+            self.assertEqual(r["mining_sessions"], [])
+            # a newer message in that session re-signals
+            import sqlite3
+            con = sqlite3.connect(db)
+            con.execute("INSERT INTO messages VALUES (103, 'sess-new')")
+            con.execute("UPDATE sessions SET message_count = 13 "
+                        "WHERE id = 'sess-new'")
+            con.commit()
+            con.close()
+            r = hb.run_check(root, now=lambda: T0 + 3000, env_file=env,
+                             opener=opener, db_path=db)
+            self.assertEqual(r["action"], "fired")
+            self.assertEqual(r["mining_sessions"], ["sess-new"])
 
     def test_reschedule_one_shot(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -197,8 +294,8 @@ class HeartbeatTests(unittest.TestCase):
                 return FakeResp()
             r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env, opener=opener)
             self.assertEqual(r["action"], "fired")
-            # same consult set, later cycle: silent (no re-signal)
-            r = hb.run_check(root, now=lambda: T0 + 3600, env_file=env, opener=opener)
+            # same consult set, before the next rhythm slot: silent
+            r = hb.run_check(root, now=lambda: T0 + 2700, env_file=env, opener=opener)
             self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
 
     def test_checker_state_survives_collector_writes(self) -> None:
@@ -219,8 +316,8 @@ class HeartbeatTests(unittest.TestCase):
             (root / "state" / "heartbeat-state.json").write_text(
                 json.dumps({"mode": "dormant", "last_seen": T0 + 1900}), encoding="utf-8")
             self.assertEqual(checker_state.read_text(), before)
-            # once-per-stretch still holds after collector writes
-            r = hb.run_check(root, now=lambda: T0 + 4000, env_file=env, opener=opener)
+            # no re-wake before the next rhythm slot after collector writes
+            r = hb.run_check(root, now=lambda: T0 + 3400, env_file=env, opener=opener)
             self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
 
     def test_no_stamp_no_due_despite_collector_ts_l26(self) -> None:
@@ -468,7 +565,7 @@ class LaneBNoticeTests(unittest.TestCase):
                                            "kitty", "zen", "dolphin", "code",
                                            "kitty"])]
             self._write_obs(root, rows)
-            r = hb.run_check(root, now=lambda: T0 + 3600, env_file=env,
+            r = hb.run_check(root, now=lambda: T0 + 2700, env_file=env,
                              opener=lambda req, timeout=None: FakeResp())
             self.assertEqual((r["action"], r["reason"]), ("silent", "no_signal"))
             self.assertTrue(r["noticed"])  # evidence computed, wake withheld

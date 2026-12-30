@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Boot briefing (Phase 8 slice 6).
+"""Boot briefing (Phase 8 slice 6; owner direction 2026-12-30).
 
 On first-activity-of-day invocation, assembles a deterministic
-envelope from local state records and delivers it two ways:
-  1. a widget inbox card (glanceable summary), and
-  2. a hidden wake to the main agent via the signed
-     `proactivity-boot-briefing` webhook route (greet + be
-     ready to brief on schedule/pending on next interaction).
+envelope from local state records and delivers it as a two-layer
+packet — a short speakable BRIEF plus the full LEDGER envelope —
+straight to the user's chosen session via the companion socket
+(`boot_briefing` tool): HOME when Standard is selected, the LIVE
+session when Live is selected (the LIVE agent handles packet work,
+the Live model speaks a short line; long detail stays in-session).
+No widget card, no webhook wake — the old card+HOME-wake halves are
+retired (legacy markers with both halves still count as done).
 
 Idempotent per calendar date: state/briefing-<date>.json tracks
-{card, wake} halves so a re-run completes only what failed
-(gateway-down-at-boot self-heals on the next run instead of
-losing the day). Pause sentinel silences everything (audit
-line only). --simulate assembles and prints, writes nothing.
+{delivered, target} so a re-run retries only an undelivered packet
+(socket-down-at-boot self-heals on the next run instead of losing
+the day). Changing the setting later does not resend the same day.
+Quiet contexts hold the packet (marker untouched, retry later).
+Pause sentinel silences everything (audit line only). --simulate
+assembles and prints, writes nothing.
 
 Nothing schedules this script yet (testing phase): run it
 manually or from a future login hook once enabled.
@@ -22,18 +27,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
-import hmac as _hmac
 import json
 import os
 import socket
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
-
-BRIEFING_ROUTE_URL = "http://localhost:8644/webhooks/proactivity-boot-briefing"
 
 
 def _read_json(path: Path, default):
@@ -150,6 +149,14 @@ def assemble_envelope(root: Path, now) -> dict:
     focused = focused_raw if isinstance(focused_raw, dict) else {}
     workspace_raw = context.get("workspace")
     workspace = workspace_raw if isinstance(workspace_raw, (str, int)) else None
+    # Onboarding resume (2026-12-30 direction): prompt on boot/first
+    # activity via the packet when the wizard state machine is
+    # mid-flight; never a 30-minute nag, never before denylist.
+    onboarding = _read_json(root / "state" / "onboarding-state.json", {})
+    if not isinstance(onboarding, dict):
+        onboarding = {}
+    onboarding_status = str(onboarding.get("status", "") or "")
+    onboarding_step = str(onboarding.get("step", "") or "")[:40]
     schedule_text = ""
     schedule_age_days = None
     hyp = root / "state" / "schedule-hypothesis.md"
@@ -188,6 +195,8 @@ def assemble_envelope(root: Path, now) -> dict:
         "audit_verdicts_recent": verdicts,
         "last_workspace": workspace,
         "last_focused_class": focused.get("class"),
+        "onboarding_status": onboarding_status,
+        "onboarding_step": onboarding_step,
         "schedule_excerpt": schedule_text,
         "schedule_age_days": schedule_age_days,
         "schedule_stale": schedule_stale,
@@ -217,6 +226,9 @@ def envelope_card_text(env: dict) -> str:
         )
     if env.get("schedule_stale"):
         parts.append(f"schedule hypothesis stale ({env.get('schedule_age_days')}d old) — confirm/correct")
+    if env.get("onboarding_status") == "in_progress":
+        step = env.get("onboarding_step") or "resume"
+        parts.append(f"onboarding in progress ({step}) — resume when ready")
     # L-25: yesterday's outcomes line.
     _yg = env.get("yesterday_gate_verdicts") or {}
     _yr = env.get("yesterday_reminder_outcomes") or {}
@@ -253,76 +265,49 @@ def sock_path() -> Path:
     return Path(runtime) / "realmheart-companion.sock"
 
 
-def deliver_card(notice_id: str, summary: str) -> str:
-    payload = {"tool": "inbox_card", "id": notice_id, "summary": summary, "urgency": "normal"}
+def _socket_call(payload: dict) -> str:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(str(sock_path()))
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = b""
+        while not data.endswith(b"\n") and len(data) < 65536:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    reply = json.loads(data.decode("utf-8"))
+    result = reply.get("result") if isinstance(reply, dict) else None
+    if not isinstance(result, str) or not result:
+        raise ValueError("bad-reply")
+    return result
+
+
+def brief_text(envelope: dict) -> str:
+    """Short speakable layer of the packet (same deterministic lines
+    the retired card rendered; envelope_card_text kept as alias)."""
+    return envelope_card_text(envelope)
+
+
+def ledger_text(envelope: dict) -> str:
+    """Full-record layer for the target agent (bounded)."""
+    return json.dumps(envelope, ensure_ascii=False)[:6000]
+
+
+def deliver_packet(date: str, brief: str, ledger: str) -> tuple[str, str]:
+    """Send the packet to the companion socket `boot_briefing` tool,
+    which routes it to HOME or LIVE by the user's setting and
+    replies "delivered:<target>". Returns (status, target)."""
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(str(sock_path()))
-            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            data = b""
-            while not data.endswith(b"\n") and len(data) < 65536:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-        reply = json.loads(data.decode("utf-8"))
-        return "delivered" if isinstance(reply, dict) and "result" in reply else "unreachable:bad-reply"
+        result = _socket_call({"tool": "boot_briefing", "date": date,
+                                 "brief": brief, "ledger": ledger})
     except Exception as exc:
-        return f"unreachable:{type(exc).__name__}"
-
-
-def read_secret(root: Path, env_file: Path | None) -> str | None:
-    if os.environ.get("PROACTIVITY_WEBHOOK_SECRET"):
-        return os.environ["PROACTIVITY_WEBHOOK_SECRET"]
-    path = env_file or (Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-                        / "realmheart" / "companion" / ".env")
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("PROACTIVITY_WEBHOOK_SECRET="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'") or None
-    except OSError:
-        return None
-    return None
-
-
-def post_wake(envelope: dict, secret: str, ts: int, opener=None) -> str:
-    payload = {
-        "route": "boot-briefing",
-        "title": "Boot briefing",
-        "envelope": json.dumps(envelope)[:3000],
-        "pending_summary": f"{envelope['pending_count']} pending: {'; '.join(envelope['pending_titles'][:5])}",
-        # L-25: §10 envelope lines as first-class wake fields (the
-        # envelope JSON above carries the full structured record).
-        "agenda_summary": (
-            f"{envelope.get('consult_count', 0)} consult waiting, "
-            f"{envelope.get('open_loop_count', 0)} open loops: "
-            + "; ".join((envelope.get("consult_titles") or [])[:5])),
-        "yesterday_summary": (
-            "gate " + ", ".join(f"{k}×{v}" for k, v in sorted(
-                (envelope.get("yesterday_gate_verdicts") or {}).items()))
-            + "; reminders " + ", ".join(f"{k}×{v}" for k, v in sorted(
-                (envelope.get("yesterday_reminder_outcomes") or {}).items()))),
-        "rate_notes": str(envelope["rate_limit_notes"]),
-        "schedule": envelope.get("schedule_excerpt", "")[:2000],
-    }
-    body = json.dumps(payload).encode("utf-8")
-    stamp = str(ts)
-    sig = _hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
-    req = urllib.request.Request(
-        BRIEFING_ROUTE_URL, data=body, method="POST",
-        headers={"Content-Type": "application/json",
-                 "X-Webhook-Timestamp": stamp,
-                 "X-Webhook-Signature-V2": sig})
-    try:
-        open_fn = opener or urllib.request.urlopen
-        with open_fn(req, timeout=10) as resp:
-            status = resp.status
-    except urllib.error.HTTPError as exc:
-        return f"wake_error:http_{exc.code}"
-    except Exception as exc:
-        return f"wake_error:{type(exc).__name__}"
-    return "wake_posted" if 200 <= status < 300 else f"wake_error:http_{status}"
+        return f"unreachable:{type(exc).__name__}", ""
+    if result.startswith("delivered:"):
+        return "delivered", result.split(":", 1)[1] or "session"
+    if result == "delivered":
+        return "delivered", "session"
+    return result, ""
 
 
 def run_briefing(root: Path, simulate: bool = False, now=time.time,
@@ -365,7 +350,9 @@ def _run_briefing_locked(root: Path, simulate: bool = False, now=time.time,
     marker = _read_json(marker_path, {})
     if not isinstance(marker, dict):
         marker = {}
-    if marker.get("card") and marker.get("wake"):
+    # Legacy markers (card+wake halves, pre-2026-12-30) still count as
+    # done for the day; new markers track the single packet delivery.
+    if marker.get("delivered") or (marker.get("card") and marker.get("wake")):
         result.update(action="already_done")
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "boot-briefing", **result})
@@ -375,7 +362,9 @@ def _run_briefing_locked(root: Path, simulate: bool = False, now=time.time,
     result["envelope"] = {k: envelope[k] for k in
                           ("pending_count", "rate_limit_notes", "last_workspace")}
     if simulate:
-        result.update(action="would_fire", card_text=envelope_card_text(envelope))
+        brief = brief_text(envelope)
+        result.update(action="would_fire", brief_text=brief, card_text=brief,
+                      ledger_len=len(ledger_text(envelope)))
         return result
 
     if _quiet_active(root):
@@ -384,20 +373,14 @@ def _run_briefing_locked(root: Path, simulate: bool = False, now=time.time,
         return result
 
     marker.setdefault("date", today)
-    if not marker.get("card"):
-        card = deliver_card(f"boot-briefing-{today}", envelope_card_text(envelope))
-        result["card"] = card
-        if card == "delivered":
-            marker["card"] = True
-    if not marker.get("wake"):
-        secret = read_secret(root, env_file)
-        if secret:
-            wake = post_wake(envelope, secret, ts, opener=opener)
-        else:
-            wake = "wake_error:no_secret"
-        result["wake"] = wake
-        if wake == "wake_posted":
-            marker["wake"] = True
+    status, target = deliver_packet(today, brief_text(envelope),
+                                    ledger_text(envelope))
+    result["delivery"] = status
+    if target:
+        result["target"] = target
+    if status == "delivered":
+        marker["delivered"] = True
+        marker["target"] = target
     marker["updated_at"] = ts
     try:
         _atomic_write_json(marker_path, marker)

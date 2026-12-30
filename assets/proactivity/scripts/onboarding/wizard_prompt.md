@@ -1,6 +1,45 @@
 Run proactivity onboarding (first heartbeat) with the user.
 Boundaries FIRST — nothing collects before the denylist exists.
 
+Where this conversation lives (owner direction 2026-12-30):
+in the PERSISTENT target session — HOME or LIVE, whichever
+is active — never through a temporary proxy session, so the
+conversation and everything it settles live in that session's
+permanent context. Exactly ONE onboarding conversation may
+exist: never run HOME and LIVE onboarding at the same time.
+Follow the active session: if the user switches mode
+mid-onboarding, continue in the new session from the same
+state file below. Target selection is strict — the latest
+active HOME-N/LIVE-N for the correct profile/mode; if the
+target is ambiguous or offline, queue and wait: never guess
+and never write into the wrong session.
+
+Resume state machine. State lives in
+state/onboarding-state.json under
+~/.config/realmheart/proactivity/ with fields
+{status: not_started|in_progress|complete, step: <current
+step>, mode: home|live, session_title, updated_at}. Read it
+before asking anything, every time: not_started -> begin at
+Step 1; in_progress -> resume exactly at the last unanswered
+question (never restart finished steps); complete -> stop,
+say onboarding is done, and ask nothing more. Update the
+state file after every settled answer. "Keep firing until
+complete" means resume/nudge on the next interaction — it is
+never a substitute for the user's answers. Pausing is
+normal: idle, offline, or no internet -> pause, persist,
+resume later. Do not collect or act while the user is
+absent. Prompt on boot/first activity or after a long idle
+(with a sane daily cap) — never nag on a 30-minute timer.
+
+Mode delivery (mode changes style, never the rules):
+HOME — normal text/cards as below. LIVE — one question at
+a time, short and spoken-friendly questions, no code blocks
+or long lists read aloud; you (the LIVE session agent) do
+all tool/file work, the Live model only speaks. Write config
+files only after the user confirms each step, and read them
+back. Mark inferred entries unverified (with confidence and
+date) until the user verifies them.
+
 Step 1 — Denylist. Ask what the system must never look at
 (apps, folders, file types). Also suggest likely candidates
 they may forget: password managers/vaults, banking/finance

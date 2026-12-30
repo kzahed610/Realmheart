@@ -10,13 +10,28 @@ unacknowledged rate-limit notes, user returned after a long
 absence). The agent verifies state itself before acting;
 the script's signal is a hint, not a verdict.
 
-Cadence: schedules.yaml heartbeat.every (default 30m);
-one-shot reschedule via state/heartbeat-reschedule.json
-written by the agent (consumed once, then default resumes).
-Daily wake cap (own counter, default 12). Pause sentinel
-silences everything. --simulate prints the decision and
-writes nothing. --force bypasses the enabled flag + idle
-gate for manual testing (still pause/budget/dedupe bound).
+Cadence: schedules.yaml heartbeat.every (default 30m of
+Hermes-side idle — owner direction 2026-12-30: a true idle
+rhythm, so after a wake the next is due one interval later
+if the agent is STILL idle, no new signal required; script
+checks between wakes stay free). One-shot reschedule via
+state/heartbeat-reschedule.json written by the agent
+(consumed once, then default resumes). Daily wake cap (own
+counter; schedules.yaml heartbeat.max_wakes_per_day, code
+default 12 when unset; shipped config sets 48 = one wake
+per idle half-hour). Pause sentinel silences everything.
+--simulate prints the decision and writes nothing. --force
+bypasses the enabled flag + idle gate for manual testing
+(still pause/budget/dedupe bound).
+
+Recent-session mining (owner direction 2026-12-30): each
+due check also looks for Hermes sessions with messages
+newer than the per-session marker (state persisted in the
+checker state, advanced only on a posted wake). Updated
+sessions become a wake signal; the wake instruction bounds
+the read (newest sessions, last ~20 messages / ~20k tokens,
+denylist-filtered titles) and routes survivors to the
+separate discuss-notes store, never silently into agendas.
 
 POSTs a signed generic-V2 wake to the proactivity-heartbeat
 route with instruction rendered here (single owner).
@@ -29,6 +44,7 @@ import hashlib
 import hmac as _hmac
 import json
 import os
+import sqlite3
 import sys
 import time
 import urllib.error
@@ -42,6 +58,7 @@ Signal: {signal_summary}
 State (as of {as_of}): pending notices {pending_summary}; open consult agendas {agenda_summary}; schedule now: {schedule_line}.
 Noticing (script-observed evidence only, Lane B): {noticed_summary}
 Lane B rules: judge only from the Noticed lines and records already named above — do NOT go looking beyond them and do NOT run new probes this wake. Allowed outcomes: ignore it; OR seed at most ONE consult agenda item (deduped as usual, provenance "heartbeat-noticed") for something genuinely useful later; OR surface it in your one card only if it is time-sensitive. Most wakes: Lane B contributes nothing, and that is success.
+Recent-session mining: {mining_section}
 Conversation context: {conversation_section}
 User context: {user_context_summary}
 Availability: if the user context shows deep work (editor, terminal, meeting, or a fullscreen-focused app), prefer agenda-seeding or a card-only alert over a spoken one — speak only when genuinely time-sensitive (a reminder due soon, a schedule commitment at risk). Do not uselessly disturb the user mid-work.
@@ -165,6 +182,138 @@ def _heartbeat_enabled(root: Path) -> bool:
     except OSError:
         pass
     return False
+
+
+def load_max_wakes(root: Path) -> int:
+    """schedules.yaml heartbeat.max_wakes_per_day (default 12).
+
+    The shipped config sets 48 so a true every-30-minutes idle
+    rhythm survives a full idle day; installs without the key
+    keep the conservative historical default."""
+    cfg = root / "config" / "schedules.yaml"
+    try:
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("max_wakes_per_day:"):
+                try:
+                    return max(1, min(1000, int(s.split(":", 1)[1].strip())))
+                except ValueError:
+                    return 12
+    except OSError:
+        pass
+    return 12
+
+
+def _load_title_denylist(root: Path) -> list[str]:
+    """Title substrings mining must never surface (same shape as
+    session_mine_scope.load_title_denylist; checker stays standalone)."""
+    path = root / "config" / "denylist.yaml"
+    subs: list[str] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return subs
+    in_block = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("title_substrings:", "deny_title_substrings:")):
+            in_block = True
+            continue
+        if in_block:
+            if stripped.startswith("-"):
+                subs.append(stripped[1:].strip().strip('"').strip("'").lower())
+            elif stripped and not line[0].isspace():
+                break
+    return [s for s in subs if s]
+
+
+def _default_db_path() -> Path:
+    override = os.environ.get("HERMES_STATE_DB")
+    if override:
+        return Path(override)
+    return Path.home() / ".hermes" / "state.db"
+
+
+def collect_recent_sessions(root: Path, state: dict,
+                            db_path: Path | None) -> tuple[list[dict], dict]:
+    """Incremental recent-transcript mining scope (owner direction
+    2026-12-30): sessions whose newest message id advanced past the
+    marker persisted at the last posted wake. Read-only DB access;
+    titles are denylist-filtered BEFORE anything reaches a prompt.
+    Returns (newest-first updated sessions capped at 3 for the wake
+    instruction, candidate marker for every computed session). Any
+    DB/shape problem degrades to no mining — never a checker crash."""
+    marker = state.get("last_mining")
+    marker = marker if isinstance(marker, dict) else {}
+    # Explicit opt-in: run_check without db_path never touches a real
+    # Hermes DB (keeps unit timelines hermetic); main() passes the
+    # resolved default path.
+    if db_path is None:
+        return [], {}
+    path = db_path
+    if not path.is_file():
+        return [], {}
+    denied = _load_title_denylist(root)
+    candidate: dict = {}
+    updated: list[dict] = []
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT s.id, s.title, s.message_count, MAX(m.id) "
+                "FROM sessions s JOIN messages m ON m.session_id = s.id "
+                "GROUP BY s.id ORDER BY MAX(m.id) DESC LIMIT 50"
+            ).fetchall()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return [], {}
+    for sid, title, count, last_id in rows:
+        sid = str(sid)
+        last_id = int(last_id or 0)
+        if last_id > 0:
+            candidate[sid] = last_id
+        title_l = str(title or "").lower()
+        if any(s in title_l for s in denied):
+            continue
+        if "proactivity-heartbeat" in title_l or "proactivity heartbeat" in title_l:
+            continue  # our own temp scout sessions never self-trigger
+        msg_count = int(count or 0)
+        if msg_count < 3:
+            continue
+        if last_id > int(marker.get(sid, 0) or 0):
+            updated.append({
+                "session_id": sid,
+                "title": str(title or "")[:40],
+                "message_count": msg_count,
+                "last_message_id": last_id,
+            })
+        if len(updated) >= 3:
+            break
+    return updated, candidate
+
+
+def _mining_section(updated: list[dict]) -> str:
+    if not updated:
+        return ("no sessions updated since the last check; skip mining "
+                "this wake.")
+    listing = "; ".join(
+        f"{e['session_id']} \"{e['title']}\" ({e['message_count']} msgs)"
+        for e in updated)
+    return (f"{len(updated)} session(s) updated since the last check: "
+            f"{listing}. Read only a bounded slice of the newest listed "
+            f"session(s) — last 20 messages or ~20k tokens total, "
+            f"read-only, honoring config/denylist.yaml. Extract only "
+            f"discuss-worthy material (things the user mentioned, open "
+            f"questions, preferences, dropped threads relevant to what "
+            f"they are doing — not tasks by default). Dedupe against the "
+            f"agenda, rejected file, preferences, and existing discuss "
+            f"notes. Append survivors with "
+            f"~/.config/realmheart/proactivity/scripts/gate/discuss_notes.py "
+            f"append --title \"...\" --why \"...\" --source "
+            f"\"session:<id>\"; never turn them into agenda items "
+            f"silently. Surface at most one card, only if relevant or "
+            f"time-sensitive; silence is success.")
 
 
 def collect_signals(root: Path, state: dict) -> tuple[list[str], dict]:
@@ -524,7 +673,8 @@ def _quiet_active(root: Path) -> bool:
 
 
 def run_check(root: Path, simulate: bool = False, force: bool = False,
-              now=time.time, env_file: Path | None = None, opener=None) -> dict:
+              now=time.time, env_file: Path | None = None, opener=None,
+              db_path: Path | None = None) -> dict:
     ts = int(now())
     result: dict = {"ts": ts, "simulate": simulate, "force": force}
 
@@ -593,7 +743,26 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
     noticed_lines, notice_keys = collect_notices(
         root, state, ts, _load_noticing_cfg(root))
     result["noticed"] = noticed_lines
+    # Recent-session mining scope: updated sessions past the marker are
+    # a wake signal (due-gated like every signal). The marker candidate
+    # persists ONLY on a posted wake, below.
+    mining_updated, mining_candidate = collect_recent_sessions(
+        root, state, db_path)
+    result["mining_sessions"] = [e["session_id"] for e in mining_updated]
+    if mining_updated:
+        signals.append(
+            f"{len(mining_updated)} recent session(s) with new messages")
     first_check = last_activity > 0 and int(state.get("last_wake_activity_ts", 0)) != last_activity
+    # Periodic idle rhythm (owner 2026-12-30): still the same idle
+    # stretch, one full interval since the last fired wake -> due for
+    # the next rhythm wake even with no new signal. Script checks in
+    # between stay free; the daily cap bounds model wakes.
+    last_fired = int(state.get("last_fired_ts", 0) or 0)
+    periodic = (
+        not force and last_activity > 0
+        and int(state.get("last_wake_activity_ts", 0)) == last_activity
+        and last_fired > 0 and ts - last_fired >= interval_s)
+    result["periodic"] = periodic
     due = force or (idle_s is not None and idle_s >= interval_s)
     result["idle_s"] = idle_s
     result["signals"] = signals
@@ -620,13 +789,16 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
                 resched_path.unlink()
             except OSError:
                 pass
-    if not signals and not first_check and not force:
+    if not signals and not first_check and not periodic and not force:
         result.update(action="silent", reason="no_signal")
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
+    if periodic and not signals and not force:
+        signals.append(f"periodic idle check ({interval_s // 60}m rhythm)")
+        result["signals"] = signals
 
-    # Wake budget (own counter, default cap 12/day, local-day zone).
+    # Wake budget (own counter; cap from schedules.yaml, local-day zone).
     # M-25: flocked reserve-before-POST below (charge only sticks when
     # the wake actually posts; failures roll back under the same lock).
     today = time.strftime("%Y-%m-%d", time.localtime(ts))
@@ -638,7 +810,9 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
             wakes_today = int(budget.get("wakes", 0))
         except (TypeError, ValueError):
             pass
-    if wakes_today >= 12:
+    max_wakes = load_max_wakes(root)
+    result["max_wakes_per_day"] = max_wakes
+    if wakes_today >= max_wakes:
         result.update(action="silent", reason="budget_cap")
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
@@ -657,7 +831,8 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
                    .replace("{schedule_line}", _schedule_line(root, ts))
                    .replace("{noticed_summary}",
                             "; ".join(noticed_lines) or "nothing noticed")
-                    .replace("{conversation_section}", _conversation_section(ts))
+                    .replace("{mining_section}", _mining_section(mining_updated))
+                     .replace("{conversation_section}", _conversation_section(ts))
                     .replace("{user_context_summary}",
                              _user_context_summary(snapshot, ts)))
     result["instruction_len"] = len(instruction)
@@ -676,7 +851,7 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         return result
     # M-25: flocked reserve (authoritative cap under concurrency);
     # released below unless the wake actually posts (L-26).
-    if not _counter_charge(root, "heartbeat-budget.json", "wakes", today, 12):
+    if not _counter_charge(root, "heartbeat-budget.json", "wakes", today, max_wakes):
         result.update(action="silent", reason="budget_cap")
         _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
@@ -701,6 +876,11 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         "last_notice_keys": notice_keys if wake == "wake_posted" else (
             state.get("last_notice_keys")
             if isinstance(state.get("last_notice_keys"), dict) else {}),
+        # Mining marker advances ONLY on a posted wake (same rule as
+        # Lane B keys): a failed POST must not skip unread sessions.
+        "last_mining": mining_candidate if wake == "wake_posted" else (
+            state.get("last_mining")
+            if isinstance(state.get("last_mining"), dict) else {}),
     }
     try:
         _atomic_write_json(state_path, new_state)
@@ -725,8 +905,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--simulate", action="store_true")
     ap.add_argument("--force", action="store_true",
                     help="test override: treat as due regardless of idle/enabled")
+    ap.add_argument("--db", type=Path, default=None,
+                    help="Hermes state.db for recent-session mining scope")
     args = ap.parse_args(argv)
-    result = run_check(args.root, simulate=args.simulate, force=args.force)
+    result = run_check(args.root, simulate=args.simulate, force=args.force,
+                       db_path=args.db or _default_db_path())
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

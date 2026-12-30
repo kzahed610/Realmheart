@@ -42,27 +42,61 @@ class FakeResponse:
 
 
 class BriefingTests(unittest.TestCase):
-    def test_assemble_and_fire_both_halves(self) -> None:
+    def _serve_once(self, root: Path, received: list, result: str):
+        sock = root / "fake.sock"
+        def serve() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock)); srv.listen(1); srv.settimeout(5)
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                srv.close()
+                return
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            received.append(json.loads(data.decode()))
+            conn.sendall((json.dumps({"result": result}) + "\n").encode())
+            conn.close(); srv.close()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return sock, thread
+
+    def _with_sock(self, sock: Path, fn):
+        old = os.environ.get("REALMHEART_COMPANION_SOCK")
+        os.environ["REALMHEART_COMPANION_SOCK"] = str(sock)
+        try:
+            return fn()
+        finally:
+            if old is None:
+                os.environ.pop("REALMHEART_COMPANION_SOCK", None)
+            else:
+                os.environ["REALMHEART_COMPANION_SOCK"] = old
+
+    def test_assemble_and_fire_packet(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             seed_state(root)
-            env = root / "companion.env"
-            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
-            posts: list = []
-            def opener(req, timeout=None):
-                posts.append(req)
-                return FakeResponse()
-            r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
+            received: list = []
+            sock, thread = self._serve_once(root, received, "delivered:home")
+            r = self._with_sock(sock, lambda: bb.run_briefing(root, now=lambda: NOW))
+            thread.join(timeout=5)
             self.assertEqual(r["action"], "fired")
             self.assertEqual(r["envelope"]["pending_count"], 2)
             self.assertEqual(r["envelope"]["rate_limit_notes"], 1)
-            self.assertEqual(r["wake"], "wake_posted")
-            self.assertEqual(len(posts), 1)
-            # second run same day: wake half done (not re-posted);
-            # card half retries (no widget socket in this test)
-            r2 = bb.run_briefing(root, now=lambda: NOW + 60, env_file=env, opener=opener)
-            self.assertNotIn("wake", r2)
-            self.assertEqual(len(posts), 1)
+            self.assertEqual(r["delivery"], "delivered")
+            self.assertEqual(r["target"], "home")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["tool"], "boot_briefing")
+            self.assertIn("Boot briefing", received[0]["brief"])
+            self.assertIn("pending_count", received[0]["ledger"])
+            # second run same day: already delivered, no re-send
+            r2 = bb.run_briefing(root, now=lambda: NOW + 60)
+            self.assertEqual(r2["action"], "already_done")
+            self.assertEqual(len(received), 1)
 
     def test_quiet_skips_briefing_without_marker_h01(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -71,74 +105,36 @@ class BriefingTests(unittest.TestCase):
             (root / "state" / "context.json").write_text(
                 json.dumps({"quiet": {"active": True, "reason": "fullscreen"}}),
                 encoding="utf-8")
-            env = root / "companion.env"
-            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
-            posts: list = []
-
-            def opener(req, timeout=None):
-                posts.append(req)
-                return FakeResponse()
-
-            r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
+            r = bb.run_briefing(root, now=lambda: NOW, env_file=root / "missing.sock")
             self.assertEqual(r["action"], "skipped")
             self.assertEqual(r["reason"], "quiet")
-            self.assertEqual(posts, [])
             import datetime as _dt
             today = _dt.datetime.utcfromtimestamp(NOW).strftime("%Y-%m-%d")
             self.assertFalse((root / "state" / f"briefing-{today}.json").exists())
 
-    def test_wake_failure_retries_wake_only(self) -> None:
+    def test_delivery_failure_retries_next_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             seed_state(root)
-            env = root / "companion.env"
-            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
-            sock = root / "fake.sock"
-            received: list[dict] = []
-
-            def serve() -> None:
-                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                srv.bind(str(sock)); srv.listen(1); srv.settimeout(5)
-                conn, _ = srv.accept()
-                data = b""
-                while not data.endswith(b"\n"):
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    data += chunk
-                received.append(json.loads(data.decode()))
-                conn.sendall(b'{"result": "card presented"}\n')
-                conn.close(); srv.close()
-
-            thread = threading.Thread(target=serve, daemon=True)
-            thread.start()
-            old = os.environ.get("REALMHEART_COMPANION_SOCK")
-            os.environ["REALMHEART_COMPANION_SOCK"] = str(sock)
-            def failing_opener(req, timeout=None):
-                raise ConnectionError("gateway down")
-            try:
-                r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=failing_opener)
-            finally:
-                if old is None:
-                    os.environ.pop("REALMHEART_COMPANION_SOCK", None)
-                else:
-                    os.environ["REALMHEART_COMPANION_SOCK"] = old
-            thread.join(timeout=5)
-            self.assertEqual(r["card"], "delivered")
-            self.assertTrue(r["wake"].startswith("wake_error:"))
-            # retry: wake succeeds now, card NOT re-sent (marker halves)
-            posts: list = []
-            def ok_opener(req, timeout=None):
-                posts.append(req)
-                return FakeResponse()
+            # socket down at boot: delivery unreachable, marker lacks
+            # `delivered` so the next run retries the same day.
+            missing = root / "nope.sock"
+            r = self._with_sock(missing, lambda: bb.run_briefing(root, now=lambda: NOW))
+            self.assertEqual(r["action"], "fired")
+            self.assertTrue(r["delivery"].startswith("unreachable:"))
             today = bb.time.strftime("%Y-%m-%d", bb.time.localtime(NOW))
             marker = json.loads((root / "state" / f"briefing-{today}.json").read_text())
-            self.assertTrue(marker["card"])
-            self.assertNotIn("wake", marker)
-            r2 = bb.run_briefing(root, now=lambda: NOW + 120, env_file=env, opener=ok_opener)
-            self.assertEqual(r2["wake"], "wake_posted")
-            self.assertNotIn("card", r2)  # card half not repeated
-            self.assertEqual(len(posts), 1)
+            self.assertNotIn("delivered", marker)
+            received: list = []
+            sock, thread = self._serve_once(root, received, "delivered:live")
+            r2 = self._with_sock(sock, lambda: bb.run_briefing(root, now=lambda: NOW + 120))
+            thread.join(timeout=5)
+            self.assertEqual(r2["delivery"], "delivered")
+            self.assertEqual(r2["target"], "live")
+            marker = json.loads((root / "state" / f"briefing-{today}.json").read_text())
+            self.assertTrue(marker["delivered"])
+            self.assertEqual(marker["target"], "live")
+            self.assertEqual(len(received), 1)
 
     def test_corrupt_context_shapes_never_crash(self) -> None:
         # Round-40 MAJOR regression: non-dict context.json shapes
@@ -149,12 +145,11 @@ class BriefingTests(unittest.TestCase):
                 root = Path(temp)
                 seed_state(root)
                 (root / "state" / "context.json").write_text(blob, encoding="utf-8")
-                env = root / "companion.env"
-                env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
-                def opener(req, timeout=None):
-                    return FakeResponse()
-                r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
-                self.assertEqual(r["wake"], "wake_posted", blob)
+                # Missing-socket env: delivery is unreachable by design;
+                # the point is only that corrupt context never crashes.
+                r = self._with_sock(root / "nope.sock",
+                                    lambda: bb.run_briefing(root, now=lambda: NOW))
+                self.assertEqual(r["action"], "fired", blob)
 
     def test_marker_write_failure_surfaced(self) -> None:
         # Round-40 MINOR fold-in: marker write failure must be
@@ -162,14 +157,11 @@ class BriefingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             seed_state(root)
-            env = root / "companion.env"
-            env.write_text("PROACTIVITY_WEBHOOK_SECRET=sekret\n", encoding="utf-8")
             today = bb.time.strftime("%Y-%m-%d", bb.time.localtime(NOW))
             marker_dir = root / "state" / f"briefing-{today}.json"
             marker_dir.mkdir(parents=True)  # a directory where the file goes
-            def opener(req, timeout=None):
-                return FakeResponse()
-            r = bb.run_briefing(root, now=lambda: NOW, env_file=env, opener=opener)
+            r = self._with_sock(root / "nope.sock",
+                                lambda: bb.run_briefing(root, now=lambda: NOW))
             self.assertEqual(r["action"], "fired")
             self.assertIn("marker_error", r)
 
@@ -187,7 +179,8 @@ class BriefingTests(unittest.TestCase):
             seed_state(root)
             r = bb.run_briefing(root, simulate=True, now=lambda: NOW)
             self.assertEqual(r["action"], "would_fire")
-            self.assertIn("Boot briefing", r["card_text"])
+            self.assertIn("Boot briefing", r["brief_text"])
+            self.assertGreater(r["ledger_len"], 0)
             self.assertFalse(list((root / "state").glob("briefing-*.json")))
 
     def test_envelope_open_loops_consult_yesterday_provenance_l25(self) -> None:
@@ -228,6 +221,18 @@ class BriefingTests(unittest.TestCase):
             self.assertIn("2 consult agenda(s) waiting", card)
             self.assertIn("yesterday: gate PASS×1", card)
             self.assertIn("[trigger: boot-briefing · rule: first-activity-of-day ·", card)
+
+    def test_onboarding_resume_line_in_brief(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed_state(root)
+            (root / "state" / "onboarding-state.json").write_text(
+                json.dumps({"status": "in_progress", "step": "denylist"}),
+                encoding="utf-8")
+            env = bb.assemble_envelope(root, now=lambda: NOW)
+            self.assertEqual(env["onboarding_status"], "in_progress")
+            self.assertIn("onboarding in progress (denylist)",
+                          bb.brief_text(env))
 
     def test_invalid_utf8_logs_do_not_crash_l25(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
