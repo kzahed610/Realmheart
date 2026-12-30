@@ -9,9 +9,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,6 +59,13 @@ struct LiveControllerEvent {
         DelegationFailed,    // text = failure detail
         DelegationCancelled,
         ProactiveAlertReady, // text = agent reply (spoken-ready), request_text = original alert
+        // Latest final reply produced on the bound LIVE session by a turn
+        // this controller did not submit (manual Desktop typed turn, cron,
+        // …). text = spoken-clean reply, result_text = full agent text,
+        // delegation_id = stable reply identity (admission/row/seq/hash).
+        // Widget surfaces it when no epoch is live; active epochs consume
+        // it via the controller's pending relay instead.
+        ForeignLiveReply,
         Error, // text = detail
     };
 
@@ -131,6 +140,10 @@ public:
     // widget to inject into the live model). Queued behind any active
     // delegation; superseded by a newer alert while queued.
     void submit_hidden_alert(std::string text);
+    // Keep the LIVE bridge attached + pumping even between epochs so a
+    // final reply produced directly on the LIVE/LIVE-N session (manual
+    // Desktop turn etc.) is noticed while the widget is closed.
+    void ensure_bridge_watch();
     // Latest one-line desktop snapshot (focused app/workspace) from
     // the widget: appended to delegation/alert frames so requests
     // like "that window" resolve. Empty clears.
@@ -143,7 +156,7 @@ public:
 
 private:
     struct Command {
-        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, RotateBridge, HiddenAlert, WorkspaceContext, Shutdown };
+        enum class Kind { Start, Stop, Audio, TextTurn, ClientNote, CancelDelegation, Rotate, RotateBridge, HiddenAlert, WorkspaceContext, EnsureBridgeWatch, Shutdown };
         Kind kind = Kind::Start;
         std::vector<LiveSeedTurn> seed_turns;
         std::vector<std::uint8_t> audio;
@@ -174,12 +187,36 @@ private:
     void flush_delegation_ack();
     void submit_alert_now(const std::string& text);
     void flush_pending_alert();
+    // Foreign LIVE-final latest-only watermark (per bound session):
+    // owned completions advance it silently; foreign completions only
+    // surface when strictly newer (row id, then seq within replay
+    // epoch, then admission, then text hash). Persisted best-effort in
+    // the live store dir so restarts/reconnects cannot replay old text.
+    struct ForeignWatermark {
+        std::string admission_id;
+        std::string replay_epoch;
+        long long seq = -1;
+        long long final_row_id = 0;
+        std::string text_hash;
+        bool baseline_pending = false; // seeded-at-bind latest not yet passed
+        std::deque<std::string> seen_admissions;
+    };
+    void ensure_foreign_watermark_loaded();
+    void save_foreign_watermarks();
+    void prime_foreign_watermark();
+    void observe_owned_completion(const BridgeEvent& event);
+    [[nodiscard]] bool accept_foreign_completion(const BridgeEvent& event);
+    [[nodiscard]] ForeignWatermark& foreign_watermark_for(const std::string& session_id);
     std::string pending_alert_text_;
     std::string workspace_context_; // latest desktop snapshot line (widget-pushed)
     std::string active_alert_token_;
     std::string active_alert_text_;
     long long alert_seq_ = 0;
     bool bridge_rotate_pending_ = false;
+    bool bridge_watch_enabled_ = false;
+    bool foreign_watermark_loaded_ = false;
+    std::map<std::string, ForeignWatermark> foreign_watermarks_;
+    std::set<std::string> foreign_primed_sessions_;
     // Live-frame primer refresh: full primer on first delegation of each
     // bound LIVE session and every 10th after; short frame line otherwise.
     std::string live_frame_session_id_;
@@ -241,6 +278,7 @@ private:
         std::string full_text;
         std::string request;
         std::string delegation_id;
+        bool external = false; // foreign LIVE-session final (not a delegation)
     };
     std::optional<PendingRelay> pending_relay_;
 

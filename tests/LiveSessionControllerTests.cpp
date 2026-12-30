@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -226,6 +228,10 @@ private:
                     send_frame(fd_, "{\"toolCall\":{\"functionCalls\":[{\"id\":\"call-1\","
                                     "\"name\":\"ask_hermes\",\"args\":{\"request\":"
                                     "\"check the doctor\"}}]}}");
+                } else if (text.find("[New message]") != std::string::npos) {
+                    send_frame(fd_, "{\"serverContent\":{\"outputTranscription\":{\"text\":"
+                                     "\"Foreign relayed.\"}}}");
+                    send_frame(fd_, "{\"serverContent\":{\"turnComplete\":true}}");
                 } else if (text.find("[Task result]") != std::string::npos) {
                     send_frame(fd_, "{\"serverContent\":{\"outputTranscription\":{\"text\":"
                                     "\"The doctor is clean.\"}}}");
@@ -266,6 +272,13 @@ public:
     // until release_completions() (detached-delegation test).
     void gate_completions() { gated_.store(true); }
     void release_completions() { released_.store(true); }
+    // Foreign final: a turn completed on this session without any
+    // prompt.submit through this bridge (manual Desktop turn).
+    void queue_foreign_complete(const std::string& text, const std::string& admission,
+                                long long final_row_id) {
+        std::lock_guard<std::mutex> lock(foreign_mutex_);
+        foreign_queue_.push_back(ForeignComplete{text, admission, final_row_id});
+    }
 
 private:
     void send_event(const std::string& type, const JsonValue& payload) {
@@ -306,6 +319,23 @@ private:
         WsMessageAssembler assembler;
         int submits = 0;
         while (!stop_) {
+            {
+                std::deque<ForeignComplete> pending;
+                {
+                    std::lock_guard<std::mutex> lock(foreign_mutex_);
+                    pending.swap(foreign_queue_);
+                }
+                for (const auto& foreign : pending) {
+                    JsonValue::Object persisted;
+                    persisted.emplace_back("final_assistant_row_id",
+                                           JsonValue(foreign.final_row_id));
+                    send_event("message.complete",
+                               object_of({{"text", JsonValue(foreign.text)},
+                                          {"status", JsonValue("complete")},
+                                          {"admission_id", JsonValue(foreign.admission)},
+                                          {"persisted_turn", JsonValue(std::move(persisted))}}));
+                }
+            }
             // Release check at loop TOP: the poll-timeout continue below
             // would otherwise skip it forever while the client is idle.
             if (completion_pending_ && released_.load()) {
@@ -391,6 +421,13 @@ private:
     std::vector<std::pair<std::string, JsonValue>> requests_;
     std::atomic<bool> gated_{false};
     std::atomic<bool> released_{false};
+    struct ForeignComplete {
+        std::string text;
+        std::string admission;
+        long long final_row_id = 0;
+    };
+    std::mutex foreign_mutex_;
+    std::deque<ForeignComplete> foreign_queue_;
     bool completion_pending_ = false; // run-thread only
     std::string gated_admission_;     // run-thread only
 };
@@ -801,6 +838,136 @@ void test_detached_delegation_survives_stop() {
     ::unlink((live_pin + ".tmp").c_str());
 }
 
+// Foreign LIVE finals (owner 2026-12-30): a final produced directly on
+// the bound LIVE session — while the live model is speaking/idle, and
+// while no epoch runs at all (widget closed) — must relay/surface, but
+// duplicate and older finals must never speak again.
+void test_foreign_live_finals_latest_only() {
+    int gemini_fds[2];
+    int gateway_fds[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, gemini_fds) == 0, "foreign: gemini socketpair");
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, gateway_fds) == 0, "foreign: gateway socketpair");
+    FakeGeminiServer gemini_server(gemini_fds[1]);
+    gemini_server.start();
+    FakeGateway gateway(gateway_fds[1]);
+    gateway.start();
+
+    const std::string root = "/tmp/realmheart-live-foreign-" +
+                             std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::string live_pin = root + "-pin.json";
+    ::unlink(live_pin.c_str());
+    ::unlink((live_pin + ".lock").c_str());
+
+    LiveControllerConfig config;
+    config.gemini.system_instruction = "You are helpful.";
+    config.api_key = "test-key-not-real";
+    const int gemini_client_fd = gemini_fds[0];
+    config.gemini_transport_factory =
+        [gemini_client_fd](const std::string&, int, std::string&) {
+            return std::unique_ptr<ByteStream>(new FdByteStream(gemini_client_fd));
+        };
+    config.gemini_poster = [](const std::string&, const std::vector<std::pair<std::string, std::string>>&,
+                               const std::string&, int, std::string&) {
+        return std::optional<std::string>("{\"name\":\"auth_tokens/test\"}");
+    };
+    config.bridge.ws_url_override = "ws://127.0.0.1:9/api/ws";
+    config.bridge.subprotocols_override = {"hermes-gateway-v1", "hermes-gateway-ticket.TEST"};
+    config.bridge.rpc_timeout_ms = 5000;
+    config.bridge.session_title = companion_lane_base_title("live");
+    config.bridge.pin_path = live_pin;
+    config.live_store_dir = root + "/live";
+    const int gateway_client_fd = gateway_fds[0];
+    config.bridge.transport_factory = [gateway_client_fd](const std::string&, int, std::string&) {
+        return std::unique_ptr<ByteStream>(new FdByteStream(gateway_client_fd));
+    };
+
+    std::mutex events_mutex;
+    std::vector<LiveControllerEvent> events;
+    LiveSessionController controller(
+        std::move(config), [&](const LiveControllerEvent& event) {
+            std::lock_guard<std::mutex> lock(events_mutex);
+            events.push_back(event);
+        });
+    const auto count_matching = [&](LiveControllerEvent::Kind kind, const std::string& text) {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        int n = 0;
+        for (const auto& event : events) {
+            if (event.kind == kind && (text.empty() || event.text == text)) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const auto count_gemini = [&](const std::string& needle) {
+        int n = 0;
+        for (const auto& text : gemini_server.received()) {
+            if (text.find(needle) != std::string::npos) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const auto wait_until = [&](const std::function<bool()>& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (predicate()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+
+    controller.start_epoch({});
+    require(wait_until([&] { return count_matching(LiveControllerEvent::Kind::LiveStarted, "") > 0; }),
+            "foreign: epoch started");
+
+    gateway.queue_foreign_complete("Foreign update one", "adm-f1", 100);
+    require(wait_until([&] {
+                return count_matching(LiveControllerEvent::Kind::OutputTranscription,
+                                      "Foreign relayed.") >= 1;
+            }),
+            "foreign: active epoch relays latest final");
+    require(count_gemini("[New message]") == 1, "foreign: exactly one spoken relay turn");
+    require(count_gemini("Background update from your other session") >= 1,
+            "foreign: silent context note injected");
+
+    gateway.queue_foreign_complete("Foreign update one", "adm-f1", 100);
+    gateway.queue_foreign_complete("Older foreign text", "adm-f0", 99);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    require(count_gemini("[New message]") == 1,
+            "foreign: duplicate and older finals never re-speak");
+
+    gateway.queue_foreign_complete("Foreign update two", "adm-f2", 101);
+    require(wait_until([&] {
+                return count_matching(LiveControllerEvent::Kind::OutputTranscription,
+                                      "Foreign relayed.") >= 2;
+            }),
+            "foreign: strictly newer final relays again");
+
+    controller.stop_epoch();
+    require(wait_until([&] { return count_matching(LiveControllerEvent::Kind::LiveEnded, "") > 0; }),
+            "foreign: epoch stopped");
+    gateway.queue_foreign_complete("Foreign update three", "adm-f3", 102);
+    require(wait_until([&] {
+                return count_matching(LiveControllerEvent::Kind::ForeignLiveReply,
+                                      "Foreign update three") >= 1;
+            }),
+            "foreign: closed epoch surfaces latest final to widget");
+    gateway.queue_foreign_complete("Foreign update three", "adm-f3", 102);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    require(count_matching(LiveControllerEvent::Kind::ForeignLiveReply, "Foreign update three") == 1,
+            "foreign: closed-epoch duplicate never re-surfaces");
+
+    controller.shutdown();
+    std::filesystem::remove_all(root, ec);
+    ::unlink(live_pin.c_str());
+    ::unlink((live_pin + ".lock").c_str());
+    ::unlink((live_pin + ".tmp").c_str());
+}
+
 } // namespace
 
 int main() {
@@ -809,6 +976,7 @@ int main() {
     test_clean_spoken_reply();
     test_controller_delegation_roundtrip();
     test_detached_delegation_survives_stop();
+    test_foreign_live_finals_latest_only();
     std::cout << "LiveSessionController tests passed (" << checks << " checks, " << failures
               << " failures)\n";
     return failures == 0 ? 0 : 1;

@@ -73,6 +73,14 @@ struct BridgeEvent {
     std::string status;     // completed: turn status (complete/error/interrupted)
     long long compressions = -1; // usage tick / completed usage when present
     std::string tool_name;      // tool.started/completed
+    // Gateway identity stamps for latest-only foreign-final filtering
+    // (LIVE lane): admission + event seq/replay epoch + persisted final
+    // row id. Empty/zero when the gateway frame omits them (older shapes).
+    std::string admission_id;
+    std::string session_id;
+    std::string replay_epoch;
+    long long seq = -1;
+    long long final_row_id = 0;
 };
 
 // SessionBridge: persistent canonical-gateway WS client for the one pinned
@@ -104,6 +112,14 @@ public:
     // History rows seeded at bind (text, from_user), last 50 max.
     // Drained once by the widget worker after a successful bind.
     std::vector<std::pair<std::string, bool>> take_seeded_transcript();
+    // Latest seeded assistant row at bind: baseline for LIVE foreign-final
+    // watermarking so resume history never replays as a fresh reply.
+    [[nodiscard]] long long seeded_last_assistant_row_id() const {
+        return seeded_last_assistant_row_id_;
+    }
+    [[nodiscard]] const std::string& seeded_last_assistant_text() const {
+        return seeded_last_assistant_text_;
+    }
     bool delete_session(std::string& error); // session.mutate delete with bind-time fences
     // Delete an arbitrary (e.g. orphaned by a rebind) session by id: refreshes
     // its fences via resume, then mutates. Does not touch bound-session state.
@@ -203,6 +219,8 @@ private:
     std::string outstanding_admission_;
     bool outstanding_hidden_ = false; // HCW-028: reply frames stamp this
     std::vector<std::pair<std::string, bool>> seeded_transcript_; // bind-time history seed
+    long long seeded_last_assistant_row_id_ = 0;
+    std::string seeded_last_assistant_text_;
     // Last settled admission (completed or cancel-synthesized): late events
     // carrying it are dropped even while the next turn's admission is not
     // yet assigned. Cleared when a new admission is assigned at submit.

@@ -905,6 +905,9 @@ private:
     static gboolean on_live_reflex_timeout(gpointer data);
     [[nodiscard]] bool live_available() const;
     void ensure_live_controller();
+    // Attach the LIVE bridge watch between epochs when voice is enabled
+    // and Live is selected (foreign LIVE finals surface while closed).
+    void maybe_start_live_bridge_watch();
     bool start_live_epoch(bool from_wake, bool fresh);
     void stop_live_epoch();
     void live_new_session();

@@ -833,6 +833,7 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     start_panel_listener();
     start_voice_spotting();
     start_quiet_producer(); // H-01: §6.3 emitters (fullscreen/game/lock/apps)
+    maybe_start_live_bridge_watch(); // LIVE finals surface even while closed
     {
         // Missing/stale live profile: start generating IMMEDIATELY at boot
         // (owner 2026-12-26 — never leave the user hunting for Refresh).
@@ -6157,6 +6158,18 @@ void CompanionController::ensure_live_controller() {
     live_applied_profile_text_ = profile;
 }
 
+void CompanionController::maybe_start_live_bridge_watch() {
+    if (!voice_config().enabled ||
+        voice_config().live_mode != services::companion::LiveVoiceMode::Live ||
+        !live_available()) {
+        return;
+    }
+    ensure_live_controller();
+    if (live_controller_ != nullptr) {
+        live_controller_->ensure_bridge_watch();
+    }
+}
+
 void CompanionController::live_store_record(services::companion::LiveRole role,
                                             const std::string& text,
                                             const std::string& delegation_id,
@@ -7043,6 +7056,48 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             active_tool_.clear();
             refresh_transient_status();
             break;
+        case Kind::ForeignLiveReply: {
+            // Latest final produced directly on the LIVE session (the
+            // controller already watermarked it: owned/replayed/stale
+            // finals never arrive). Record it in the live store, then:
+            // active epoch -> relay owns speech (or inject into a fresh
+            // epoch that raced ahead of this marshaled event); closed
+            // -> surface through Live when Live is selected, else the
+            // chosen surface method. Quiet contexts hold it silently.
+            const std::string full_text =
+                event.result_text.empty() ? event.text : event.result_text;
+            g_message("companion live: foreign LIVE final identity=%s chars=%zu active=%d",
+                      event.delegation_id.c_str(), full_text.size(), live_active_ ? 1 : 0);
+            live_store_record(services::companion::LiveRole::Result, full_text,
+                              event.delegation_id, false);
+            if (live_active_) {
+                if (live_controller_ != nullptr && !event.text.empty()) {
+                    live_controller_->send_text_turn(live_proactive_turn_text(event.text));
+                    touch_activity_stamp();
+                }
+                break;
+            }
+            if (core_.quiet_active()) {
+                append_transcript(full_text, false);
+                pending_proactive_reply_ = event.text;
+                break;
+            }
+            touch_activity_stamp();
+            if (voice_config().enabled &&
+                voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+                live_available()) {
+                // LIVE-lane final, not proactive-desk traffic: the
+                // proactive voice/text surface preference does not gate
+                // it. Direct inject = the agent's final text is relayed
+                // verbatim by the live model on epoch start.
+                if (live_deliver_proactive_speech(event.text, /*user_owned=*/true,
+                                                  /*direct=*/true)) {
+                    break;
+                }
+            }
+            surface_incoming_reply(event.text, full_text, /*user_owned=*/true);
+            break;
+        }
         case Kind::ProactiveAlertReady: {
             const bool via_live = live_alert_via_live_;
             live_alert_via_live_ = false;
@@ -9464,6 +9519,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             // H-03: apply the consent gate immediately, not at restart.
             if (voice_config_.enabled) {
                 start_voice_spotting();
+                maybe_start_live_bridge_watch();
             } else {
                 // NM-10: coherent voice exit — core stops TTS/listen/
                 // live and lands IdleVisible; local belt-and-braces
@@ -11122,6 +11178,7 @@ bool CompanionController::commit_voice_config(
         }
         start_voice_spotting();
     }
+    maybe_start_live_bridge_watch();
     return true;
 }
 

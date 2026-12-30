@@ -232,6 +232,34 @@ std::string json_string_field(const JsonValue& object, const char* key) {
     return field != nullptr ? field->as_string() : std::string{};
 }
 
+long long json_long_field(const JsonValue& object, const char* key, long long fallback = 0) {
+    const JsonValue* field = object.find(key);
+    return field != nullptr && field->is_number() ? field->as_int(fallback) : fallback;
+}
+
+// Durable final-assistant row address on message.complete payloads:
+// persisted_turn.final_assistant_row_id (current gateway contract),
+// with direct row fields as older-shape fallbacks.
+long long final_row_id_of(const JsonValue& body) {
+    if (!body.is_object()) {
+        return 0;
+    }
+    if (const JsonValue* persisted = body.find("persisted_turn");
+        persisted != nullptr && persisted->is_object()) {
+        const long long row = json_long_field(*persisted, "final_assistant_row_id", 0);
+        if (row > 0) {
+            return row;
+        }
+    }
+    for (const char* key : {"final_assistant_row_id", "_row_id", "row_id", "message_id"}) {
+        const long long row = json_long_field(body, key, 0);
+        if (row > 0) {
+            return row;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 SessionBridge::SessionBridge(BridgeConfig config, EventCallback callback)
@@ -739,6 +767,19 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         params.is_object() ? params.find("payload") : nullptr;
     const JsonValue empty;
     const JsonValue& body = payload != nullptr ? *payload : empty;
+    // Gateway identity stamps (foreign-final watermark inputs).
+    const std::string event_session_id = json_string_field(params, "session_id");
+    const std::string event_replay_epoch = json_string_field(params, "replay_epoch");
+    const long long event_seq = json_long_field(params, "seq", -1);
+    const std::string payload_admission = json_string_field(body, "admission_id");
+    const long long payload_final_row_id = final_row_id_of(body);
+    const auto stamp_identity = [&](BridgeEvent& event) {
+        event.session_id = event_session_id;
+        event.replay_epoch = event_replay_epoch;
+        event.seq = event_seq;
+        event.admission_id = payload_admission;
+        event.final_row_id = payload_final_row_id;
+    };
 
     if (type == "gateway.ready") {
         saw_ready_ = true;
@@ -776,6 +817,10 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         event.core_token = outstanding_token_;
         event.hidden = outstanding_hidden_;
         event.text = text->as_string();
+        stamp_identity(event);
+        if (event.admission_id.empty()) {
+            event.admission_id = outstanding_admission_;
+        }
         queue_event(std::move(event));
         return;
     }
@@ -784,6 +829,10 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         event.kind = BridgeEvent::Kind::ReplyCompleted;
         event.core_token = outstanding_token_;
         event.hidden = outstanding_hidden_;
+        stamp_identity(event);
+        if (event.admission_id.empty()) {
+            event.admission_id = outstanding_admission_;
+        }
         if (const JsonValue* text = body.is_object() ? body.find("text") : nullptr) {
             event.text = text->is_string() ? text->as_string() : text->dump();
         }
@@ -821,6 +870,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         BridgeEvent event;
         event.kind = BridgeEvent::Kind::UsageTick;
         event.core_token = outstanding_token_;
+        stamp_identity(event);
         if (const JsonValue* usage = body.is_object() ? body.find("usage") : nullptr;
             usage != nullptr && usage->is_object()) {
             if (const JsonValue* compressions = usage->find("compressions")) {
@@ -843,6 +893,7 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         event.kind = type == "tool.started" ? BridgeEvent::Kind::ToolStarted
                                             : BridgeEvent::Kind::ToolCompleted;
         event.core_token = outstanding_token_;
+        stamp_identity(event);
         event.tool_name = json_string_field(body, "tool_name");
         if (event.tool_name.empty()) {
             event.tool_name = json_string_field(body, "name");
@@ -1144,6 +1195,8 @@ bool SessionBridge::bind_session(std::string& error) {
                 // Seed: last 50 user/assistant rows ({role, text} rows;
                 // hidden display rows already excluded server-side).
                 seeded_transcript_.clear();
+                seeded_last_assistant_row_id_ = 0;
+                seeded_last_assistant_text_.clear();
                 if (const JsonValue* messages = resumed.find("messages");
                     messages != nullptr && messages->is_array()) {
                     const auto* all = messages->as_array();
@@ -1207,6 +1260,17 @@ bool SessionBridge::bind_session(std::string& error) {
                                     break;
                                 }
                                 text.erase(0, nl + 1);
+                            }
+                        }
+                        if (role == "assistant" && !text.empty()) {
+                            seeded_last_assistant_text_ = text;
+                            const JsonValue* row_id = m.find("_row_id");
+                            if (row_id == nullptr) {
+                                row_id = m.find("row_id");
+                            }
+                            if (row_id != nullptr && row_id->is_number() &&
+                                row_id->as_int(0) > 0) {
+                                seeded_last_assistant_row_id_ = row_id->as_int(0);
                             }
                         }
                         if (!text.empty()) {
@@ -1289,6 +1353,9 @@ bool SessionBridge::create_and_bind(const std::string& title, long long counter,
     outstanding_token_.clear();
     outstanding_hidden_ = false;
     outstanding_admission_.clear();
+    seeded_transcript_.clear();
+    seeded_last_assistant_row_id_ = 0;
+    seeded_last_assistant_text_.clear();
     std::string stored = json_string_field(*result, "stored_session_id");
     if (stored.empty()) {
         stored = id;
@@ -1656,6 +1723,8 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
         synthesized.core_token = outstanding_token_;
         synthesized.hidden = outstanding_hidden_;
         synthesized.status = "interrupted";
+        synthesized.admission_id = admission_id;
+        synthesized.session_id = session_id_;
         queue_event(std::move(synthesized));
         settled_admission_ = admission_id;
         outstanding_token_.clear();

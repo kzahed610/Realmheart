@@ -1,6 +1,12 @@
 #include "services/companion/LiveSessionController.hpp"
 
+#include <glib.h>
+
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <sstream>
 
 namespace realmheart::services::companion {
@@ -61,6 +67,44 @@ using JsonObject = JsonValue::Object;
 [[nodiscard]] std::string json_string_field(const JsonValue& object, const char* key) {
     const JsonValue* field = object.find(key);
     return field != nullptr ? field->as_string() : std::string{};
+}
+
+// Stable text fingerprint (FNV-1a 64) for watermark fallback compare.
+[[nodiscard]] std::string fnv1a_hex(const std::string& text) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    std::ostringstream out;
+    out << std::hex << std::setw(16) << std::setfill('0') << hash;
+    return out.str();
+}
+
+// Foreign-final silence check (mirrors the widget's NO_REPLY rule):
+// empty/whitespace or a bare "no_reply" marker never surfaces.
+[[nodiscard]] bool is_silent_live_final(const std::string& text) {
+    std::size_t begin = 0;
+    while (begin < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+        --end;
+    }
+    if (end > begin && (text[end - 1] == '.' || text[end - 1] == '!' || text[end - 1] == '?')) {
+        --end;
+    }
+    if (begin >= end) {
+        return true;
+    }
+    std::string normalized = text.substr(begin, end - begin);
+    for (char& ch : normalized) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return normalized == "no_reply";
 }
 
 [[nodiscard]] JsonValue object_of(std::initializer_list<std::pair<std::string, JsonValue>> items) {
@@ -234,6 +278,12 @@ void LiveSessionController::submit_hidden_alert(std::string text) {
     enqueue(std::move(command));
 }
 
+void LiveSessionController::ensure_bridge_watch() {
+    Command command;
+    command.kind = Command::Kind::EnsureBridgeWatch;
+    enqueue(std::move(command));
+}
+
 void LiveSessionController::flush_pending_alert() {
     if (!pending_alert_text_.empty() && !delegation_.has_value()) {
         std::string text = std::move(pending_alert_text_);
@@ -287,6 +337,245 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
         active_alert_text_.clear();
         emit(std::move(out));
     }
+}
+
+void LiveSessionController::ensure_foreign_watermark_loaded() {
+    if (foreign_watermark_loaded_) {
+        return;
+    }
+    foreign_watermark_loaded_ = true;
+    if (config_.live_store_dir.empty()) {
+        return;
+    }
+    const std::filesystem::path path =
+        std::filesystem::path(config_.live_store_dir) / "foreign-live-watermark.json";
+    std::ifstream in(path);
+    if (!in) {
+        return;
+    }
+    const std::string text{std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>()};
+    std::string error;
+    const auto parsed = JsonValue::parse(text, &error);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return;
+    }
+    const JsonValue* sessions = parsed->find("sessions");
+    if (sessions == nullptr || !sessions->is_object() || sessions->as_object() == nullptr) {
+        return;
+    }
+    for (const auto& [session_id, value] : *sessions->as_object()) {
+        if (session_id.empty() || !value.is_object()) {
+            continue;
+        }
+        ForeignWatermark wm;
+        wm.admission_id = json_string_field(value, "admission_id");
+        wm.replay_epoch = json_string_field(value, "replay_epoch");
+        const JsonValue* seq = value.find("seq");
+        wm.seq = seq != nullptr && seq->is_number() ? seq->as_int(-1) : -1;
+        const JsonValue* row = value.find("final_row_id");
+        wm.final_row_id = row != nullptr && row->is_number() ? row->as_int(0) : 0;
+        wm.text_hash = json_string_field(value, "text_hash");
+        const JsonValue* baseline = value.find("baseline_pending");
+        wm.baseline_pending = baseline != nullptr && baseline->as_bool(false);
+        if (const JsonValue* seen = value.find("seen_admissions");
+            seen != nullptr && seen->as_array() != nullptr) {
+            for (const JsonValue& item : *seen->as_array()) {
+                if (item.is_string() && !item.as_string().empty()) {
+                    wm.seen_admissions.push_back(item.as_string());
+                }
+            }
+        }
+        foreign_watermarks_[session_id] = std::move(wm);
+    }
+}
+
+void LiveSessionController::save_foreign_watermarks() {
+    if (config_.live_store_dir.empty()) {
+        return;
+    }
+    while (foreign_watermarks_.size() > 16) {
+        foreign_watermarks_.erase(foreign_watermarks_.begin());
+    }
+    JsonObject sessions;
+    for (const auto& [session_id, wm] : foreign_watermarks_) {
+        JsonObject obj;
+        obj.emplace_back("admission_id", JsonValue(wm.admission_id));
+        obj.emplace_back("replay_epoch", JsonValue(wm.replay_epoch));
+        obj.emplace_back("seq", JsonValue(wm.seq));
+        obj.emplace_back("final_row_id", JsonValue(wm.final_row_id));
+        obj.emplace_back("text_hash", JsonValue(wm.text_hash));
+        obj.emplace_back("baseline_pending", JsonValue(wm.baseline_pending));
+        JsonValue::Array seen;
+        for (const std::string& admission : wm.seen_admissions) {
+            seen.emplace_back(admission);
+        }
+        obj.emplace_back("seen_admissions", JsonValue(std::move(seen)));
+        sessions.emplace_back(session_id, JsonValue(std::move(obj)));
+    }
+    JsonObject root;
+    root.emplace_back("sessions", JsonValue(std::move(sessions)));
+    const std::filesystem::path dir(config_.live_store_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return;
+    }
+    const std::filesystem::path target = dir / "foreign-live-watermark.json";
+    const std::filesystem::path tmp = dir / "foreign-live-watermark.json.tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) {
+            return;
+        }
+        out << JsonValue(std::move(root)).dump() << '\n';
+        if (!out) {
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
+LiveSessionController::ForeignWatermark& LiveSessionController::foreign_watermark_for(
+    const std::string& session_id) {
+    ensure_foreign_watermark_loaded();
+    return foreign_watermarks_[session_id];
+}
+
+void LiveSessionController::prime_foreign_watermark() {
+    if (bridge_ == nullptr) {
+        return;
+    }
+    const std::string session_id = bridge_->session_id();
+    if (session_id.empty() || foreign_primed_sessions_.contains(session_id)) {
+        return;
+    }
+    foreign_primed_sessions_.insert(session_id);
+    ForeignWatermark& wm = foreign_watermark_for(session_id);
+    const long long seed_row = bridge_->seeded_last_assistant_row_id();
+    if (seed_row > wm.final_row_id) {
+        wm.final_row_id = seed_row;
+    }
+    if (wm.text_hash.empty() && !bridge_->seeded_last_assistant_text().empty()) {
+        wm.text_hash = fnv1a_hex(bridge_->seeded_last_assistant_text());
+    }
+    if ((seed_row > 0 || !bridge_->seeded_last_assistant_text().empty()) &&
+        wm.admission_id.empty() && wm.seq < 0) {
+        wm.baseline_pending = true;
+    }
+}
+
+void LiveSessionController::observe_owned_completion(const BridgeEvent& event) {
+    prime_foreign_watermark();
+    const std::string session_id =
+        !event.session_id.empty() ? event.session_id
+                                  : (bridge_ != nullptr ? bridge_->session_id() : std::string{});
+    if (session_id.empty()) {
+        return;
+    }
+    ForeignWatermark& wm = foreign_watermark_for(session_id);
+    if (event.final_row_id > wm.final_row_id) {
+        wm.final_row_id = event.final_row_id;
+    }
+    if (event.seq >= 0 && (event.replay_epoch != wm.replay_epoch || event.seq >= wm.seq)) {
+        wm.seq = event.seq;
+        wm.replay_epoch = event.replay_epoch;
+    }
+    if (!event.admission_id.empty()) {
+        wm.admission_id = event.admission_id;
+        if (std::find(wm.seen_admissions.begin(), wm.seen_admissions.end(),
+                      event.admission_id) == wm.seen_admissions.end()) {
+            wm.seen_admissions.push_back(event.admission_id);
+            while (wm.seen_admissions.size() > 64) {
+                wm.seen_admissions.pop_front();
+            }
+        }
+    }
+    if (!event.text.empty()) {
+        wm.text_hash = fnv1a_hex(event.text);
+    }
+    wm.baseline_pending = false;
+    save_foreign_watermarks();
+}
+
+bool LiveSessionController::accept_foreign_completion(const BridgeEvent& event) {
+    prime_foreign_watermark();
+    const std::string session_id =
+        !event.session_id.empty() ? event.session_id
+                                  : (bridge_ != nullptr ? bridge_->session_id() : std::string{});
+    if (session_id.empty()) {
+        return false;
+    }
+    ForeignWatermark& wm = foreign_watermark_for(session_id);
+    const std::string hash = fnv1a_hex(event.text);
+    bool have_criterion = true;
+    bool accept = false;
+    if (event.final_row_id > 0) {
+        accept = event.final_row_id > wm.final_row_id;
+    } else if (wm.baseline_pending && !wm.text_hash.empty() && hash == wm.text_hash) {
+        // Replay of the seeded latest row without a row address: swallow
+        // exactly this sighting, then clear the baseline.
+        accept = false;
+    } else if (event.seq >= 0 && !event.replay_epoch.empty() && wm.seq >= 0 &&
+               event.replay_epoch == wm.replay_epoch) {
+        accept = event.seq > wm.seq;
+    } else if (!event.admission_id.empty()) {
+        accept = wm.admission_id != event.admission_id &&
+                 std::find(wm.seen_admissions.begin(), wm.seen_admissions.end(),
+                           event.admission_id) == wm.seen_admissions.end();
+    } else if (!wm.text_hash.empty()) {
+        accept = hash != wm.text_hash;
+    } else {
+        have_criterion = false;
+        accept = true;
+    }
+    (void)have_criterion;
+    if (!accept) {
+        if (!event.admission_id.empty() &&
+            std::find(wm.seen_admissions.begin(), wm.seen_admissions.end(),
+                      event.admission_id) == wm.seen_admissions.end()) {
+            wm.seen_admissions.push_back(event.admission_id);
+            while (wm.seen_admissions.size() > 64) {
+                wm.seen_admissions.pop_front();
+            }
+        }
+        if (event.final_row_id == 0 && event.seq >= 0 &&
+            (wm.seq < 0 || event.seq > wm.seq)) {
+            wm.seq = event.seq;
+            wm.replay_epoch = event.replay_epoch;
+        }
+        wm.baseline_pending = false;
+        save_foreign_watermarks();
+        g_message("companion live: foreign final suppressed (stale/duplicate) "
+                  "admission=%s row=%lld seq=%lld",
+                  event.admission_id.c_str(), event.final_row_id, event.seq);
+        return false;
+    }
+    if (event.final_row_id > wm.final_row_id) {
+        wm.final_row_id = event.final_row_id;
+    }
+    if (event.seq >= 0 && (event.replay_epoch != wm.replay_epoch || event.seq >= wm.seq)) {
+        wm.seq = event.seq;
+        wm.replay_epoch = event.replay_epoch;
+    }
+    if (!event.admission_id.empty()) {
+        wm.admission_id = event.admission_id;
+        if (std::find(wm.seen_admissions.begin(), wm.seen_admissions.end(),
+                      event.admission_id) == wm.seen_admissions.end()) {
+            wm.seen_admissions.push_back(event.admission_id);
+            while (wm.seen_admissions.size() > 64) {
+                wm.seen_admissions.pop_front();
+            }
+        }
+    }
+    wm.text_hash = hash;
+    wm.baseline_pending = false;
+    save_foreign_watermarks();
+    return true;
 }
 
 void LiveSessionController::request_rotation() {
@@ -496,7 +785,8 @@ void LiveSessionController::handle_stop() {
         // Finished but not yet spoken when the epoch ended: emit now so
         // the widget surfaces it detached instead of dropping it.
         LiveControllerEvent out;
-        out.kind = LiveControllerEvent::Kind::DelegationFinished;
+        out.kind = pending_relay_->external ? LiveControllerEvent::Kind::ForeignLiveReply
+                                             : LiveControllerEvent::Kind::DelegationFinished;
         out.delegation_id = pending_relay_->delegation_id;
         out.request_text = pending_relay_->request;
         out.result_text = pending_relay_->full_text;
@@ -583,7 +873,8 @@ void LiveSessionController::flush_delegation_ack() {
 }
 
 void LiveSessionController::flush_pending_relay() {
-    if (!pending_relay_.has_value() || gemini_ == nullptr || !live_active_ || gemini_busy_) {
+    if (!pending_relay_.has_value() || gemini_ == nullptr || !live_active_ || gemini_busy_ ||
+        !started_emitted_) {
         return;
     }
     if (std::chrono::steady_clock::now() - last_input_at_ < std::chrono::milliseconds(900)) {
@@ -592,15 +883,21 @@ void LiveSessionController::flush_pending_relay() {
     std::string error;
     // Immersive relay (owner 2026-12-29): instruct the model to give
     // the answer conversationally, never announcing task/tool
-    // mechanics ("tool call finished" broke immersion).
-    if (gemini_->send_text_turn(
-            "[Task result] The answer to the user's request is ready. Relay it "
-            "naturally in your own voice as the continuation of the "
-            "conversation — do not announce that a task or tool finished, do "
-            "not mention Hermes, tools or calls; just give the answer "
-            "conversationally, then stop: " +
-                pending_relay_->spoken,
-            error)) {
+    // mechanics ("tool call finished" broke immersion). Foreign LIVE
+    // finals get the same treatment with takeover wording.
+    const std::string relay_text =
+        pending_relay_->external
+            ? "[New message] The latest message from your other session is "
+              "ready. Relay it naturally in your own voice as the "
+              "continuation of the conversation — do not announce that "
+              "anything finished, do not mention tools or calls; just "
+              "give the message conversationally, then stop: "
+            : "[Task result] The answer to the user's request is ready. Relay it "
+              "naturally in your own voice as the continuation of the "
+              "conversation — do not announce that a task or tool finished, do "
+              "not mention Hermes, tools or calls; just give the answer "
+              "conversationally, then stop: ";
+    if (gemini_->send_text_turn(relay_text + pending_relay_->spoken, error)) {
         relay_open_ = true;
         pending_relay_.reset();
     }
@@ -932,6 +1229,7 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
     using Kind = BridgeEvent::Kind;
     if (event.kind == Kind::ReplyCompleted && !active_alert_token_.empty() &&
         event.core_token == active_alert_token_) {
+        observe_owned_completion(event);
         LiveControllerEvent out;
         out.kind = LiveControllerEvent::Kind::ProactiveAlertReady;
         out.request_text = active_alert_text_;
@@ -943,6 +1241,7 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
     }
     if (event.kind == Kind::ReplyCompleted && delegation_.has_value() &&
         event.core_token == delegation_->token) {
+        observe_owned_completion(event);
         if (delegation_->cancelled || delegation_->superseded) {
             return; // settled by the cancel/steer path; never relayed
         }
@@ -983,6 +1282,56 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
         out.text = spoken;
         emit(std::move(out));
         flush_pending_relay();
+        return;
+    }
+    // Foreign final on the bound LIVE session: a turn this controller
+    // did not submit (manual Desktop turn, cron, another client) just
+    // finished. Latest-only watermark decides; middle speeches
+    // (deltas/tool chatter) never reach here.
+    if (event.kind == Kind::ReplyCompleted && event.core_token.empty() &&
+        event.status == "complete" && !is_silent_live_final(event.text)) {
+        if (!accept_foreign_completion(event)) {
+            return; // replay/duplicate/stale: never speak old text again
+        }
+        const std::string spoken = live_clean_spoken_reply(event.text);
+        if (spoken.empty()) {
+            return;
+        }
+        std::string identity = "hash-" + fnv1a_hex(event.text);
+        if (!event.admission_id.empty()) {
+            identity = event.admission_id;
+        } else if (event.final_row_id > 0) {
+            identity = "row-" + std::to_string(event.final_row_id);
+        } else if (event.seq >= 0) {
+            identity = "seq-" + std::to_string(event.seq);
+        }
+        g_message("companion live: foreign final accepted identity=%s active=%d row=%lld",
+                  identity.c_str(), live_active_ ? 1 : 0, event.final_row_id);
+        if (live_active_) {
+            // Latest wins: replaces any unspoken pending relay. The
+            // silent note lands in the model context immediately (even
+            // mid-speech); the spoken relay fires at the next quiet
+            // boundary via flush_pending_relay.
+            pending_relay_ = PendingRelay{spoken, event.text, "", identity, true};
+            if (started_emitted_ && gemini_ != nullptr) {
+                std::string ignored;
+                gemini_->send_client_note(
+                    "[Background update from your other session — silent "
+                    "context. Do not interrupt or restart anything you are "
+                    "saying now; use this when you next speak and relay it "
+                    "then: " +
+                        spoken,
+                    ignored);
+            }
+            flush_pending_relay();
+        } else {
+            LiveControllerEvent out;
+            out.kind = LiveControllerEvent::Kind::ForeignLiveReply;
+            out.delegation_id = identity;
+            out.result_text = event.text;
+            out.text = spoken;
+            emit(std::move(out));
+        }
         return;
     }
     if (!delegation_.has_value() || event.core_token != delegation_->token) {
@@ -1097,6 +1446,13 @@ void LiveSessionController::worker_loop() {
                         submit_alert_now(command.text);
                     }
                     break;
+                case Command::Kind::EnsureBridgeWatch:
+                    bridge_watch_enabled_ = true;
+                    {
+                        std::string watch_error;
+                        (void)ensure_bridge(watch_error);
+                    }
+                    break;
                 case Command::Kind::Shutdown:
                     stop = true;
                     break;
@@ -1123,6 +1479,15 @@ void LiveSessionController::worker_loop() {
                 gemini_busy_ = false;
                 relay_open_ = false;
                 emit(std::move(event));
+                if (pending_relay_.has_value() && pending_relay_->external) {
+                    LiveControllerEvent foreign;
+                    foreign.kind = LiveControllerEvent::Kind::ForeignLiveReply;
+                    foreign.delegation_id = pending_relay_->delegation_id;
+                    foreign.result_text = pending_relay_->full_text;
+                    foreign.text = pending_relay_->spoken;
+                    pending_relay_.reset();
+                    emit(std::move(foreign));
+                }
             } else if (started_emitted_) {
                 // Setup complete: drain buffered capture in order, paced
                 // (~2 frames/loop ≈ 4-8x realtime catch-up; steady-state
@@ -1147,7 +1512,8 @@ void LiveSessionController::worker_loop() {
         if (bridge_ != nullptr) {
             bridge_->pump(5);
         }
-        if (live_active_ && (bridge_ == nullptr || bridge_->session_id().empty()) &&
+        if ((live_active_ || bridge_watch_enabled_) &&
+            (bridge_ == nullptr || !bridge_->connected() || bridge_->session_id().empty()) &&
             !gemini_busy_) {
             std::string ignored;
             (void)ensure_bridge(ignored); // lazy attach while idle

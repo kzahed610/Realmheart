@@ -530,6 +530,10 @@ void test_pinned_resume_skips_create() {
     require(seeded[2].first == "content-shaped reply" && !seeded[2].second,
             "seed reads content-shaped rows");
     require(rig.bridge.take_seeded_transcript().empty(), "seed drains once");
+    require(rig.bridge.seeded_last_assistant_text() == "content-shaped reply",
+            "seeded baseline tracks latest assistant text");
+    require(rig.bridge.seeded_last_assistant_row_id() == 0,
+            "seeded baseline row id absent on legacy rows");
 }
 
 void test_connect_and_bind() {
@@ -1416,6 +1420,41 @@ void test_live_lane_and_surface_submit() {
     ::unlink((live_pin + ".lock").c_str());
 }
 
+void test_foreign_completion_identity_stamps() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "foreign identity connect: " + error);
+    require(rig.bridge.bind_session(error), "foreign identity bind: " + error);
+    JsonValue::Object persisted;
+    persisted.emplace_back("final_assistant_row_id", JsonValue(77));
+    persisted.emplace_back("complete", JsonValue(true));
+    JsonValue::Object payload;
+    payload.emplace_back("text", JsonValue("Foreign hello"));
+    payload.emplace_back("status", JsonValue("complete"));
+    payload.emplace_back("admission_id", JsonValue("adm-foreign-1"));
+    payload.emplace_back("persisted_turn", JsonValue(std::move(persisted)));
+    rig.gateway->inject_event("message.complete", JsonValue(std::move(payload)));
+    const BridgeEvent* done = nullptr;
+    for (int i = 0; i < 200 && done == nullptr; ++i) {
+        rig.bridge.pump(50);
+        for (const auto& event : rig.events) {
+            if (event.kind == BridgeEvent::Kind::ReplyCompleted &&
+                event.text == "Foreign hello") {
+                done = &event;
+            }
+        }
+    }
+    require(done != nullptr, "foreign completion reaches callback");
+    require(done != nullptr && done->core_token.empty(), "foreign completion has no owner token");
+    require(done != nullptr && done->admission_id == "adm-foreign-1",
+            "foreign completion admission stamped");
+    require(done != nullptr && done->final_row_id == 77,
+            "foreign completion final row stamped");
+    require(done != nullptr && done->session_id == "local-fake-session-1",
+            "foreign completion session stamped");
+    require(done != nullptr && done->seq == 1, "foreign completion seq stamped");
+}
+
 } // namespace
 
 int main() {
@@ -1447,6 +1486,7 @@ int main() {
     test_attach_grandchild_releases_eventually();
     test_attach_interrupt_fast();
     test_live_lane_and_surface_submit();
+    test_foreign_completion_identity_stamps();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;
