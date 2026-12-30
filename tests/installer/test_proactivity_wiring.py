@@ -155,6 +155,59 @@ class EmptyDirCleanupTests(unittest.TestCase):
             self.assertTrue((real / "f.txt").is_file())
             self.assertFalse((root / "state-dir").exists())
 
+    def test_removed_path_equal_root_terminates_d_n01(self) -> None:
+        # path == root used to climb past root to / forever
+        # (Path('/').parent == '/'); now terminates and removes root.
+        remove_empty = self._helper()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "proactivity"
+            root.mkdir(parents=True)
+            removed = remove_empty(root, [str(root)])
+            self.assertEqual(removed, [str(root)])
+            self.assertFalse(root.exists())
+
+    def test_executor_hook_removes_emptied_dirs_i04(self) -> None:
+        # Integration: the executor's _cleanup_managed_footprint hook
+        # (not just the helper) removes emptied proactivity dirs.
+        from types import SimpleNamespace
+
+        from realmheart_installer.uninstall.engine import (
+            FootprintAction,
+            UninstallConfigAction,
+            UninstallExecutor,
+            fingerprint_path,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            config_home = Path(temp) / "config"
+            pro = config_home / "realmheart" / "proactivity"
+            victim = pro / "state" / "ledger.json"
+            victim.parent.mkdir(parents=True)
+            victim.write_text("[]", encoding="utf-8")
+            entry = SimpleNamespace(
+                target=str(victim),
+                artifact_id="proactivity.tree.state",
+                current_exists=True,
+                baseline_existed=False,
+                baseline_backup_path=None,
+                keep_current_action=FootprintAction.REMOVE,
+                current_fingerprint=fingerprint_path(victim),
+                privileged=False,
+            )
+            executor = UninstallExecutor.__new__(UninstallExecutor)
+            executor.plan = SimpleNamespace(
+                footprint=[entry], preserved_paths=[], warnings=[])
+            executor.paths = SimpleNamespace(config_home=config_home)
+            executor.config_action = UninstallConfigAction.KEEP_CURRENT
+            executor._removed = []
+            executor._preserved = []
+            executor._warnings = []
+            executor._remove_unprivileged = (
+                lambda current, expected=None, label=None: current.unlink())
+            executor._cleanup_managed_footprint()
+            self.assertFalse(victim.exists())
+            self.assertFalse(pro.exists())
+            self.assertIn(str(pro), executor._removed)
+
     def test_outside_paths_ignored(self) -> None:
         remove_empty = self._helper()
         with tempfile.TemporaryDirectory() as temp:

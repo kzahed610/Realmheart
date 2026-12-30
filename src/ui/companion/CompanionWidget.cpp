@@ -321,12 +321,35 @@ constexpr std::size_t kTtsStartupBufferChunks = 2;
 // process, fopen followed symlinks). "" on failure — callers treat it
 // as a write/engine failure, never fall back to a guessable path.
 [[nodiscard]] std::string voice_temp_wav_create(const char* kind) {
+    // N-08: one-time sweep of OTHER processes' stale voice-temp dirs
+    // (leaked wavs from dead shells) at first creation.
+    static std::once_flag sweep_once;
+    std::call_once(sweep_once, [] {
+        std::error_code ec;
+        const std::filesystem::path base(g_get_tmp_dir());
+        const std::string ours = "realmheart-companion-" +
+                                 std::to_string(static_cast<long long>(::getpid()));
+        for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("realmheart-companion-", 0) == 0 && name != ours) {
+                std::error_code rec;
+                std::filesystem::remove_all(entry.path(), rec);
+            }
+        }
+    });
     const std::string dir = std::string(g_get_tmp_dir()) +
                             "/realmheart-companion-" +
                             std::to_string(static_cast<long long>(::getpid()));
     struct stat st {};
     if (::lstat(dir.c_str(), &st) == 0) {
         if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+            return {};
+        }
+        // M-19 residual: a planted/loose-mode dir must not be
+        // trusted — tighten to 0700, re-verify, else refuse.
+        ::chmod(dir.c_str(), 0700);
+        struct stat st2 {};
+        if (::lstat(dir.c_str(), &st2) != 0 || (st2.st_mode & 077) != 0) {
             return {};
         }
     } else if (g_mkdir_with_parents(dir.c_str(), 0700) != 0) {
@@ -1011,11 +1034,18 @@ void CompanionController::show() {
         return; // deal with the reminder mini-widget first (owner 2026-12-29)
     }
     if (!revealed_ && proactivity_paused()) {
+        // F-17: a refused open must be VISIBLE (was: note written to
+        // a hidden widget — indistinguishable from a dead widget).
+        // Mirror toggle()'s paused path: reveal chat + notice.
+        set_revealed(true);
+        select_rail_view("chat");
         note_proactivity_paused();
+        set_subtitle("Paused by proactivity \u2014 resume in Settings (\u2699)");
         return;
     }
     if (!revealed_) {
         fire_core(services::companion::CompanionEvent::user_opened_widget());
+        flush_paused_cards(); // N-13: show() flushes like toggle() does
         // Explicit opens restore the dock home; mark-mode evasion may
         // leave the widget settled elsewhere between sessions.
         evader_.go_home();
@@ -1751,6 +1781,12 @@ void CompanionController::push_context_trace(std::string trace) {
     if (trace.empty()) {
         return;
     }
+    // N-06: never queue an identical trace twice (repeated wakes used
+    // to stack copies of the same note).
+    if (std::find(pending_context_traces_.begin(), pending_context_traces_.end(),
+                  trace) != pending_context_traces_.end()) {
+        return;
+    }
     pending_context_traces_.push_back(std::move(trace));
     // Cap 8 (was 4): H-series widget-side producers (voice modality,
     // attachment intent, temporal grounding) join the core reflex
@@ -1801,7 +1837,7 @@ void CompanionController::queue_temporal_context_trace(gint64 now_ms) {
             "weekdays are anchored to when they were written, not to now. "
             "If the user says \"yesterday\" or \"this morning\", resolve "
             "it against the timestamps above, not against the wall "
-            "clock alone.";
+            "clock alone. Timestamps are wall-clock based estimates.";
     push_context_trace(std::move(text));
 }
 
@@ -2031,7 +2067,10 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     now_wall_ms - hypr_snapshot_at_ms_ < 120000) {
                     if (std::string summary = services::format_windows_summary(
                             *hypr_snapshot_cache_);
-                        !summary.empty()) {
+                        !summary.empty() && summary != last_h12_summary_) {
+                        // N-10: H12 only when the desktop actually
+                        // changed since the last send (was every send).
+                        last_h12_summary_ = summary;
                         push_context_trace(
                             "System note (desktop context at send time): " +
                             summary +
@@ -2052,7 +2091,18 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                             "anything that needs their eyes rather than their "
                             "ears. Then say in one line that it's on the panel.");
                     } else {
-                        voice_h5_sent_ = true; // full H5 (queued at wake) rides now
+                        voice_h5_sent_ = true; // full H5 rides this send
+                        push_context_trace(
+                            "System note: the user's next message was spoken aloud — this is "
+                            "a voice conversation, not typed input. Expect natural "
+                            "disfluencies, false starts, reformulations mid-sentence, and "
+                            "fragments. Interpret the intent rather than the literal words, "
+                            "and don't parrot their phrasing back verbatim. Answer "
+                            "conversationally: concise spoken-length replies unless depth is "
+                            "asked for, structured the way a person talks. If something "
+                            "sounds garbled or nonsensical, assume you misheard before "
+                            "assuming they said it — clarify gracefully instead of acting on "
+                            "a literal misreading.");
                     }
                 }
                 if (!effect.attachments.empty()) {
@@ -2207,6 +2257,7 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                     set_revealed(false);
                     fire_core(services::companion::CompanionEvent::user_closed_widget());
                 }
+                maybe_rewire_spotter_after_exchange();
                 if (effect_hook_) {
                     effect_hook_(effect);
                 }
@@ -2251,6 +2302,8 @@ void CompanionController::apply_effects(const std::vector<services::companion::E
                                                        std::filesystem::copy_options::overwrite_existing,
                                                        ec)) {
                             clip_wav = std::move(tmp);
+                        } else if (!tmp.empty()) {
+                            std::remove(tmp.c_str()); // N-08: failed copy must not leak
                         }
                     }
                     start_tts_playback(canned, clip_wav);
@@ -2976,6 +3029,11 @@ void CompanionController::present_inbox_card(const std::string& notice_id,
             });
         if (already == paused_cards_.end()) {
             paused_cards_.emplace_back(notice_id, summary);
+            // N-13: bounded queue (drop oldest beyond 32 — a long
+            // pause must not accumulate notices without limit).
+            while (paused_cards_.size() > 32) {
+                paused_cards_.erase(paused_cards_.begin());
+            }
         }
         note_proactivity_paused();
         return;
@@ -5225,6 +5283,87 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
 // state's stopped flag, so teardown can never fire into a dead controller.
 // (Watch-state/holder definitions live in CompanionWidget.hpp.)
 
+namespace {
+// NM-2: exponential backoff for the lock-context chain (10s base,
+// doubling to a 160s cap); the counter resets on success.
+guint quiet_next_backoff_ms(int& failures) {
+    const int shift = std::min(failures, 4);
+    failures += 1;
+    return static_cast<guint>(std::min(10000 << shift, 160000));
+}
+
+} // namespace
+
+void CompanionController::schedule_quiet_timer(
+    const std::shared_ptr<QuietWatchState>& state, guint delay_ms, int kind) {
+    if (state->stopped) {
+        return;
+    }
+    if (state->poll_source != 0) {
+        g_source_remove(state->poll_source);
+        state->poll_source = 0;
+    }
+    struct RetryCtx {
+        std::shared_ptr<QuietWatchState> state;
+        int kind;
+    };
+    auto* ctx = new RetryCtx{state, kind};
+    state->poll_source = g_timeout_add_full(
+        G_PRIORITY_DEFAULT, delay_ms,
+        [](gpointer data) {
+            // NOTE: ctx is owned by the destroy-notify below (fires
+            // on both natural expiry and g_source_remove) — deleting
+            // here too double-frees (crash-loop root cause, 2026-12-30).
+            auto* c = static_cast<RetryCtx*>(data);
+            const auto st = c->state;
+            const int k = c->kind;
+            if (!st->stopped) {
+                st->poll_source = 0;
+                if (k == 1) {
+                    quiet_fetch_session_path(st);
+                } else if (k == 2) {
+                    quiet_fetch_bus(st);
+                } else {
+                    quiet_poll_locked(st);
+                }
+            }
+            return G_SOURCE_REMOVE;
+        },
+        ctx,
+        [](gpointer data) { delete static_cast<RetryCtx*>(data); });
+}
+
+void CompanionController::quiet_fetch_bus(const std::shared_ptr<QuietWatchState>& state) {
+    if (state->stopped || state->bus != nullptr) {
+        return;
+    }
+    g_bus_get(G_BUS_TYPE_SESSION, state->cancellable, &on_quiet_bus,
+              new QuietWatchHolder{state});
+}
+
+void CompanionController::quiet_fetch_session_path(
+    const std::shared_ptr<QuietWatchState>& state) {
+    if (state->stopped) {
+        return;
+    }
+    if (state->bus == nullptr) {
+        schedule_quiet_timer(state, quiet_next_backoff_ms(state->bus_failures), 2);
+        return;
+    }
+    if (!state->session_path.empty()) {
+        quiet_poll_locked(state);
+        return;
+    }
+    static GVariantType* const kSessionPathType = g_variant_type_new("(o)");
+    GVariant* params = g_variant_new("(i)", static_cast<gint>(::getpid()));
+    g_dbus_connection_call(state->bus, "org.freedesktop.login1",
+                           "/org/freedesktop/login1",
+                           "org.freedesktop.login1.Manager", "GetSessionByPID",
+                           params, kSessionPathType,
+                           G_DBUS_CALL_FLAGS_NONE, 10000, state->cancellable,
+                           &on_quiet_session_path, new QuietWatchHolder{state});
+}
+
 void CompanionController::on_quiet_locked(GObject* source, GAsyncResult* result, gpointer data) {
     auto* holder = static_cast<QuietWatchHolder*>(data);
     const auto state = holder->state;
@@ -5247,45 +5386,51 @@ void CompanionController::on_quiet_locked(GObject* source, GAsyncResult* result,
         }
         g_variant_unref(variant);
     }
-    if (state->stopped || !have_value) {
+    if (state->stopped) {
         return;
     }
+    if (!have_value) {
+        // NM-2: a transient D-Bus failure must not kill the poll
+        // chain — retry with exponential backoff, warn once/streak.
+        const guint delay = quiet_next_backoff_ms(state->poll_failures);
+        if (state->poll_failures == 1) {
+            g_warning("companion quiet: LockedHint poll failing; "
+                      "retrying with backoff");
+        }
+        schedule_quiet_timer(state, delay, 0);
+        return;
+    }
+    state->poll_failures = 0;
     if (state->self != nullptr && state->alive->load() &&
         locked != state->self->quiet_locked_) {
         state->self->quiet_locked_ = locked;
         state->self->refresh_quiet_state();
     }
-    if (!state->stopped) {
-        auto* poll_holder = new QuietWatchHolder{state};
-        state->poll_source = g_timeout_add_full(
-            G_PRIORITY_DEFAULT, 10000,
-            [](gpointer poll_data) {
-                auto* poll_holder = static_cast<QuietWatchHolder*>(poll_data);
-                const auto poll_state = poll_holder->state;
-                if (!poll_state->stopped) {
-                    poll_state->poll_source = 0;
-                    quiet_poll_locked(poll_state);
-                }
-                return G_SOURCE_REMOVE;
-            },
-            poll_holder,
-            [](gpointer poll_data) {
-                delete static_cast<QuietWatchHolder*>(poll_data);
-            });
-    }
+    schedule_quiet_timer(state, 10000, 0);
 }
 
 void CompanionController::quiet_poll_locked(
     const std::shared_ptr<QuietWatchState>& state) {
-    if (state->stopped || state->bus == nullptr || state->session_path.empty()) {
+    if (state->stopped) {
         return;
     }
+    // NM-2: missing bus/path schedules the matching fetch retry
+    // instead of silently ending the chain.
+    if (state->bus == nullptr) {
+        schedule_quiet_timer(state, quiet_next_backoff_ms(state->bus_failures), 2);
+        return;
+    }
+    if (state->session_path.empty()) {
+        schedule_quiet_timer(state, quiet_next_backoff_ms(state->session_failures), 1);
+        return;
+    }
+    static GVariantType* const kLockedHintType = g_variant_type_new("(v)");
     GVariant* params = g_variant_new("(ss)", "org.freedesktop.login1.Session",
                                      "LockedHint");
     g_dbus_connection_call(state->bus, "org.freedesktop.login1",
                            state->session_path.c_str(),
                            "org.freedesktop.DBus.Properties", "Get", params,
-                           g_variant_type_new("(v)"), G_DBUS_CALL_FLAGS_NONE,
+                           kLockedHintType, G_DBUS_CALL_FLAGS_NONE,
                            10000, state->cancellable, &on_quiet_locked,
                            new QuietWatchHolder{state});
 }
@@ -5300,18 +5445,33 @@ void CompanionController::on_quiet_session_path(GObject* source, GAsyncResult* r
     if (error != nullptr) {
         g_error_free(error);
     }
-    if (variant == nullptr || state->stopped) {
+    if (state->stopped) {
         if (variant != nullptr) {
             g_variant_unref(variant);
         }
         return;
     }
-    const char* path = nullptr;
-    g_variant_get(variant, "(o)", &path);
-    if (path != nullptr) {
-        state->session_path = path;
+    std::string session_path;
+    if (variant != nullptr) {
+        const char* path = nullptr;
+        g_variant_get(variant, "(o)", &path);
+        if (path != nullptr) {
+            session_path = path;
+        }
+        g_variant_unref(variant);
     }
-    g_variant_unref(variant);
+    if (session_path.empty()) {
+        // NM-2: retry the session-path fetch with backoff.
+        const guint delay = quiet_next_backoff_ms(state->session_failures);
+        if (state->session_failures == 1) {
+            g_warning("companion quiet: session path lookup failing; "
+                      "retrying with backoff");
+        }
+        schedule_quiet_timer(state, delay, 1);
+        return;
+    }
+    state->session_path = session_path;
+    state->session_failures = 0;
     quiet_poll_locked(state);
 }
 
@@ -5324,26 +5484,51 @@ void CompanionController::on_quiet_bus(GObject* /*source*/, GAsyncResult* result
     if (error != nullptr) {
         g_error_free(error);
     }
-    if (bus == nullptr || state->stopped) {
+    if (state->stopped) {
         if (bus != nullptr) {
             g_object_unref(bus);
         }
-        return; // no session bus: lock context simply never fires
+        return;
+    }
+    if (bus == nullptr) {
+        // NM-2: no session bus yet — retry the fetch with backoff
+        // instead of never firing lock context again.
+        const guint delay = quiet_next_backoff_ms(state->bus_failures);
+        if (state->bus_failures == 1) {
+            g_warning("companion quiet: session bus unavailable; "
+                      "retrying with backoff");
+        }
+        schedule_quiet_timer(state, delay, 2);
+        return;
     }
     state->bus = bus;
-    GVariant* params = g_variant_new("(i)", static_cast<gint>(::getpid()));
-    g_dbus_connection_call(bus, "org.freedesktop.login1",
-                           "/org/freedesktop/login1",
-                           "org.freedesktop.login1.Manager", "GetSessionByPID",
-                           params, g_variant_type_new("(o)"),
-                           G_DBUS_CALL_FLAGS_NONE, 10000, state->cancellable,
-                           &on_quiet_session_path, new QuietWatchHolder{state});
+    state->bus_failures = 0;
+    quiet_fetch_session_path(state);
 }
 
 gboolean CompanionController::on_quiet_refresh_timeout(gpointer data) {
     auto* self = static_cast<CompanionController*>(data);
     self->quiet_refresh_source_ = 0;
+    self->quiet_refresh_first_us_ = 0;
     if (self->alive_->load()) {
+        self->refresh_quiet_state();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+gboolean CompanionController::on_quiet_snapshot_idle(gpointer data) {
+    auto* holder = static_cast<QuietSnapshotHolder*>(data);
+    const auto state = holder->state;
+    auto snapshot = std::move(holder->snapshot);
+    delete holder;
+    if (state->stopped || !state->alive->load() || state->self == nullptr) {
+        return G_SOURCE_REMOVE;
+    }
+    CompanionController* self = state->self;
+    self->quiet_read_inflight_ = false;
+    self->apply_quiet_snapshot(std::move(snapshot));
+    if (self->quiet_read_pending_) {
+        self->quiet_read_pending_ = false;
         self->refresh_quiet_state();
     }
     return G_SOURCE_REMOVE;
@@ -5361,7 +5546,11 @@ gboolean CompanionController::on_quiet_idle(gpointer data) {
 
 void CompanionController::load_quiet_config() {
     quiet_config_loaded_ = true;
+    quiet_apps_.clear(); // N-20: reload-safe (mtime-checked by caller)
+    quiet_games_.clear();
     const auto path = services::companion::companion_voice_dir() / "quiet.json";
+    std::error_code ec;
+    quiet_config_mtime_ = std::filesystem::last_write_time(path, ec);
     std::ifstream in(path);
     if (!in) {
         return;
@@ -5389,52 +5578,98 @@ void CompanionController::load_quiet_config() {
 }
 
 void CompanionController::schedule_quiet_refresh() {
+    // NM-3: debounce with a max-wait cap — continuous events (e.g.
+    // terminal title spam) must not defer the refresh forever; once
+    // a refresh has been pending >=1s it fires on its existing timer.
+    const gint64 now = g_get_monotonic_time();
     if (quiet_refresh_source_ != 0) {
-        g_source_remove(quiet_refresh_source_);
-        quiet_refresh_source_ = 0;
+        if (now - quiet_refresh_first_us_ < 1000000) {
+            g_source_remove(quiet_refresh_source_);
+            quiet_refresh_source_ =
+                g_timeout_add(250, &on_quiet_refresh_timeout, this);
+        }
+        return;
     }
+    quiet_refresh_first_us_ = now;
     quiet_refresh_source_ =
         g_timeout_add(250, &on_quiet_refresh_timeout, this);
 }
 
 void CompanionController::refresh_quiet_state() {
-    if (!quiet_config_loaded_) {
-        load_quiet_config();
+    // N-20: reload quiet.json when its mtime changes (no restart).
+    {
+        const auto path = services::companion::companion_voice_dir() / "quiet.json";
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(path, ec);
+        if (!quiet_config_loaded_ || (!ec && mtime != quiet_config_mtime_)) {
+            load_quiet_config();
+        }
     }
+    // N-13: pause-transition flush (sentinel cleared externally —
+    // the toggle handler flushes directly; this covers file edits).
+    const bool paused_now = proactivity_paused();
+    if (was_proactivity_paused_ && !paused_now) {
+        flush_paused_cards();
+        pump_hidden_queue();
+    }
+    was_proactivity_paused_ = paused_now;
+    // NM-3: snapshot reads (2x hyprctl subprocesses) run on a worker
+    // thread, never the UI thread; result marshals back to apply.
+    if (quiet_read_inflight_) {
+        quiet_read_pending_ = true;
+        return;
+    }
+    quiet_read_inflight_ = true;
+    auto* holder = new QuietSnapshotHolder{quiet_watch_, std::nullopt};
+    GThread* thread = g_thread_new(
+        "quiet-snapshot",
+        [](gpointer data) -> gpointer {
+            auto* h = static_cast<QuietSnapshotHolder*>(data);
+            core::CommandOptions options;
+            options.max_output_bytes = 1024 * 1024;
+            h->snapshot = services::HyprlandSession::read(options);
+            g_idle_add(&CompanionController::on_quiet_snapshot_idle, h);
+            return nullptr;
+        },
+        holder);
+    if (thread == nullptr) {
+        delete holder;
+        quiet_read_inflight_ = false;
+        apply_quiet_snapshot(std::nullopt);
+    }
+}
+
+void CompanionController::apply_quiet_snapshot(
+    std::optional<services::HyprlandSessionSnapshot> snapshot) {
     using namespace services::companion;
     bool active = quiet_locked_;
     QuietReason reason = quiet_locked_ ? QuietReason::Locked : QuietReason::None;
-    if (!active) {
-        core::CommandOptions options;
-        options.max_output_bytes = 1024 * 1024;
-        const auto snapshot = services::HyprlandSession::read(options);
-        if (snapshot.available) {
-            // H12: cache for per-send window-context traces.
-            hypr_snapshot_cache_ = snapshot;
-            hypr_snapshot_at_ms_ = g_get_real_time() / 1000;
-            publish_live_workspace(snapshot);
-            const auto in_list = [](const std::vector<std::string>& list,
-                                    const std::string& app_id) {
-                return std::find(list.begin(), list.end(), app_id) != list.end();
-            };
-            for (const auto& window : snapshot.windows) {
-                if (!window.active) {
-                    continue;
-                }
-                if (window.fullscreen) {
-                    // Game heuristic: configured list or a Steam app id.
-                    // A non-game fullscreen window still quiets (reason
-                    // only changes the surfaced copy).
-                    const bool game = in_list(quiet_games_, window.app_id) ||
-                                      window.app_id.rfind("steam_app_", 0) == 0;
-                    active = true;
-                    reason = game ? QuietReason::Game : QuietReason::Fullscreen;
-                } else if (in_list(quiet_apps_, window.app_id)) {
-                    active = true;
-                    reason = QuietReason::UserApp;
-                }
-                break;
+    if (!active && snapshot.has_value() && snapshot->available) {
+        // H12: cache for per-send window-context traces.
+        hypr_snapshot_cache_ = *snapshot;
+        hypr_snapshot_at_ms_ = g_get_real_time() / 1000;
+        publish_live_workspace(*snapshot);
+        const auto in_list = [](const std::vector<std::string>& list,
+                                const std::string& app_id) {
+            return std::find(list.begin(), list.end(), app_id) != list.end();
+        };
+        for (const auto& window : snapshot->windows) {
+            if (!window.active) {
+                continue;
             }
+            if (window.fullscreen) {
+                // Game heuristic: configured list or a Steam app id.
+                // A non-game fullscreen window still quiets (reason
+                // only changes the surfaced copy).
+                const bool game = in_list(quiet_games_, window.app_id) ||
+                                  window.app_id.rfind("steam_app_", 0) == 0;
+                active = true;
+                reason = game ? QuietReason::Game : QuietReason::Fullscreen;
+            } else if (in_list(quiet_apps_, window.app_id)) {
+                active = true;
+                reason = QuietReason::UserApp;
+            }
+            break;
         }
     }
     if (active == quiet_fired_active_ &&
@@ -5552,8 +5787,7 @@ void CompanionController::start_quiet_producer() {
         /*include_focus_events=*/true);
     quiet_monitor_->start();
 
-    g_bus_get(G_BUS_TYPE_SESSION, state->cancellable, &on_quiet_bus,
-              new QuietWatchHolder{state});
+    quiet_fetch_bus(state);
     schedule_quiet_refresh(); // initial evaluation
 }
 
@@ -5694,7 +5928,9 @@ void CompanionController::start_voice_spotting() {
     }
     const bool spotting = wake_spotter_.start(
         std::filesystem::path(stt_model), *server_bin,
-        config.wake.phrase.empty() ? "Hey Assistant" : config.wake.phrase,
+        // H-05: empty phrase falls back to the core matcher default
+        // (single source) — never a divergent third phrase.
+        config.wake.phrase.empty() ? "Hey Hermes" : config.wake.phrase,
         [this]() { on_wake_spotted(); },
         [this]() {
             // Healthy again: forget the failure streak.
@@ -5816,20 +6052,11 @@ void CompanionController::enter_standard_listening() {
                   revealed_ ? 1 : 0, wake_from_hidden_ ? 1 : 0);
     }
     ++stt_generation_;
-    // H5 (system hidden notes): full voice-modality note queued at
-    // wake; rides the first spoken send. H5.1 follows on later sends.
+    // H5 (system hidden notes): full voice-modality note generated
+    // at JOIN time on the first spoken send (N-06: queueing it at
+    // wake leaked it into later typed sends and stacked copies on
+    // aborted wakes). H5.1 follows on later sends.
     voice_h5_sent_ = false;
-    push_context_trace(
-        "System note: the user's next message was spoken aloud — this is "
-        "a voice conversation, not typed input. Expect natural "
-        "disfluencies, false starts, reformulations mid-sentence, and "
-        "fragments. Interpret the intent rather than the literal words, "
-        "and don't parrot their phrasing back verbatim. Answer "
-        "conversationally: concise spoken-length replies unless depth is "
-        "asked for, structured the way a person talks. If something "
-        "sounds garbled or nonsensical, assume you misheard before "
-        "assuming they said it — clarify gracefully instead of acting on "
-        "a literal misreading.");
     vad_.reset();
     utterance_text_.clear();
     utterance_finalizing_ = false;
@@ -6292,6 +6519,28 @@ void CompanionController::stop_live_epoch() {
     }
 }
 
+void CompanionController::maybe_rewire_spotter_after_exchange() {
+    // M-20: run a deferred spotter rewire once the exchange ended.
+    if (!pending_spotter_rewire_) {
+        return;
+    }
+    if (voice_phase_ == VoicePhase::Listening ||
+        voice_phase_ == VoicePhase::Thinking ||
+        voice_phase_ == VoicePhase::Speaking) {
+        return; // exchange still running; stay deferred
+    }
+    pending_spotter_rewire_ = false;
+    if (!voice_config_.enabled) {
+        return;
+    }
+    wake_spotter_.stop();
+    voice_capture_.stop();
+    if (voice_phase_ == VoicePhase::Spotting) {
+        voice_phase_ = VoicePhase::Idle;
+    }
+    start_voice_spotting();
+}
+
 void CompanionController::live_mute_teardown() {
     g_message("companion live: mute teardown revealed=%d strip=%d animating=%d",
               revealed_ ? 1 : 0, voice_strip_ ? 1 : 0, strip_animating_ ? 1 : 0);
@@ -6308,6 +6557,7 @@ void CompanionController::live_mute_teardown() {
     wake_initiated_listen_ = false;
     wake_from_hidden_ = false;
     voice_phase_ = wake_spotter_.running() ? VoicePhase::Spotting : VoicePhase::Idle;
+    maybe_rewire_spotter_after_exchange();
     // One animated conceal, still in strip mode (no resize mid-flight:
     // swapping mode first resizes the surface, which kills the clip
     // tick and froze the widget open; the strip-exit width animation
@@ -8271,6 +8521,7 @@ void CompanionController::pump_stt_queue() {
         const std::string wav_path = voice_temp_wav_create("stt");
         if (!write_wav16k(wav_path, job.pcm)) {
             result.text = "cannot write temp wav for STT";
+            std::remove(wav_path.c_str()); // N-08: write failure must not leak
         } else {
             auto engine = services::companion::make_stt_engine(config);
             const auto transcribed = engine->transcribe(wav_path);
@@ -8353,11 +8604,20 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                      voice_config().new_session_phrase});
                 const ReflexAction action = matcher.match(result.text);
                 const std::string heard = voice_normalize_words(result.text);
+                // M-16: echo haystack = everything spoken so far in
+                // this reply (played chunks + current), not just the
+                // current chunk — bleed of chunk N-1 arriving during
+                // chunk N must not self-mute either.
                 bool echo = false;
-                if (tts_session_ && tts_play_index_ < tts_session_->chunks.size()) {
-                    const std::string spoken =
-                        voice_normalize_words(tts_session_->chunks[tts_play_index_]);
-                    echo = !heard.empty() && spoken.find(heard) != std::string::npos;
+                if (tts_session_ && !heard.empty()) {
+                    std::string spoken_all;
+                    const std::size_t upto =
+                        std::min(tts_play_index_ + 1, tts_session_->chunks.size());
+                    for (std::size_t ci = 0; ci < upto; ++ci) {
+                        spoken_all += voice_normalize_words(tts_session_->chunks[ci]);
+                        spoken_all += ' ';
+                    }
+                    echo = spoken_all.find(heard) != std::string::npos;
                 }
                 // First-word tolerance for the configured mute/wait
                 // phrases (bleed transcripts rarely equal them
@@ -8447,10 +8707,23 @@ void CompanionController::handle_voice_result(VoiceResult&& result) {
                     // not follow-up speech: never append, never fire an
                     // interim (which would re-arm the silence timer).
                     const gint64 now_ms = g_get_monotonic_time() / 1000;
-                    const bool echo_tail =
+                    // M-17: timing tail (<=2 words, <800ms) PLUS
+                    // content tail: a short fragment that is
+                    // literally part of what we just spoke is bleed
+                    // regardless of STT latency (10s window).
+                    const std::string heard_norm = voice_normalize_words(result.text);
+                    const bool echo_content =
+                        !heard_norm.empty() &&
+                        voice_word_count(result.text) <= 2 &&
                         playback_ended_ms_ > 0 &&
-                        now_ms - playback_ended_ms_ < 800 &&
-                        voice_word_count(result.text) <= 2;
+                        now_ms - playback_ended_ms_ < 10000 &&
+                        voice_normalize_words(last_spoken_text_)
+                                .find(heard_norm) != std::string::npos;
+                    const bool echo_tail =
+                        echo_content ||
+                        (playback_ended_ms_ > 0 &&
+                         now_ms - playback_ended_ms_ < 800 &&
+                         voice_word_count(result.text) <= 2);
                     if (echo_tail) {
                         if (voice_debug_enabled()) {
                             g_message("voice-debug: STT echo tail dropped: %s",
@@ -8568,6 +8841,10 @@ void CompanionController::start_tts_playback(const std::string& text,
     tts_session_ = session;
     tts_play_index_ = 0;
     tts_started_ = use_prebuilt; // clip is ready; no startup-buffer wait
+    tts_session_start_us_ = g_get_monotonic_time(); // M-13 margin clock
+    tts_underrun_active_ = false;
+    tts_startup_margin_ms_ = -1;
+    last_spoken_text_ = text; // M-17: echo content reference
     tts_underruns_ = 0;
     tts_playing_ = false;
     voice_phase_ = VoicePhase::Speaking;
@@ -8607,8 +8884,10 @@ void CompanionController::stop_tts_playback() {
     ++tts_generation_;
     if (tts_session_) {
         tts_session_->cancelled.store(true);
+        tts_cleanup_files(); // N-08: ready-but-unplayed wavs must not leak
         tts_session_.reset();
     }
+    tts_underrun_active_ = false;
     if (tts_player_ctx_) {
         // Mark dead first: the pending wait callback checks this before
         // touching the controller. It owns the final player unref.
@@ -8617,6 +8896,9 @@ void CompanionController::stop_tts_playback() {
             g_subprocess_force_exit(tts_player_ctx_->player);
         }
         tts_player_ctx_.reset();
+    }
+    if (tts_playing_) {
+        playback_ended_ms_ = g_get_monotonic_time() / 1000; // M-17 anchor on stop too
     }
     tts_playing_ = false;
     tts_play_index_ = 0;
@@ -8750,11 +9032,15 @@ void CompanionController::tts_try_play_next() {
         if (!wav.has_value()) {
             // M-13: playback already started and the next chunk is not
             // synthesized yet — a mid-sentence underrun (§7.4 defect).
-            ++tts_underruns_;
-            if (voice_debug_enabled()) {
-                g_message("voice-debug: TTS underrun #%llu at chunk %zu",
-                          static_cast<unsigned long long>(tts_underruns_),
-                          tts_play_index_);
+            // Counted once per stall EPISODE (was per retry call).
+            if (!tts_underrun_active_) {
+                tts_underrun_active_ = true;
+                ++tts_underruns_;
+                if (voice_debug_enabled()) {
+                    g_message("voice-debug: TTS underrun episode #%llu at chunk %zu",
+                              static_cast<unsigned long long>(tts_underruns_),
+                              tts_play_index_);
+                }
             }
             return; // synth still pending; retry on its completion
         }
@@ -8796,6 +9082,13 @@ void CompanionController::tts_try_play_next() {
         player_ctx->player = player;
         tts_player_ctx_ = player_ctx;
         tts_playing_ = true;
+        tts_underrun_active_ = false;
+        if (tts_session_start_us_ > 0) {
+            // M-13: startup margin = synth start -> first audio spawn.
+            tts_startup_margin_ms_ =
+                (g_get_monotonic_time() - tts_session_start_us_) / 1000;
+            tts_session_start_us_ = 0;
+        }
         begin_chunk_caption(tts_session_->chunks[tts_play_index_], wav_copy);
         auto* holder = new TtsPlayerHolder{player_ctx, this, tts_generation_};
         g_subprocess_wait_async(player, nullptr, &on_tts_player_done, holder);
@@ -9017,11 +9310,19 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             } else {
                 const bool program_ready = stt_binary_ready(config.stt.local_command);
                 std::error_code ec;
-                const auto model_status = std::filesystem::symlink_status(
-                    config.stt.local_model_path, ec);
+                // N-11: expand ~/ like the runtime does (VoiceEngines
+                // expands at render) — status must not lie for
+                // tilde-configured models (H-06 class, one layer up).
+                const std::string model_path =
+                    config.stt.local_model_path.starts_with("~/")
+                        ? std::string(g_get_home_dir()) +
+                              config.stt.local_model_path.substr(1)
+                        : config.stt.local_model_path;
+                const auto model_status =
+                    std::filesystem::symlink_status(model_path, ec);
                 const bool model_ready =
                     !ec && std::filesystem::is_regular_file(model_status) &&
-                    std::filesystem::file_size(config.stt.local_model_path, ec) > 0;
+                    std::filesystem::file_size(model_path, ec) > 0;
                 ready = program_ready && model_ready;
                 detail = ready ? "stt runtime + model present"
                                : (!program_ready ? "stt program does not resolve"
@@ -9049,6 +9350,8 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                           JsonValue(static_cast<long long>(kTtsStartupBufferChunks)));
         root.emplace_back("tts_underruns",
                           JsonValue(static_cast<long long>(tts_underruns_)));
+        root.emplace_back("tts_startup_margin_ms",
+                          JsonValue(static_cast<long long>(tts_startup_margin_ms_)));
         return JsonValue(std::move(root)).dump();
     }
     if (tool == "voice_configure") {
@@ -9112,6 +9415,17 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         const bool command_changed =
             engine.local_command != voice_config_.for_kind(kind).local_command;
+        // NH-3: the TTS local_model_path lands in argv[0] ({adapter}
+        // in the default template) — changing it reprograms the
+        // executed binary exactly like a command-template change, so
+        // it gates identically (confirmation + metachar rejection).
+        // Residual accepted: confirm_command_change remains an
+        // agent-asserted flag (out-of-band confirmation is a design
+        // decision, flagged in the audit-fix report).
+        const bool model_changed =
+            kind == VoiceEngineKind::Tts &&
+            engine.local_model_path != voice_config_.for_kind(kind).local_model_path;
+        const bool needs_confirm = command_changed || model_changed;
         // M-21 remainder: installing/changing a local command template
         // executes on the next voice job, so it requires explicit user
         // confirmation. The confirming party is the user in the agent
@@ -9121,17 +9435,19 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         // an unchanged template needs no confirmation. Shell
         // metacharacters are rejected in changed templates (execution
         // is argv-based — they can never be legitimate).
-        if (command_changed) {
+        if (needs_confirm) {
             const JsonValue* confirm = parsed->find("confirm_command_change");
             if (confirm == nullptr || !confirm->is_bool() || !confirm->as_bool()) {
-                return "Error: command template change needs user confirmation "
+                return "Error: command/model change needs user confirmation "
                        "(re-call with confirm_command_change=true only after the user "
                        "explicitly confirmed this exact command)";
             }
-            if (engine.local_command.find_first_of(";|&$`") != std::string::npos ||
-                engine.local_command.find('\n') != std::string::npos ||
-                engine.local_command.find('\r') != std::string::npos) {
-                return "Error: command template contains shell metacharacters";
+            const std::string& gated_field =
+                command_changed ? engine.local_command : engine.local_model_path;
+            if (gated_field.find_first_of(";|&$`") != std::string::npos ||
+                gated_field.find('\n') != std::string::npos ||
+                gated_field.find('\r') != std::string::npos) {
+                return "Error: command/model change contains shell metacharacters";
             }
         }
         const std::string backend_name = voice_backend_name(engine.backend);
@@ -9149,23 +9465,46 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             if (voice_config_.enabled) {
                 start_voice_spotting();
             } else {
+                // NM-10: coherent voice exit — core stops TTS/listen/
+                // live and lands IdleVisible; local belt-and-braces
+                // for the STT queue/generation core cannot see.
+                fire_core(services::companion::CompanionEvent::voice_disabled());
+                stop_tts_playback();
+                ++stt_generation_;
+                stt_queue_.clear();
+                wake_spotter_.stop();
+                voice_capture_.stop();
+                voice_phase_ = VoicePhase::Idle;
+                pending_spotter_rewire_ = false;
+            }
+        }
+        // M-20: wake-engine changes (and STT model changes — the
+        // spotter runs the STT model) rewire the RUNNING spotter now
+        // (phrase/backend previously applied only at restart while
+        // status reported the new values). Mid-exchange rewires are
+        // DEFERRED to the exchange-end hook, never forced.
+        bool spotter_rewire_deferred = false;
+        bool spotter_rewire_failed = false;
+        if (!enabled_override.has_value() &&
+            (kind == VoiceEngineKind::Wake ||
+             (kind == VoiceEngineKind::Stt && model_changed))) {
+            if (voice_phase_ == VoicePhase::Listening ||
+                voice_phase_ == VoicePhase::Thinking ||
+                voice_phase_ == VoicePhase::Speaking) {
+                pending_spotter_rewire_ = true;
+                spotter_rewire_deferred = true;
+            } else {
                 wake_spotter_.stop();
                 voice_capture_.stop();
                 if (voice_phase_ == VoicePhase::Spotting) {
                     voice_phase_ = VoicePhase::Idle;
                 }
+                start_voice_spotting();
+                spotter_rewire_failed = voice_phase_ != VoicePhase::Spotting;
+                if (spotter_rewire_failed) {
+                    g_warning("companion voice: spotter restart after rewire failed");
+                }
             }
-        }
-        // M-20: wake-engine changes rewire the RUNNING spotter now
-        // (phrase/backend previously applied only at restart while
-        // status reported the new values).
-        if (kind == VoiceEngineKind::Wake && !enabled_override.has_value()) {
-            wake_spotter_.stop();
-            voice_capture_.stop();
-            if (voice_phase_ == VoicePhase::Spotting) {
-                voice_phase_ = VoicePhase::Idle;
-            }
-            start_voice_spotting();
         }
         std::string result_text = "voice " + std::string(voice_engine_name(kind)) +
                                   " backend=" + backend_name + " (saved)";
@@ -9173,6 +9512,14 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             result_text += " — command template changed; it runs on the next voice job";
             g_warning("companion voice: local command template changed for %s",
                       voice_engine_name(kind));
+        } else if (model_changed) {
+            result_text += " — model executable changed; it runs on the next voice job";
+            g_warning("companion voice: TTS model executable changed");
+        }
+        if (spotter_rewire_deferred) {
+            result_text += " — spotter rewire deferred until the exchange ends";
+        } else if (spotter_rewire_failed) {
+            result_text += " — WARNING: spotter restart failed (see journal)";
         }
         // L-10: warn at configure time too (status repeats it). The
         // save already happened — this is a loud caveat, not a refusal:
@@ -10491,7 +10838,7 @@ void CompanionController::refresh_settings_view() {
         using namespace services::companion;
         std::string text = std::string(config.enabled ? "On" : "Off") +
                            " · wake \"" +
-                           (config.wake.phrase.empty() ? "Hey Assistant"
+                           (config.wake.phrase.empty() ? "Hey Hermes"
                                                        : config.wake.phrase) +
                            "\" · STT " + voice_backend_name(config.stt.backend) +
                            " · TTS " + voice_backend_name(config.tts.backend);
@@ -10509,7 +10856,7 @@ void CompanionController::refresh_settings_view() {
         // Resting state: the pill button just names the current phrase.
         const services::companion::VoiceConfig& config = voice_config();
         const std::string phrase = config.wake.phrase.empty()
-                                       ? std::string("Hey Assistant")
+                                       ? std::string("Hey Hermes")
                                        : config.wake.phrase;
         gtk_button_set_label(GTK_BUTTON(wake_phrase_btn_),
                              ("\u201c" + phrase + "\u201d").c_str());
@@ -10723,12 +11070,28 @@ void CompanionController::on_pause_toggle_clicked(GtkButton* /*button*/,
     if (g_file_test(sentinel.c_str(), G_FILE_TEST_EXISTS)) {
         if (::unlink(sentinel.c_str()) == 0) {
             self->set_subtitle("Proactivity resumed");
+            // N-13: unpause flushes queued cards + pumps hidden queue
+            // immediately (no unrelated trigger needed).
+            self->was_proactivity_paused_ = false;
+            self->flush_paused_cards();
+            self->pump_hidden_queue();
         }
     } else {
+        // N-07: mkdir first — on a fresh install the proactivity dir
+        // may not exist, and a silent ofstream failure here made the
+        // pause toggle a no-op while the UI said "Pause".
+        g_mkdir_with_parents(self->proactivity_root().c_str(), 0700);
         std::ofstream out(sentinel);
         if (out) {
             out.close();
             self->set_subtitle("Proactivity paused");
+            // An open widget must exit voice now, not at next open.
+            self->fire_core(services::companion::CompanionEvent::proactivity_paused());
+            self->was_proactivity_paused_ = true;
+        } else {
+            self->set_subtitle("Could not create pause sentinel (see journal)");
+            g_warning("companion: pause sentinel create failed: %s",
+                      sentinel.c_str());
         }
     }
     self->refresh_settings_view();
@@ -12356,16 +12719,20 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
         delete rows;
     } else {
         // L-22: transcript-clear marshal — a fresh successor session
-        // must not inherit the predecessor's transcript. Same
-        // generation guard as the seed path: appends that landed
-        // since the marshal belong to the NEW session; keep them.
-        if (self->transcript_generation_.load() == heap->transcript_generation) {
-            self->transcript_text_.clear();
-            self->inflight_reply_buffer_.clear();
-            self->inflight_buffering_ = false;
-            self->clear_transcript_rows();
-            self->append_transcript("— new session —", false);
-        }
+        // must not inherit the predecessor's transcript. N-11:
+        // clear UNCONDITIONALLY — the marshal fires at bind success,
+        // before any successor append can exist (first successor
+        // submit needs a user action >> idle latency); appends in
+        // the window are predecessor leftovers whose generation
+        // bump previously skipped the clear entirely, leaving the
+        // old transcript mixed into the new session.
+        self->transcript_text_.clear();
+        self->inflight_reply_buffer_.clear();
+        self->inflight_buffering_ = false;
+        self->clear_transcript_rows();
+        // N-09: successor session — restart the session-age anchor.
+        self->session_started_wall_ms_ = g_get_real_time() / 1000;
+        self->append_transcript("— new session —", false);
     }
     delete heap;
     return G_SOURCE_REMOVE;
@@ -12397,6 +12764,28 @@ void CompanionController::marshal_transcript_clear() {
     const guint id = g_idle_add(&CompanionController::on_seeded_transcript_idle, heap);
     marshaled_calls_.push_back(
         MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledSeeded*>(p); }});
+}
+
+void CompanionController::marshal_subtitle(std::string text) {
+    auto* heap = new MarshaledText{this, std::move(text)};
+    std::lock_guard<std::mutex> lock(marshaled_mutex_);
+    const guint id = g_idle_add(&CompanionController::on_marshaled_subtitle, heap);
+    marshaled_calls_.push_back(
+        MarshaledCall{id, heap, [](void* p) { delete static_cast<MarshaledText*>(p); }});
+}
+
+gboolean CompanionController::on_marshaled_subtitle(gpointer data) {
+    auto* heap = static_cast<MarshaledText*>(data);
+    CompanionController* self = heap->self;
+    const guint source_id = g_source_get_id(g_main_current_source());
+    {
+        std::lock_guard<std::mutex> lock(self->marshaled_mutex_);
+        std::erase_if(self->marshaled_calls_,
+                      [source_id](const MarshaledCall& call) { return call.source_id == source_id; });
+    }
+    self->set_subtitle(heap->text);
+    delete heap;
+    return G_SOURCE_REMOVE;
 }
 
 void CompanionController::flush_inflight_reply() {
@@ -12538,7 +12927,12 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             fire_core(services::companion::CompanionEvent::reply_delta(event.text, event.core_token));
             break;
         case BridgeEvent::Kind::ReplyCompleted: {
-            last_reply_wall_ms_ = g_get_real_time() / 1000; // H11 anchor
+            // N-09: anchor only on visible successful completions —
+            // hidden NO_REPLY / failed turns must not claim "your
+            // last reply was sent X ago".
+            if (!event.hidden && event.status == "complete") {
+                last_reply_wall_ms_ = g_get_real_time() / 1000; // H11 anchor
+            }
             current_turn_hidden_ = event.hidden;
             awaiting_reply_ = false;
             active_tool_.clear();
@@ -12718,6 +13112,7 @@ void CompanionController::bridge_worker_loop() {
     std::string error;
     bool bound = false;
     bool first_submit = true;
+    std::string bedding_session_id; // N-10: session the bedding last rode
     bool new_session_pending = false;
     // L-21: exponential reconnect backoff (1s -> 60s cap, reset on a
     // successful bind). The old fixed 1s cadence respawned the attach
@@ -12739,7 +13134,9 @@ void CompanionController::bridge_worker_loop() {
             if (bridge.connect(error) && bridge.bind_session(error)) {
                 bound = true;
                 reconnect_backoff_s = 1; // L-21: success resets backoff
-                first_submit = true;
+                // N-10: bedding once per SERVER session, not per bind
+                // (a reconnect resuming the same session skips it).
+                first_submit = bridge.session_id() != bedding_session_id;
                 delete_orphans();
                 marshal_seeded_transcript(bridge.take_seeded_transcript());
                 // L-24: capture BEFORE consumption — fresh_created is
@@ -12753,6 +13150,12 @@ void CompanionController::bridge_worker_loop() {
                     marshal_transcript_clear();
                 }
                 set_reachable(true);
+                // N-12: surface pin-save failures (SessionBridge keeps
+                // the bound session; continuity is at risk silently).
+                if (bridge.last_error().starts_with("session pin save failed")) {
+                    g_warning("companion: %s", bridge.last_error().c_str());
+                    marshal_subtitle("Session pin save failed — continuity at risk (see journal)");
+                }
                 if (new_session_pending) {
                     new_session_pending = false;
                     // L-24: session_renewed(true) ONLY when a new
@@ -12858,6 +13261,9 @@ void CompanionController::bridge_worker_loop() {
                             hidden_submit_texts[command.core_token] = command.text;
                         }
                         if (!command.hidden) {
+                            if (first_submit) {
+                                bedding_session_id = bridge.session_id();
+                            }
                             first_submit = false;
                         }
                     }
@@ -12926,8 +13332,14 @@ void CompanionController::bridge_worker_loop() {
                             settle_admissions("(session replaced)");
                             if (bridge.bind_new_session(bind_error)) {
                                 bound = true;
-                                first_submit = true;
+                                first_submit = bridge.session_id() != bedding_session_id;
                                 set_reachable(true);
+                                if (bridge.last_error().starts_with(
+                                        "session pin save failed")) {
+                                    g_warning("companion: %s",
+                                              bridge.last_error().c_str());
+                                    marshal_subtitle("Session pin save failed — continuity at risk (see journal)");
+                                }
                                 // L-22: successor session — do not inherit
                                 // the predecessor's transcript.
                                 marshal_transcript_clear();
@@ -12939,14 +13351,19 @@ void CompanionController::bridge_worker_loop() {
                             break;
                         }
                         std::string delete_error;
-                        if (!bridge.delete_session(delete_error) && !bridge.session_id().empty()) {
+                        const bool deleted = bridge.delete_session(delete_error);
+                        if (!deleted && !bridge.session_id().empty()) {
                             orphans.push_back({bridge.session_id(), bridge.session_revision(),
                                                bridge.session_generation()});
                         }
-                        // L-22: the retry bind creates a fresh session;
-                        // flag the transcript clear for it (consumed in
-                        // the bind-success branch above).
-                        transcript_clear_pending = true;
+                        // L-22/N-12: flag the transcript clear ONLY
+                        // when the old session is genuinely gone
+                        // (deleted, or already unbound). A failed
+                        // delete may RESUME on the retry bind; clearing
+                        // then would wipe its transcript and falsely
+                        // report session_renewed(true).
+                        transcript_clear_pending =
+                            deleted || bridge.session_id().empty();
                         bound = false;
                         set_reachable(false); // before settle: pump must not resubmit into a dead bridge
                         settle_admissions("(session replaced)");

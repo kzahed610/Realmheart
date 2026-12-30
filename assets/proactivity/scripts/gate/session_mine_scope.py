@@ -5,9 +5,9 @@ Picks eligible Hermes sessions for review mining (§18):
 ended within the configured window, not tiny, not running,
 not title-denylisted, and new/changed since last review
 (ledger last_message_id vs MAX(messages.id)). Selected
-sessions are MARKED reviewed in the ledger BEFORE the wake
-instruction is emitted, so a crash mid-pass cannot
-double-process (§18 step 3).
+sessions are marked scoped at selection; reviewed is earned
+only when --record ok results land (M-29), so an abandoned
+pass stays eligible next run instead of being lost.
 
 Owns the ledger (state/session-mining-ledger.json):
 reviewed marks, review_failed attempts (retry <=2 passes,
@@ -54,6 +54,9 @@ OVERRIDE_RULE = ("Leaf model per user config ({leaf_model}); paid override "
 # M-29: a configured leaf is only trusted when it is explicitly free by
 # name (:free suffix) or local (local: prefix) — mere presence of a
 # leaf_model string no longer authorizes anything.
+# N-12 accepted residual: leaf trust is name-based only (no OpenRouter
+# metadata verification as in gate H-08); recorded as an accepted §18
+# deviation — leaves are governor-counted disposable calls.
 FREE_LEAF_RULE = ("Leaf model per user config ({leaf_model}); free/local "
                   "by name — never substitute a paid model.")
 CANDIDATE_TYPES = {"open_question", "pending_decision", "dropped_thread"}
@@ -302,8 +305,11 @@ def run_record(root: Path, record_path: Path, now=time.time) -> dict:
                             continue
                         # M-29: candidate types are a closed enum (the
                         # extraction prompt's three values); anything
-                        # else is dropped, never stored.
-                        ctype = str(c.get("type", "dropped_thread"))[:32]
+                        # else — including a MISSING or non-string type
+                        # (N-12: no silent dropped_thread default) —
+                        # is dropped, never stored.
+                        raw_type = c.get("type")
+                        ctype = str(raw_type)[:32] if isinstance(raw_type, str) else ""
                         if ctype not in CANDIDATE_TYPES:
                             dropped += 1
                             continue

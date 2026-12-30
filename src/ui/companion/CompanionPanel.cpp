@@ -1012,9 +1012,12 @@ void draw_diagram_block(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int he
     const double col_step =
         std::clamp((width - 48.0) / std::max(1, layout.layer_count), 18.0, 210.0);
     // L-05: layers beyond the fit floor are counted, never drawn off-canvas.
+    // F-08: the vertical fit uses the REAL row pitch (was an 18px
+    // floor — deep chains drew past the canvas bottom invisibly
+    // while the caption undercounted the loss).
     const int fit_main = horizontal
                              ? std::max(1, layout.layer_count)
-                             : std::max(1, static_cast<int>((height - 48.0) / 18.0));
+                             : std::max(1, static_cast<int>((height - 48.0) / row_step));
     const int cols_per_band =
         horizontal ? std::clamp((width - 48) / kDiagramBandColMinWidth, 1,
                                 std::max(1, layout.layer_count))

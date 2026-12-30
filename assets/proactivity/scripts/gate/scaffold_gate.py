@@ -117,28 +117,25 @@ def run_gate(root: Path, cls: str, kind: str, selector: str,
                    "path": path, "command": command,
                    "permissions": permissions,
                    "simulate": simulate})
+    # N-06: while paused the gate still verdicts (agent learns the
+    # outcome) but writes NOTHING — no report, no agenda.
+    if (root / "pause").exists() and not simulate:
+        result["paused"] = True
+        return result
     if not simulate:
-        title = {
-            "ALLOW": f"Installed: {kind}:{selector}",
-            "REFUSE_CLASS": f"Proposal needs approval ({cls})",
-            "REFUSE_INVENTORY": f"Refused (not inventoried): {kind}:{selector}",
-            "REFUSE_UNKNOWN": f"Refused (unknown class {cls})",
-        }[result["verdict"]]
-        reports_mod.append_report(
-            root, "scaffold", title,
-            detail or result["reason"],
-            ref={"class": cls, "kind": kind, "selector": selector,
-                 "verdict": result["verdict"], "action": action,
-                 "path": path, "command": command,
-                 "permissions": permissions},
-            now=now)
         if result["verdict"] == "REFUSE_CLASS":
             # L-15/§5: a refused-class proposal lands as a consult
             # agenda item carrying the exact path/command/permissions
-            # (mechanical, not agent-memory-dependent). The reports
-            # entry above stays as the audit mirror. Best-effort:
-            # agenda failure is reported in the result, never fatal.
-            if agenda_mod is None:
+            # (mechanical, not agent-memory-dependent). Agenda runs
+            # FIRST so a duplicate-open verdict can suppress the
+            # duplicate report entry below (reports used to pile up
+            # on every call). Best-effort: agenda failure is
+            # reported in the result, never fatal.
+            if not (path and command and permissions):
+                # §5 fields are mandatory for a consult proposal.
+                result["agenda"] = {"created": False,
+                                    "reason": "proposal_fields_required"}
+            elif agenda_mod is None:
                 result["agenda"] = {"created": False,
                                     "reason": "agenda_unavailable"}
             else:
@@ -148,9 +145,9 @@ def run_gate(root: Path, cls: str, kind: str, selector: str,
                     f"Action: {action}\n"
                     f"Class: {cls}\n"
                     f"Source: {kind}:{selector}\n"
-                    f"Path: {path or '(unspecified)'}\n"
-                    f"Command: {command or '(unspecified)'}\n"
-                    f"Permissions: {permissions or '(unspecified)'}\n"
+                    f"Path: {path}\n"
+                    f"Command: {command}\n"
+                    f"Permissions: {permissions}\n"
                     f"Gate reason: {result['reason']}\n"
                     f"{detail}"
                 )
@@ -170,6 +167,21 @@ def run_gate(root: Path, cls: str, kind: str, selector: str,
                     result["agenda"] = {
                         "created": False,
                         "reason": f"agenda_error:{type(exc).__name__}"}
+        if (result.get("agenda") or {}).get("reason") != "duplicate-open":
+            title = {
+                "ALLOW": f"Installed: {kind}:{selector}",
+                "REFUSE_CLASS": f"Proposal needs approval ({cls})",
+                "REFUSE_INVENTORY": f"Refused (not inventoried): {kind}:{selector}",
+                "REFUSE_UNKNOWN": f"Refused (unknown class {cls})",
+            }[result["verdict"]]
+            reports_mod.append_report(
+                root, "scaffold", title,
+                detail or result["reason"],
+                ref={"class": cls, "kind": kind, "selector": selector,
+                     "verdict": result["verdict"], "action": action,
+                     "path": path, "command": command,
+                     "permissions": permissions},
+                now=now)
     return result
 
 

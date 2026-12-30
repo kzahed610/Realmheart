@@ -619,6 +619,30 @@ def _circuit_save_locked(root: Path, state: dict) -> None:
     tmp.replace(path)
 
 
+def _circuit_corrupt_audit_once(root: Path, ts: int, event: str = "corrupt_state") -> None:
+    """N-08: audit corrupt circuit state once per distinct corrupt
+    content (marker file), mirroring the ledger-corrupt pattern —
+    never audit-spam per consult, never silent."""
+    path = root / "state" / "tier-circuit.json"
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return
+    marker = root / "state" / "circuit-corrupt.json"
+    seen = None
+    try:
+        seen = json.loads(marker.read_text(encoding="utf-8")).get("sha")
+    except (OSError, ValueError, AttributeError):
+        pass
+    if seen != digest:
+        _append_audit(root, {"ts": ts, "route": "circuit-breaker",
+                             "event": event, "circuit_sha": digest})
+        try:
+            _atomic_write_json(marker, {"sha": digest, "ts": ts})
+        except OSError:
+            pass
+
+
 def _circuit_record_failure(root: Path, ts: int, threshold: int,
                             cooldown_hours: int, detail: str) -> bool:
     """Returns True exactly when this failure trips the breaker."""
@@ -629,7 +653,13 @@ def _circuit_record_failure(root: Path, ts: int, threshold: int,
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "a+", encoding="utf-8") as fh:
             _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
-            state = _circuit_load(root)
+            state, corrupt = _circuit_state(root)
+            if corrupt:
+                # N-08: never overwrite-heal corruption (the failure
+                # streak would silently reset); preserve the file,
+                # audit once per distinct corrupt content.
+                _circuit_corrupt_audit_once(root, ts, event="corrupt_record_failure")
+                return False
             dec = _circuit_decider(state)
             dec["failures"] = int(dec.get("failures", 0)) + 1
             dec["last_failure_ts"] = ts
@@ -761,18 +791,34 @@ def _verify_free_model(model: str, root: Path, now, fetcher) -> bool:
     except (OSError, ValueError):
         pass
     verified = cache.get("models") if isinstance(cache.get("models"), dict) else {}
-    verified_at = cache.get("verified_at", 0)
-    cache_fresh = (isinstance(verified_at, (int, float))
-                   and ts - int(verified_at) < FREE_MODEL_CACHE_SECONDS)
-    if model in verified and cache_fresh:
-        return bool(verified[model])
+    # N-02: freshness is PER MODEL. Legacy entries (bare bools under a
+    # global verified_at) migrate by inheriting the global timestamp
+    # until individually re-verified; expired entries prune on write.
+    legacy_ts = cache.get("verified_at", 0)
+    legacy_ts = int(legacy_ts) if isinstance(legacy_ts, (int, float)) else 0
+
+    def _entry_ts(entry) -> int:
+        if isinstance(entry, dict):
+            t = entry.get("verified_at", 0)
+            return int(t) if isinstance(t, (int, float)) else 0
+        return legacy_ts
+
+    entry = verified.get(model)
+    if isinstance(entry, dict) and isinstance(entry.get("free"), bool):
+        if ts - _entry_ts(entry) < FREE_MODEL_CACHE_SECONDS:
+            return bool(entry["free"])
+    elif isinstance(entry, bool):
+        if ts - legacy_ts < FREE_MODEL_CACHE_SECONDS:
+            return entry
     models = fetcher()
     if models is None:
         return False  # deny on absence of metadata
     free = _model_is_free_by_metadata(model, models)
-    verified[model] = free
+    verified[model] = {"free": free, "verified_at": ts}
+    verified = {k: v for k, v in verified.items()
+                if ts - _entry_ts(v) < FREE_MODEL_CACHE_SECONDS}
     try:
-        _atomic_write_json(cache_path, {"verified_at": ts, "models": verified})
+        _atomic_write_json(cache_path, {"models": verified})
     except OSError:
         pass
     return free
@@ -815,8 +861,7 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
     if circuit == "open":
         return {"outcome": None, "detail": "circuit_open", "attempts": 0}
     if circuit == "corrupt":
-        _append_audit(root, {"ts": ts, "route": "circuit-breaker",
-                             "event": "corrupt_state"})
+        _circuit_corrupt_audit_once(root, ts)
         return {"outcome": None, "detail": "circuit_corrupt", "attempts": 0}
     budget = _budget_state(root, now)
     limit = int(tier.get("daily_limit", 0))
@@ -846,6 +891,16 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
         if not _counter_charge(root, "decision-budget.json", "calls",
                                budget["date"], limit):
             return {"outcome": None, "detail": "budget_exceeded", "attempts": attempts}
+        # M-30 TOCTOU narrow: re-check circuit state immediately
+        # before dispatch (a trip landing since the entry check must
+        # not let this call through); roll the charge back on abort.
+        circuit_now = _circuit_is_open(root, ts)
+        if circuit_now != "closed":
+            _counter_release(root, "decision-budget.json", "calls", budget["date"])
+            if circuit_now == "corrupt":
+                _circuit_corrupt_audit_once(root, ts)
+            return {"outcome": None, "detail": f"circuit_{circuit_now}",
+                    "attempts": attempts}
         attempts += 1
         status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"), api_key)
         if status == 200 and reply:

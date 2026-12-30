@@ -150,6 +150,7 @@ struct CompanionEvent {
         PanelPresented,          // a detached panel was shown: it takes focus, the widget slides back
         LiveSessionStarted,      // widget started a Gemini live epoch (wake/manual)
         LiveSessionEnded,        // live session ended (spontaneous: quota/drop/close echo)
+        VoiceDisabled,           // NM-10: user/config turned voice off mid-exchange
     };
 
     Kind kind = Kind::ComponentEnabled;
@@ -186,6 +187,7 @@ struct CompanionEvent {
     static CompanionEvent voice_capture_failed();
     static CompanionEvent live_session_started();
     static CompanionEvent live_session_ended();
+    static CompanionEvent voice_disabled();
     static CompanionEvent quiet_context_changed(bool active, QuietReason reason);
     static CompanionEvent wake_word_detected();
     static CompanionEvent speech_interim(std::string text);

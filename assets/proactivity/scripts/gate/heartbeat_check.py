@@ -51,7 +51,7 @@ Preference capture (§21B, M-26): if the user overrides a mined prior live, or r
 Schedule burden check: also glance at the schedule hypothesis for commitments coming up in the next day, and at state/reminders.json for anything due soon (that due-ness also judges time-sensitivity above). For each, ask whether its GOAL can be met with less burden \u2014 consider reshaping or skipping anything whose purpose survives without it, attending with your assistance so the user spends near-zero energy, doing preparatory work yourself, or any other route you can think of; the shape of the help is your judgment, not a fixed menu. SUGGEST only (agenda consult or your one card): never decline, reschedule, attend, or automate anything on the user's behalf without explicit acceptance, only propose alternatives you can execute reliably without errors (if reliability is doubtful, say so instead of promising), and never optimise away the actual goal of a commitment.
 If nothing needs attention, reply exactly HEARTBEAT_OK and do nothing else. Do not infer or repeat old tasks from prior chats.
 If something needs attention: diagnosis first, read-only. Autonomous work happens on a COPY of the original: verify the copy works, then propose via one card; apply to originals only after the user accepts. Never expose user data externally. Send at most one card.
-If a sooner recheck is warranted, write ~/.config/realmheart/proactivity/state/heartbeat-reschedule.json with {"interval_s": 300} (5 min), 600 (10 min), or 3600 (60 min) — one-shot, then the default resumes."""
+If a sooner recheck is warranted, write ~/.config/realmheart/proactivity/state/heartbeat-reschedule.json with {"interval_s": 300, "ts": <current epoch seconds>} (5 min), 600 (10 min), or 3600 (60 min) — one-shot, then the default resumes."""
 
 
 def _read_json(path: Path, default):
@@ -181,7 +181,10 @@ def collect_signals(root: Path, state: dict) -> tuple[list[str], dict]:
     notes = root / "state" / "rate-limit-notes.jsonl"
     if notes.is_file():
         try:
-            rate_notes = sum(1 for l in notes.read_text(encoding="utf-8").splitlines() if l.strip())
+            # N-05: errors="replace" — one corrupt byte must not kill
+            # the checker (UnicodeDecodeError is not OSError).
+            rate_notes = sum(1 for l in notes.read_bytes().decode(
+                "utf-8", errors="replace").splitlines() if l.strip())
         except OSError:
             pass
     context = _read_json(root / "state" / "context.json", {})
@@ -315,7 +318,8 @@ def _schedule_line(root: Path, now_ts: int) -> str:
     hyp = root / "state" / "schedule-hypothesis.md"
     if hyp.is_file():
         try:
-            for line in hyp.read_text(encoding="utf-8").splitlines():
+            for line in hyp.read_bytes().decode(
+                    "utf-8", errors="replace").splitlines():
                 if line.startswith("- ~"):
                     return line.lstrip("- ").strip()[:160]
         except OSError:
@@ -329,8 +333,8 @@ def _load_noticing_cfg(root: Path) -> dict:
     cfg = {"churn_min_changes": 8, "churn_min_apps": 4, "flap_min": 3,
            "friction_min": 3, "stale_days": 2, "max_lines": 3}
     try:
-        lines = (root / "config" / "schedules.yaml").read_text(
-            encoding="utf-8").splitlines()
+        lines = (root / "config" / "schedules.yaml").read_bytes().decode(
+            "utf-8", errors="replace").splitlines()
     except OSError:
         return cfg
     in_noticing = False
@@ -356,7 +360,9 @@ def _load_noticing_cfg(root: Path) -> dict:
 
 def _read_jsonl(path: Path) -> list[dict]:
     try:
-        text = path.read_text(encoding="utf-8")
+        # N-05: tolerant decode — corrupt bytes degrade to skipped
+        # lines via json errors below, never a checker crash.
+        text = path.read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return []
     out = []
@@ -384,7 +390,12 @@ def collect_notices(root: Path, state: dict, ts: int,
     observations/reports/agenda files; no model calls, no new
     probing. Returns (emitted_lines, merged_notice_keys). Dedupe:
     a key repeats only at a higher count than last wake. Notices
-    enrich wakes; they never trigger one alone (v1)."""
+    enrich wakes; they never trigger one alone (v1). Merged keys
+    are pruned to candidates present this run (N-04: stale consult
+    keys must not accumulate forever). First-seen prehistory is
+    bounded by collector rotation (observations.jsonl.1 + current)
+    — a long-known app can re-emerge as first-seen after rotation;
+    accepted (enrich-only, budget-capped)."""
     last_fired = int(state.get("last_fired_ts", 0) or 0)
     since = max(last_fired, ts - 86400) if last_fired else ts - 86400
     prev_keys = state.get("last_notice_keys")
@@ -490,7 +501,26 @@ def collect_notices(root: Path, state: dict, ts: int,
             continue
         lines.append(line[:160])
         merged[key] = count
+    # N-04: prune dedupe keys to candidates present this run so
+    # long-closed-agenda keys cannot accumulate unboundedly.
+    present = {key for _prio, key, _count, _line in candidates}
+    merged = {k: v for k, v in merged.items() if k in present}
     return lines, merged
+
+
+def _quiet_active(root: Path) -> bool:
+    """N-03: mirror the gate's collector quiet verdict so heartbeat
+    wakes never fire into fullscreen/game/locked contexts (§10).
+    Same snapshot shape as gate_route._quiet_active."""
+    try:
+        ctx = json.loads((root / "state" / "context.json").read_bytes().decode(
+            "utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(ctx, dict):
+        return False
+    quiet = ctx.get("quiet")
+    return isinstance(quiet, dict) and quiet.get("active") is True
 
 
 def run_check(root: Path, simulate: bool = False, force: bool = False,
@@ -500,6 +530,14 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
 
     if (root / "pause").exists():
         result.update(action="silent", reason="paused")
+        if not simulate:
+            _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
+        return result
+
+    # N-03: quiet contexts suppress wakes entirely (reschedule left
+    # unconsumed, snapshot/dedupe unadvanced — return before either).
+    if _quiet_active(root):
+        result.update(action="silent", reason="quiet")
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result
@@ -526,14 +564,28 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
     resched = _read_json(resched_path, {}) if resched_path.is_file() else {}
     interval_s = int(state.get("next_interval_s", 0) or 0) or load_interval_s(root)
     pending_reschedule_s: int | None = None
-    if isinstance(resched, dict) and resched and int(resched.get("ts", 0)) >= int(state.get("last_fired_ts", 0)):
+    if isinstance(resched, dict) and resched:
+        # N-01: freshness = max(declared ts, file mtime) so a
+        # template-conforming file (interval only) still counts when
+        # written after the last fire; stale files audit as ignored.
         try:
-            pending_reschedule_s = max(60, int(resched.get("interval_s", interval_s)))
+            fresh_ts = int(resched.get("ts", 0) or 0)
         except (TypeError, ValueError):
-            pending_reschedule_s = None
-        if pending_reschedule_s is not None:
-            interval_s = pending_reschedule_s
-            result["reschedule_pending"] = pending_reschedule_s
+            fresh_ts = 0
+        try:
+            fresh_ts = max(fresh_ts, int(resched_path.stat().st_mtime))
+        except OSError:
+            pass
+        if fresh_ts >= int(state.get("last_fired_ts", 0) or 0):
+            try:
+                pending_reschedule_s = max(60, int(resched.get("interval_s", interval_s)))
+            except (TypeError, ValueError):
+                pending_reschedule_s = None
+            if pending_reschedule_s is not None:
+                interval_s = pending_reschedule_s
+                result["reschedule_pending"] = pending_reschedule_s
+        else:
+            result["reschedule_ignored"] = "stale"
 
     idle_s = ts - last_activity if last_activity else None
     signals, snapshot = collect_signals(root, state)
@@ -644,8 +696,11 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
         "last_collector_ts": snapshot["collector_ts"],
         # one-shot consumed -> back to default next time
         "next_interval_s": 0,
-        # Lane B dedupe keys (consumed on wake attempt, like signals)
-        "last_notice_keys": notice_keys,
+        # Lane B dedupe keys persist ONLY on a posted wake (N-04):
+        # a failed POST must not consume the evidence unconsumed.
+        "last_notice_keys": notice_keys if wake == "wake_posted" else (
+            state.get("last_notice_keys")
+            if isinstance(state.get("last_notice_keys"), dict) else {}),
     }
     try:
         _atomic_write_json(state_path, new_state)

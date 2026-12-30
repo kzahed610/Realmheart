@@ -23,6 +23,10 @@ def append_report(root: Path, kind: str, title: str, detail: str = "",
     entry = {"ts": int(now()), "kind": str(kind)[:32],
              "title": str(title)[:200], "detail": str(detail)[:500],
              "ref": ref if isinstance(ref, dict) else {}}
+    # N-06: pause sentinel — never write while paused (most callers
+    # pre-check; direct callers may not). Entry returned unwritten.
+    if (root / "pause").exists():
+        return entry
     state = root / "state"
     state.mkdir(parents=True, exist_ok=True)
     with (state / "reports.jsonl").open("a", encoding="utf-8") as fh:

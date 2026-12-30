@@ -41,7 +41,11 @@ def default_templates_dir() -> Path:
     """
     here = Path(__file__).resolve()
     candidates = [here.parents[2] / "assets" / "proactivity"]
-    for ancestor in here.parents:
+    # D-N02: bound the walk to the package's own install prefix
+    # (parents[:5] reaches <prefix> in site-packages layouts and
+    # ~/.local in user-site layouts) — climbing to $HOME or /
+    # could silently pick an unrelated assets/proactivity tree.
+    for ancestor in here.parents[:5]:
         candidates.append(ancestor / "share" / "realmheart" / "assets" / "proactivity")
         candidates.append(ancestor / "assets" / "proactivity")
     for candidate in candidates:
@@ -89,10 +93,24 @@ def init_proactivity_tree(
             # outside-pointing link counts as existing user state.
             if dest.is_symlink() or dest.exists():
                 report["kept_existing"].append(str(dest))
-            else:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
-                report["copied"].append(str(dest))
+                continue
+            # D-N03: symlinked PARENT components are never followed
+            # either (mkdir/copy2 would write outside the tree).
+            blocked = False
+            probe = dest.parent
+            while probe != root and probe.parent != probe:
+                if probe.is_symlink():
+                    blocked = True
+                    break
+                probe = probe.parent
+            if blocked:
+                report.setdefault("warnings", []).append(
+                    f"symlinked parent skipped: {dest}")
+                report["kept_existing"].append(str(dest))
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            report["copied"].append(str(dest))
     elif not tdir.exists():
         # M-32: a missing templates dir must surface, never silently
         # "succeed" with an empty tree (the installed-layout failure).

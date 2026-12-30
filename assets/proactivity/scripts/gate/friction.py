@@ -159,6 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", type=Path, default=default_root())
     args = ap.parse_args(argv)
     stats = compute_friction(args.root)
+    # N-06: while paused, compute/read is fine but never write cache.
+    if (args.root / "pause").exists():
+        stats["paused"] = True
+        print(json.dumps(stats, ensure_ascii=False))
+        return 0
     write_cache(args.root, stats)
     print(json.dumps(stats, ensure_ascii=False))
     return 0

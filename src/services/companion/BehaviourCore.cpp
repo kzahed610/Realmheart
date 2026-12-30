@@ -38,6 +38,20 @@ CompanionEvent simple(CompanionEvent::Kind kind) {
     return event;
 }
 
+// H4 (system hidden notes): delivery-failure continuity trace —
+// queued so the NEXT successful send tells the agent the failed
+// message was never answered (shared by normal + Dormant arms).
+Effect make_h4_failure_trace() {
+    Effect trace;
+    trace.kind = EffectKind::QueueContextTrace;
+    trace.text =
+        "System note: an earlier message failed to reach you "
+        "(gateway/bridge failure) and was handed back to the user "
+        "to resend or edit. It was never answered — don't treat "
+        "the topic as already discussed.";
+    return trace;
+}
+
 } // namespace
 
 // --- CompanionEvent factories -------------------------------------------------
@@ -182,6 +196,10 @@ CompanionEvent CompanionEvent::live_session_started() {
 
 CompanionEvent CompanionEvent::live_session_ended() {
     return simple(Kind::LiveSessionEnded);
+}
+
+CompanionEvent CompanionEvent::voice_disabled() {
+    return simple(Kind::VoiceDisabled);
 }
 
 // --- BehaviourCore ------------------------------------------------------------
@@ -594,14 +612,7 @@ void BehaviourCore::handle_reply_completed(std::vector<Effect>& effects, const s
             // queue a trace so the NEXT successful send tells the
             // agent this message was never answered (it was restored
             // to the user's editor instead).
-            Effect trace;
-            trace.kind = EffectKind::QueueContextTrace;
-            trace.text =
-                "System note: an earlier message failed to reach you "
-                "(gateway/bridge failure) and was handed back to the user "
-                "to resend or edit. It was never answered — don't treat "
-                "the topic as already discussed.";
-            effects.push_back(std::move(trace));
+            effects.push_back(make_h4_failure_trace());
             if (voice_active_ && !quiet_active_) {
                 // Mirror the empty-completion voice path: re-arm listening.
                 state_ = CompanionState::Listening;
@@ -908,6 +919,21 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
             if (state_ == CompanionState::Dormant) {
                 state_ = CompanionState::IdleHidden;
                 effects.push_back(std::move(status));
+                // N-14: fail-route a retained token NOW. If the
+                // bridge's synthetic failure lands after this
+                // transition it would be dropped in IdleHidden and
+                // the prompt silently lost (fast-flap ordering).
+                if (!outstanding_normal_token_.empty()) {
+                    outstanding_normal_token_.clear();
+                    outstanding_from_voice_ = false;
+                    Effect failure;
+                    failure.kind = EffectKind::ReplyFailed;
+                    failure.text = "gateway recovered before the turn settled";
+                    failure.user_text = last_sent_text_;
+                    last_sent_text_.clear();
+                    effects.push_back(std::move(failure));
+                    effects.push_back(make_h4_failure_trace());
+                }
                 flush_queued_cards(effects);
             }
             return effects;
@@ -1240,6 +1266,26 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
         return effects;
     }
 
+    if (event.kind == CompanionEvent::Kind::VoiceDisabled) {
+        // NM-10: voice switched off mid-exchange (settings/configure).
+        // Exit voice coherently (TTS + listening + live stops via
+        // exit_voice) and land IdleVisible when an exchange was
+        // active — the surface stays open (e.g. Settings), unlike
+        // ProactivityPaused which hides. Outstanding turn cancels.
+        if (!voice_active_ && !live_active_) {
+            return effects;
+        }
+        emit_outstanding_cancels(effects, true);
+        const bool was_exchanging = state_ == CompanionState::Listening ||
+                                    state_ == CompanionState::Thinking ||
+                                    state_ == CompanionState::Speaking;
+        exit_voice(effects, true);
+        if (was_exchanging) {
+            state_ = CompanionState::IdleVisible;
+        }
+        return effects;
+    }
+
     if (event.kind == CompanionEvent::Kind::LiveSessionEnded) {
         // Spontaneous end (quota/drop/rotation failure) resync: the widget
         // already tore its surface down; just clear flags so core and
@@ -1321,6 +1367,9 @@ std::vector<Effect> BehaviourCore::handle(const CompanionEvent& event) {
                     failure.text = event.text;
                     failure.user_text = sent_text;
                     effects.push_back(std::move(failure));
+                    // N-07: H4 continuity trace on this arm too (the
+                    // mid-turn gateway-loss path it was written for).
+                    effects.push_back(make_h4_failure_trace());
                 }
             }
             break;

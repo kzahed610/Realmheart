@@ -767,6 +767,61 @@ class DeciderTests(unittest.TestCase):
             audit = (root / "logs" / "audit.jsonl").read_text()
             self.assertIn("corrupt_state", audit)
 
+    def test_circuit_corrupt_audits_once_and_never_heals_n08(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            circuit_path = root / "state" / "tier-circuit.json"
+            circuit_path.write_text("{not json", encoding="utf-8")
+            fn, calls = fake_transport(
+                [(200, "VERDICT: INBOX\nREASON: r\nCONFIDENCE: 0.9")])
+            for title in ("Corrupt one", "Corrupt two"):
+                r = gate.process({"route": "manual-test", "title": title, "body": ""},
+                                 root, now=lambda: 1_700_000_000, transport=fn,
+                                 sleep_fn=lambda s: None, env_file=env)
+                self.assertEqual(r.get("decider_error"), "circuit_corrupt")
+            self.assertEqual(calls, [])
+            audit = (root / "logs" / "audit.jsonl").read_text()
+            self.assertEqual(audit.count('"event": "corrupt_state"'), 1)
+            # record_failure must preserve corrupt bytes, never heal-reset
+            self.assertFalse(
+                gate._circuit_record_failure(root, 1_700_000_000, 5, 24, "boom"))
+            self.assertEqual(circuit_path.read_text(encoding="utf-8"), "{not json")
+
+    def test_free_model_cache_per_model_expiry_n02(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(parents=True, exist_ok=True)
+            ttl = gate.FREE_MODEL_CACHE_SECONDS
+            (root / "state" / "model-free-cache.json").write_text(json.dumps({
+                "verified_at": 1_700_000_000 - ttl - 10,
+                "models": {
+                    "old/model:free": True,   # legacy bool, stale global ts
+                    "dead/model:free": True,  # legacy bool, stale -> pruned
+                    "new/model:free": {"free": True,
+                                       "verified_at": 1_700_000_000},
+                }}), encoding="utf-8")
+            fetches: list = []
+
+            def fetcher():
+                fetches.append(1)
+                return [{"id": m, "pricing": {"prompt": "0", "completion": "0"}}
+                        for m in ("old/model:free", "new/model:free",
+                                  "dead/model:free")]
+
+            now = lambda: 1_700_000_100
+            # stale legacy entry re-verifies via fetch
+            self.assertTrue(gate._verify_free_model("old/model:free", root, now, fetcher))
+            self.assertEqual(len(fetches), 1)
+            # fresh per-model entry stays cached (no second fetch)
+            self.assertTrue(gate._verify_free_model("new/model:free", root, now, fetcher))
+            self.assertEqual(len(fetches), 1)
+            saved = json.loads(
+                (root / "state" / "model-free-cache.json").read_text(encoding="utf-8"))
+            self.assertNotIn("dead/model:free", saved["models"])  # pruned
+            self.assertIsInstance(saved["models"]["old/model:free"], dict)
+
     def test_budget_cap_blocks_tier(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

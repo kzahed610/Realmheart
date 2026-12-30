@@ -108,6 +108,56 @@ class HeartbeatTests(unittest.TestCase):
             # file consumed
             self.assertFalse((root / "state" / "heartbeat-reschedule.json").exists())
 
+    def test_reschedule_without_ts_accepted_via_mtime_n01(self) -> None:
+        # Template-conforming file (interval only, no ts): freshness
+        # falls back to file mtime (>= last_fired), so it must pend.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            def opener(req, timeout=None):
+                return FakeResp()
+            r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+            (root / "state" / "heartbeat-reschedule.json").write_text(
+                json.dumps({"interval_s": 300}), encoding="utf-8")
+            r = hb.run_check(root, now=lambda: T0 + 2100, env_file=env, opener=opener)
+            self.assertEqual(r.get("reschedule_consumed"), 300)
+
+    def test_quiet_suppresses_wake_n03(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            posts: list = []
+            def opener(req, timeout=None):
+                posts.append(req)
+                return FakeResp()
+            (root / "state" / "context.json").write_text(
+                json.dumps({"quiet": {"active": True}}), encoding="utf-8")
+            (root / "state" / "heartbeat-reschedule.json").write_text(
+                json.dumps({"interval_s": 300}), encoding="utf-8")
+            r = hb.run_check(root, force=True, now=lambda: T0 + 9999,
+                             env_file=env, opener=opener)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "quiet"))
+            self.assertEqual(posts, [])
+            # reschedule not consumed while quiet
+            self.assertTrue((root / "state" / "heartbeat-reschedule.json").exists())
+
+    def test_invalid_utf8_logs_tolerated_n05(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            self._stamp(root, T0)
+            (root / "state" / "observations.jsonl").write_bytes(
+                b"\xff\xfe not utf8\n" + json.dumps(
+                    {"ts": T0 + 100, "focused_class": "kitty"}).encode())
+            (root / "state" / "rate-limit-notes.jsonl").write_bytes(b"\xffbad\n")
+            def opener(req, timeout=None):
+                return FakeResp()
+            r = hb.run_check(root, now=lambda: T0 + 1800, env_file=env, opener=opener)
+            self.assertEqual(r["action"], "fired")
+
     def test_pause_and_budget_cap(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

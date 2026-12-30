@@ -67,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     summary = run_replay(args.root)
     print(json.dumps(summary, ensure_ascii=False))
+    # N-06: --to-reports is a write; refuse it while paused
+    # (reports.append_report guards too — this keeps intent loud).
+    if args.to_reports and (args.root / "pause").exists():
+        print("paused: not appending to reports", file=sys.stderr)
+        return 0
     if args.to_reports:
         reports_mod.append_report(
             args.root, "simulate",

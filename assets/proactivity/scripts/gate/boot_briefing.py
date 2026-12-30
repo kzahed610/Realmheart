@@ -202,12 +202,15 @@ def envelope_card_text(env: dict) -> str:
             + "; ".join(env["pending_titles"][:3])
         )
     # L-25: pending consults + open loops (§10 envelope lines).
+    # N-11: BOTH lines emit (the old elif suppressed open loops
+    # whenever any consult existed — the card hid envelope lines
+    # the wake JSON carried).
     if env.get("consult_count"):
         parts.append(
             f"{env['consult_count']} consult agenda(s) waiting: "
             + "; ".join(env.get("consult_titles", [])[:3])
         )
-    elif env.get("open_loop_count"):
+    if env.get("open_loop_count"):
         parts.append(
             f"{env['open_loop_count']} open loop(s): "
             + "; ".join(env.get("open_loop_titles", [])[:3])
@@ -229,7 +232,9 @@ def envelope_card_text(env: dict) -> str:
     if env.get("last_workspace") is not None:
         parts.append(f"last session on workspace {env['last_workspace']}"
                     + (f" ({env['last_focused_class']})" if env.get("last_focused_class") else ""))
-    body = " · ".join(parts[:4]) if parts else "all clear, nothing pending"
+    # N-11: cap raised 4 -> 8 (the full part set) so yesterday's
+    # line can no longer fall off behind rate/verdict/workspace.
+    body = " · ".join(parts[:8]) if parts else "all clear, nothing pending"
     # L-25/§12: provenance footer on the card itself.
     prov = env.get("provenance") or {}
     footer = ""

@@ -50,10 +50,14 @@ def _err(exc: BaseException) -> str:
 
 def _is_finite_number(value) -> bool:
     """L-13: bool is an int subclass — reject it explicitly, along
-    with inf/nan. Used for model-supplied numeric arguments."""
-    return (isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value)))
+    with inf/nan. Used for model-supplied numeric arguments.
+    N-06: float(huge_int) raises OverflowError — never raise."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _sock_path() -> str:
@@ -498,24 +502,30 @@ def _parse_due_ts(args: dict) -> int | None:
     # inf/nan and out-of-range timestamps raise OverflowError/OSError
     # from int()/timestamp() — all turn into a clean None ("needs due").
     raw = args.get("due_ts")
+    ts: int | None = None
     if isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
         try:
             if isinstance(raw, float) and not math.isfinite(raw):
                 return None
-            return int(raw)
+            ts = int(raw)
         except (OverflowError, ValueError, OSError):
             return None
-    iso = args.get("due")
-    if isinstance(iso, str) and iso.strip():
-        try:
-            from datetime import datetime as _dt
+    else:
+        iso = args.get("due")
+        if isinstance(iso, str) and iso.strip():
+            try:
+                from datetime import datetime as _dt
 
-            return int(_dt.fromisoformat(iso.strip()).timestamp())
-        except (ValueError, OverflowError, OSError):
-            return None
-    return None
+                ts = int(_dt.fromisoformat(iso.strip()).timestamp())
+            except (ValueError, OverflowError, OSError):
+                return None
+    # N-06: bound to a sane epoch range (2000..2100) — absurd epochs
+    # (10**400) must never persist into the store.
+    if ts is None or not (946684800 <= ts <= 4102444800):
+        return None
+    return ts
 
 
 def _reminder_add(args: dict, **_) -> str:
@@ -532,14 +542,19 @@ def _reminder_add(args: dict, **_) -> str:
     if comp_type in ("app_focused", "file_mtime", "process"):
         completion = {"type": comp_type,
                       "value": str(args.get("completion_value", ""))[:200]}
-    try:
-        pre_minutes = max(0, int(args.get("pre_minutes", 0)))
-    except (TypeError, ValueError):
-        pre_minutes = 0
-    try:
-        check_after = max(1, int(args.get("check_after_minutes", 15)))
-    except (TypeError, ValueError):
-        check_after = 15
+    # N-06: int(inf)/int(huge) raise OverflowError (not caught by the
+    # old TypeError/ValueError guards) — validate finite + clamp.
+    def _minutes_arg(name: str, default: int, lo: int, hi: int) -> int:
+        raw = args.get(name, default)
+        if not _is_finite_number(raw):
+            return default
+        try:
+            return max(lo, min(hi, int(raw)))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    pre_minutes = _minutes_arg("pre_minutes", 0, 0, 10080)
+    check_after = _minutes_arg("check_after_minutes", 15, 1, 10080)
     import time as _time
 
     rid = "rem-" + secrets.token_hex(4)

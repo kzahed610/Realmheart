@@ -243,14 +243,26 @@ std::string format_windows_summary(const HyprlandSessionSnapshot& snapshot) {
     if (!snapshot.available || snapshot.windows.empty()) {
         return {};
     }
-    const auto clean = [](std::string text, std::size_t cap) {
+    // N-17: truncate on a UTF-8 codepoint boundary (byte resize can
+    // split a multi-byte sequence mid-character).
+    const auto truncate_utf8 = [](std::string& text, std::size_t cap) {
+        if (text.size() <= cap) {
+            return;
+        }
+        text.resize(cap);
+        while (!text.empty() &&
+               (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80) {
+            text.pop_back();
+        }
+    };
+    const auto clean = [&](std::string text, std::size_t cap) {
         for (char& c : text) {
             if (c == '\n' || c == '\r') {
                 c = ' ';
             }
         }
         if (text.size() > cap) {
-            text.resize(cap);
+            truncate_utf8(text, cap);
             text += "~";
         }
         return text;
@@ -307,9 +319,7 @@ std::string format_windows_summary(const HyprlandSessionSnapshot& snapshot) {
     if (shown < snapshot.windows.size()) {
         out += "; (+" + std::to_string(snapshot.windows.size() - shown) + " more)";
     }
-    if (out.size() > kMaxChars) {
-        out.resize(kMaxChars);
-    }
+    truncate_utf8(out, kMaxChars);
     return out;
 }
 

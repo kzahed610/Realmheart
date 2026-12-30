@@ -142,6 +142,11 @@ private:
         long long transcript_generation = 0;
     };
 
+    struct MarshaledText {
+        CompanionController* self = nullptr;
+        std::string text;
+    };
+
     struct TimeoutPayload {
         CompanionController* self = nullptr;
         services::companion::TimeoutKind kind = services::companion::TimeoutKind::SilenceAfterWake;
@@ -286,6 +291,9 @@ private:
     // L-22: generation-guarded transcript clear for a fresh successor
     // session (rows == nullptr in the seeded-marshal idle).
     void marshal_transcript_clear();
+    // N-12: worker-thread status text -> main-thread subtitle.
+    void marshal_subtitle(std::string text);
+    static gboolean on_marshaled_subtitle(gpointer data);
     void flush_inflight_reply();
     void update_input_region(int width, int height);
     void append_transcript(const std::string& text, bool from_user);
@@ -636,6 +644,7 @@ private:
     void start_quiet_producer();
     void stop_quiet_producer();
     void refresh_quiet_state();
+    void apply_quiet_snapshot(std::optional<services::HyprlandSessionSnapshot> snapshot);
     void schedule_quiet_refresh();
     void load_quiet_config();
     struct QuietWatchState {
@@ -646,19 +655,37 @@ private:
         std::string session_path;
         guint poll_source = 0;
         bool stopped = false;
+        int poll_failures = 0;    // NM-2: LockedHint retry backoff
+        int session_failures = 0; // NM-2: GetSessionByPID retry backoff
+        int bus_failures = 0;     // NM-2: session-bus retry backoff
     };
     struct QuietWatchHolder {
         std::shared_ptr<QuietWatchState> state;
     };
+    struct QuietSnapshotHolder {
+        std::shared_ptr<QuietWatchState> state;
+        std::optional<services::HyprlandSessionSnapshot> snapshot;
+    };
     static void quiet_poll_locked(const std::shared_ptr<QuietWatchState>& state);
+    static void quiet_fetch_bus(const std::shared_ptr<QuietWatchState>& state);
+    static void quiet_fetch_session_path(const std::shared_ptr<QuietWatchState>& state);
+    // kind: 0 = LockedHint poll, 1 = session-path fetch, 2 = bus fetch
+    static void schedule_quiet_timer(const std::shared_ptr<QuietWatchState>& state,
+                                     guint delay_ms, int kind);
     static void on_quiet_bus(GObject* source, GAsyncResult* result, gpointer data);
     static void on_quiet_session_path(GObject* source, GAsyncResult* result, gpointer data);
     static void on_quiet_locked(GObject* source, GAsyncResult* result, gpointer data);
     static gboolean on_quiet_refresh_timeout(gpointer data);
+    static gboolean on_quiet_snapshot_idle(gpointer data);
     static gboolean on_quiet_idle(gpointer data);
     std::shared_ptr<QuietWatchState> quiet_watch_;
     std::unique_ptr<services::HyprlandEventMonitor> quiet_monitor_;
     guint quiet_refresh_source_ = 0;
+    gint64 quiet_refresh_first_us_ = 0; // NM-3: debounce max-wait anchor
+    bool quiet_read_inflight_ = false;  // NM-3: worker snapshot in flight
+    bool quiet_read_pending_ = false;   // NM-3: re-kick after apply
+    bool was_proactivity_paused_ = false; // N-13: unpause-transition flush
+    std::filesystem::file_time_type quiet_config_mtime_{}; // N-20 reload check
     bool quiet_locked_ = false;
     bool quiet_fired_active_ = false;
     services::companion::QuietReason quiet_fired_reason_ =
@@ -670,6 +697,7 @@ private:
     // producer's refresh; consumed per-send for window context).
     std::optional<services::HyprlandSessionSnapshot> hypr_snapshot_cache_;
     gint64 hypr_snapshot_at_ms_ = 0;
+    std::string last_h12_summary_; // N-10: H12 rides only on desktop change
     services::companion::VoiceConfig voice_config_;
     bool voice_config_loaded_ = false;
     bool voice_config_present_ = false; // H-04: voice.json existed at first load
@@ -680,6 +708,7 @@ private:
     std::string voice_config_load_error_;
     services::companion::VoiceConfig& voice_config();
     void start_voice_spotting();
+    void maybe_rewire_spotter_after_exchange(); // M-20 deferred rewire
     // Custom spoken commands (Settings → Custom voice commands):
     // user phrase → shell command, persisted separately from the
     // internal reflexes (which always take precedence).
@@ -788,12 +817,17 @@ private:
     std::size_t tts_play_index_ = 0;
     bool tts_started_ = false; // M-13: startup buffer satisfied for this session
     std::uint64_t tts_underruns_ = 0; // M-13: mid-playback synth stalls (§7.4 defect class)
+    bool tts_underrun_active_ = false; // M-13: one count per stall episode
+    gint64 tts_session_start_us_ = 0;  // M-13: startup-margin measurement
+    long long tts_startup_margin_ms_ = -1; // M-13: synth start -> first audio
+    std::string last_spoken_text_; // M-17: content-based echo-tail guard
     gint64 playback_ended_ms_ = 0; // M-17: echo guard window anchor
     bool tts_playing_ = false;
     bool tts_canned_ = false;
     std::uint64_t tts_generation_ = 0;
     enum class VoicePhase { Idle, Spotting, Listening, Thinking, Speaking };
     VoicePhase voice_phase_ = VoicePhase::Idle;
+    bool pending_spotter_rewire_ = false; // M-20: deferred until exchange ends
     // Live-mode epoch (Phase 3b): widget mirror of the core's live_active_.
     // While set, capture frames route to the live controller instead of
     // the STT segmentation pipeline, and strip captions come from Gemini

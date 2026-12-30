@@ -18,6 +18,18 @@ consult. Provenance is mandatory: empty/malformed source or route is
 refused outright (no provenance, no agenda item).
 Rejection is by content hash (same formula as gate_route.py
 content_hash — keep in sync). Nothing here schedules or sends.
+
+Pause (N-06): programmatic writes (add/set_status) refuse while
+the pause sentinel exists. Explicit never-again rejects
+(reject/reject-by-id — user taps) still land while paused: they
+are user refusals whose §7 durability beats pause silence; the
+§21B preference promotion stays pause-refused via
+preferences.append_preference (documented asymmetry).
+
+Provenance (N-12 residual, accepted): the CLI --source/--route
+defaults ("manual") satisfy the format inventory by construction
+for explicit CLI invocations. The check is format-only, not an
+identity verification — recorded here as an accepted residual.
 """
 
 from __future__ import annotations
@@ -162,6 +174,8 @@ def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
                      proposal_permissions: str = "") -> dict:
     # M-27: provenance is mandatory — no provenance, no agenda item.
     digest = content_hash(route, title, body)
+    if (root / "pause").exists():
+        return {"created": False, "reason": "paused", "id": digest[:12]}
     if not _source_inventoried(source) or not route.strip():
         return {"created": False, "reason": "provenance_required",
                 "id": digest[:12]}
@@ -178,6 +192,16 @@ def _add_item_locked(root: Path, title: str, body: str, route: str, source: str,
                 "id": digest[:12]}
     if any(isinstance(e, dict) and e.get("hash") == digest for e in rejected):
         return {"created": False, "reason": "rejected", "id": digest[:12]}
+    # M-26 (§21A): at most 3 open long-horizon seeds (mechanically
+    # enforced here; the wake template instructs the same cap).
+    if horizon.strip().lower() == "long":
+        long_open = sum(
+            1 for it in items
+            if isinstance(it, dict) and it.get("status") == "open"
+            and str(it.get("horizon", "")).strip().lower() == "long")
+        if long_open >= 3:
+            return {"created": False, "reason": "horizon_long_cap",
+                    "id": digest[:12]}
     final_safety, demoted = _demote(title, body, safety, source)
     item = {
         "id": digest[:12], "hash": digest, "ts": int(now()),
@@ -212,6 +236,8 @@ def set_status(root: Path, id_prefix: str, status: str) -> dict:
 
 
 def _set_status_locked(root: Path, id_prefix: str, status: str) -> dict:
+    if (root / "pause").exists():
+        return {"updated": None, "reason": "paused"}
     path = root / "state" / "agenda.json"
     items = _read_array(path)
     for it in items:

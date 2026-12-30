@@ -99,7 +99,14 @@ class HypothesisTests(unittest.TestCase):
             {"hour_histogram": ["x", None, True], "totals": {}},
             {"entries": [{"label": "Gym", "window_text": "07:00"}]},
             "2026-01-01")
-        self.assertIn("last verified 2026-01-01", text)
+        # N-09: no recorded date renders honestly — the generation
+        # date must NOT masquerade as a verification date.
+        self.assertIn("(user-stated, unverified date)", text)
+        self.assertNotIn("last verified 2026-01-01", text)
+        # Non-list histogram scalars must not crash either (N-09).
+        text = hypo_mod.build_hypothesis(
+            {"hour_histogram": 5}, {"entries": []}, "2026-01-01")
+        self.assertIn("hypothesis unavailable", text)
 
     def test_pause_refuses_sweep_main_h09(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

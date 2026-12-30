@@ -66,10 +66,19 @@ def remove_empty_proactivity_dirs(root: Path, removed_paths: list[str]) -> list[
             continue
         parent = path.parent
         while True:
-            candidates.add(parent)
             if parent == root:
+                candidates.add(parent)
+                break
+            try:
+                parent.relative_to(root)
+            except ValueError:
+                break  # climbed above root (path == root case)
+            candidates.add(parent)
+            if parent.parent == parent:
                 break
             parent = parent.parent
+        if path == root:
+            candidates.add(root)
     removed_dirs: list[str] = []
     for directory in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
         if directory.is_symlink():

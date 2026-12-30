@@ -87,6 +87,27 @@ class PruneTests(unittest.TestCase):
             self.assertNotIn("garbage-line", kept)
             self.assertIn(str(fresh), kept)
 
+    def test_unparseable_grace_is_per_line_n10(self) -> None:
+        # A line first seen on the pass where an older line drops
+        # must keep its own grace (per-file counting dropped it).
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "logs").mkdir(parents=True)
+            fresh = NOW - 3600
+            audit = root / "logs" / "audit.jsonl"
+            audit.write_text(
+                json.dumps({"ts": fresh}) + "\nold-garbage\n", encoding="utf-8")
+            for _ in range(2):
+                prune_mod.prune(root, retention_days=30, now=lambda: NOW)
+            audit.write_text(
+                json.dumps({"ts": fresh}) + "\nold-garbage\nnew-garbage\n",
+                encoding="utf-8")
+            result = prune_mod.prune(root, retention_days=30, now=lambda: NOW)
+            self.assertEqual(result["dropped_unparseable"], 1)  # old only
+            kept = audit.read_text()
+            self.assertNotIn("old-garbage", kept)
+            self.assertIn("new-garbage", kept)
+
     def test_invalid_utf8_does_not_crash_l16(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

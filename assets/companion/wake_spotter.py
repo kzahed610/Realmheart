@@ -103,7 +103,16 @@ def window_rms(samples: array.array) -> float:
 
 
 def energy_gate_open(samples: array.array, floor: float = ENERGY_RMS_FLOOR) -> bool:
-    return window_rms(samples) >= floor
+    # M-14: sub-window gate — a quiet onset inside a mostly-silent
+    # 2.5s window dilutes below the whole-window RMS floor and was
+    # skipped; any 0.25s sub-window at/above the floor opens.
+    if not samples:
+        return False
+    step = max(1, SAMPLE_RATE // 4)
+    for start in range(0, len(samples), step):
+        if window_rms(samples[start:start + step]) >= floor:
+            return True
+    return False
 
 
 # Feed-starvation backlog drop (phantom-wake fix): while a voice
@@ -184,7 +193,10 @@ def wait_ready(server: subprocess.Popen, port: int, deadline_s: float = 60.0) ->
             return False
         try:
             transcribe(port, array.array("h", [0] * 1600))
-            return True
+            # H-07 residual: a foreign process that grabbed the port
+            # between pick and bind would answer here while OUR server
+            # exited on bind failure — re-verify ours is still alive.
+            return server.poll() is None
         except Exception:
             time.sleep(0.4)
     return False

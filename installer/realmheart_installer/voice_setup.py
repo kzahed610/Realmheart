@@ -4,8 +4,11 @@ Local engines are recommended and auto-installed by driving the
 realmheart binary's `--voice-setup` mode (single owner of download
 pins and config rewiring; TTS is Pocket TTS English 18.2M).
 Cloud engines are user-configured:
-endpoint + model + API key typed by the user, probed once before
-anything is written. Wake word is ALWAYS local/offline (it pulls
+endpoint + model + API key typed by the user, probed once first;
+on a successful probe the key is then written to the companion
+.env (0600, env-var name only recorded in voice.json — the key
+value itself is never embedded in repo/binary artifacts). Wake
+word is ALWAYS local/offline (it pulls
 the Parakeet server stack). Any failure is recorded to
 ``state/voice-setup-request-<engine>.json`` for Hermes to fix in
 session — the installer never attempts repairs itself and never

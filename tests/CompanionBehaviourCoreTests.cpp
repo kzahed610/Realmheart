@@ -179,6 +179,28 @@ void test_enable_gateway_lifecycle() {
         require(has(resync, EffectKind::HideWidget),
                 "post-flap close in IdleHidden resyncs surface");
     }
+
+    // N-14 fast flap: gateway returns BEFORE the bridge's synthetic
+    // failure lands — the retained token must fail-route at the
+    // return transition (prompt restored), and the late synthetic
+    // completion must not double-fail.
+    {
+        std::string token;
+        BehaviourCore flap = thinking_core(&token);
+        flap.handle(CompanionEvent::gateway_reachability(false));
+        const auto back = flap.handle(CompanionEvent::gateway_reachability(true));
+        require_state(flap, CompanionState::IdleHidden, "fast flap return lands idle-hidden");
+        const Effect* failure = find_kind(back, EffectKind::ReplyFailed);
+        require(failure != nullptr, "fast flap fail-routes retained token at return");
+        require(failure != nullptr && failure->user_text == "hello there",
+                "fast flap ReplyFailed carries the sent prompt");
+        require(has(back, EffectKind::QueueContextTrace),
+                "fast flap queues the H4 continuity trace");
+        const auto late = flap.handle(CompanionEvent::reply_completed(
+            "gateway unreachable", token, /*failed=*/true));
+        require(find_kind(late, EffectKind::ReplyFailed) == nullptr,
+                "late synthetic failure does not double-fail");
+    }
 }
 
 void test_open_close_and_text_turn() {
@@ -1591,6 +1613,30 @@ void test_annotation_batch_and_generation() {
     }
 }
 
+void test_voice_disabled_exits_voice() {
+    // NM-10: disabling voice mid-exchange stops TTS + listening and
+    // lands IdleVisible (surface stays open — e.g. Settings).
+    BehaviourCore core = speaking_core();
+    const auto effects = core.handle(CompanionEvent::voice_disabled());
+    require(has(effects, EffectKind::StopTts), "disable stops TTS");
+    require(has(effects, EffectKind::StopListening), "disable stops listening");
+    require_state(core, CompanionState::IdleVisible, "disable lands idle-visible");
+    require(!core.voice_active(), "disable clears voice");
+
+    // Live epoch: disable also stops the epoch.
+    BehaviourCore live = landed();
+    live.handle(CompanionEvent::live_session_started());
+    const auto live_effects = live.handle(CompanionEvent::voice_disabled());
+    require(has(live_effects, EffectKind::StopLiveSession),
+            "disable stops the live session");
+    require(!live.live_active(), "disable clears live");
+
+    // Idle: no-op, no spurious effects.
+    BehaviourCore idle = landed();
+    const auto idle_effects = idle.handle(CompanionEvent::voice_disabled());
+    require(idle_effects.empty(), "disable while idle is a no-op");
+}
+
 } // namespace
 
 int main() {
@@ -1630,6 +1676,7 @@ int main() {
     test_new_session_from_speaking_and_renewal_gating();
     test_compaction_renewal_rearm_and_clamp();
     test_disable_cancels_outstanding_turns();
+    test_voice_disabled_exits_voice();
     test_quiet_gates_surfacing_paths();
     test_interim_after_hold_no_rearm();
     test_empty_token_annotation_flushes();
