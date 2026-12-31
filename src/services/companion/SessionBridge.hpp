@@ -64,6 +64,8 @@ struct BridgeEvent {
         UsageTick,
         ToolStarted,
         ToolCompleted,
+        ApprovalRequested, // Hermes gateway control event (any session)
+        ApprovalSettled,
     };
 
     Kind kind = Kind::ReplyDelta;
@@ -82,6 +84,21 @@ struct BridgeEvent {
     long long seq = -1;
     long long final_row_id = 0;
     long long user_row_id = 0; // persisted_turn.user_row_id (exact rewind target)
+    // Approval control events (approval.request / approval.settled):
+    // prompt payload from PendingControls.register — generation-bound,
+    // answered via approval.respond. session_id above is the owning
+    // Hermes session (may differ from this bridge's bound session).
+    std::string prompt_id;
+    long long execution_generation = 0;
+    std::string command;
+    std::string description;
+    std::string approval_kind;
+    std::string why;
+    std::vector<std::string> choices; // once/session/always/deny subset
+    std::vector<long long> job_indexes;
+    std::vector<std::string> job_summaries; // "name — summary" per job
+    double timeout_s = 0.0;
+    double deadline_at = 0.0; // unix seconds when present
 };
 
 // SessionBridge: persistent canonical-gateway WS client for the one pinned
@@ -167,6 +184,12 @@ public:
                                 const std::string& surface = "",
                                 const std::string& voice_context = "");
     bool cancel_prompt(const std::string& admission_id, std::string& error);
+    // Answer a Hermes approval prompt (approval.respond RPC). `choice`
+    // must be one of the prompt's choices; `include` (batched schedule
+    // cards) lists the 1-based job indexes kept on an allow.
+    bool respond_approval(const std::string& session_id, const std::string& prompt_id,
+                          long long execution_generation, const std::string& choice,
+                          const std::vector<long long>& include, std::string& error);
     std::pair<std::string, std::string> attach_image_bytes(const std::string& base64_data,
                                                            const std::string& ext, std::string& error);
     std::optional<long long> session_compression_count(std::string& error);

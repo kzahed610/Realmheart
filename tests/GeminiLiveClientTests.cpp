@@ -445,6 +445,12 @@ void test_mint_with_fake_poster() {
     require(token.has_value() && *token == "auth_tokens/test-token-1", "mint returns token name");
     require(captured_url == "https://generativelanguage.googleapis.com/v1beta/auth_tokens",
             "mint posts to auth_tokens");
+    // Custom endpoint root (installer-set): token URL derives from it.
+    config.endpoint_root = "https://proxy.example.test:8443/base/";
+    const auto token2 = mint_gemini_live_token(config, "SECRETKEY123", poster, error);
+    require(token2.has_value(), "mint with custom endpoint returns token");
+    require(captured_url == "https://proxy.example.test:8443/base/v1beta/auth_tokens",
+            "mint posts to custom endpoint root");
     bool key_header = false;
     for (const auto& [name, value] : captured_headers) {
         if (name == "x-goog-api-key" && value == "SECRETKEY123") {

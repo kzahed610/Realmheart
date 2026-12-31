@@ -274,6 +274,11 @@ public:
     void release_completions() { released_.store(true); }
     // Foreign final: a turn completed on this session without any
     // prompt.submit through this bridge (manual Desktop turn).
+    void queue_approval_request(const std::string& prompt_id, long long generation,
+                                const std::string& command) {
+        std::lock_guard<std::mutex> lock(foreign_mutex_);
+        approval_queue_.push_back(ApprovalRequest{prompt_id, generation, command});
+    }
     void queue_foreign_complete(const std::string& text, const std::string& admission,
                                 long long final_row_id) {
         std::lock_guard<std::mutex> lock(foreign_mutex_);
@@ -334,6 +339,29 @@ private:
                                           {"status", JsonValue("complete")},
                                           {"admission_id", JsonValue(foreign.admission)},
                                           {"persisted_turn", JsonValue(std::move(persisted))}}));
+                }
+            }
+            {
+                std::deque<ApprovalRequest> pending_approvals;
+                {
+                    std::lock_guard<std::mutex> lock(foreign_mutex_);
+                    pending_approvals.swap(approval_queue_);
+                }
+                for (const auto& ap : pending_approvals) {
+                    if (ap.prompt_id == "settled") {
+                        send_event("approval.settled",
+                                   object_of({{"prompt_id", JsonValue(ap.command)},
+                                              {"execution_generation", JsonValue(ap.generation)}}));
+                    } else {
+                        send_event("approval.request",
+                                   object_of({{"kind", JsonValue("approval")},
+                                              {"prompt_id", JsonValue(ap.prompt_id)},
+                                              {"execution_generation", JsonValue(ap.generation)},
+                                              {"command", JsonValue(ap.command)},
+                                              {"description", JsonValue("dangerous")},
+                                              {"choices", JsonValue(JsonValue::Array{
+                                                   JsonValue("once"), JsonValue("deny")})}}));
+                    }
                 }
             }
             // Release check at loop TOP: the poll-timeout continue below
@@ -428,6 +456,12 @@ private:
     };
     std::mutex foreign_mutex_;
     std::deque<ForeignComplete> foreign_queue_;
+    struct ApprovalRequest {
+        std::string prompt_id;
+        long long generation = 0;
+        std::string command;
+    };
+    std::deque<ApprovalRequest> approval_queue_;
     bool completion_pending_ = false; // run-thread only
     std::string gated_admission_;     // run-thread only
 };
@@ -960,6 +994,23 @@ void test_foreign_live_finals_latest_only() {
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
     require(count_matching(LiveControllerEvent::Kind::ForeignLiveReply, "Foreign update three") == 1,
             "foreign: closed-epoch duplicate never re-surfaces");
+
+    // Approvals on the LIVE session forward to the widget popup path.
+    gateway.queue_approval_request("ap-live-1", 3, "rm -rf /tmp/live-x");
+    require(wait_until([&] {
+                return count_matching(LiveControllerEvent::Kind::ApprovalRequested, "") >= 1;
+            }),
+            "foreign: approval.request forwards as ApprovalRequested");
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        const auto it = std::find_if(events.rbegin(), events.rend(), [](const LiveControllerEvent& e) {
+            return e.kind == LiveControllerEvent::Kind::ApprovalRequested;
+        });
+        require(it != events.rend() && it->prompt_id == "ap-live-1" &&
+                    it->execution_generation == 3 &&
+                    it->command == "rm -rf /tmp/live-x" && it->choices.size() == 2,
+                "foreign: approval event carries prompt fields");
+    }
 
     controller.shutdown();
     std::filesystem::remove_all(root, ec);

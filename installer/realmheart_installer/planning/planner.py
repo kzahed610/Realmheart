@@ -79,6 +79,7 @@ class InstallationPlanner:
         sysconf: Path = DEFAULT_SYSCONF,
         pacman_adapter: PacmanAdapter | None = None,
         hermes_profile: str = "default",
+        excluded_components: frozenset[str] = frozenset(),
     ) -> None:
         self.paths = paths
         self.source_root = Path(source_root)
@@ -92,6 +93,10 @@ class InstallationPlanner:
         self.libexec = self.prefix / "libexec"
         self.pacman_adapter = pacman_adapter
         self.hermes_profile = hermes_profile
+        # Optional components the user declined (e.g. hermes-companion
+        # via --no-companion): no planned component, no artifact or
+        # config actions for them anywhere in the plan.
+        self.excluded_components = frozenset(excluded_components)
 
     def build(self) -> InstallationPlan:
         blockers: list[str] = []
@@ -402,6 +407,8 @@ class InstallationPlanner:
         # shared ~/.config/realmheart namespace is expanded into an allowlist;
         # it is never recursively replaced.
         for artifact in self.registry.artifacts.values():
+            if artifact.component_id in self.excluded_components:
+                continue
             if artifact.id in {"hypr.tree", "realmheart.config", "terminal.generated-starship"}:
                 continue
             if artifact.ownership not in {"user", "shared"} or not artifact.source:
@@ -569,6 +576,8 @@ class InstallationPlanner:
         }
         actions: list[ArtifactAction] = []
         for artifact in self.registry.artifacts.values():
+            if artifact.component_id in self.excluded_components:
+                continue
             target = self._expand_path(artifact.path)
             if artifact.type == "generated":
                 commit_class = ArtifactCommitClass.GENERATED
@@ -604,6 +613,8 @@ class InstallationPlanner:
         capabilities_by_id = {item.capability_id: item for item in self.snapshot.capabilities}
         result: list[PlannedComponent] = []
         for order, component_id in enumerate(self.registry.component_order, start=1):
+            if component_id in self.excluded_components:
+                continue
             component = self.registry.components[component_id]
             capability_ids = tuple(spec.id for spec in self.registry.component_capabilities(component_id))
             reasons: list[str] = []
@@ -762,7 +773,10 @@ class InstallationPlanner:
         return tuple(result)
 
     def _service_actions(self) -> tuple[ServiceAction, ...]:
-        service_artifacts = tuple(a for a in self.registry.artifacts.values() if a.type == "service")
+        service_artifacts = tuple(
+            a for a in self.registry.artifacts.values()
+            if a.type == "service" and a.component_id not in self.excluded_components
+        )
         if not service_artifacts:
             return ()
         actions: list[ServiceAction] = [

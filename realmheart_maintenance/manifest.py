@@ -29,7 +29,7 @@ _ALLOWED_OWNERSHIP = {"user", "system", "release", "shared"}
 _ALLOWED_HEALTH_CHECKS = {
     "artifact_exists", "artifact_executable", "file_hash_matches", "version_probe",
     "runtime_probe", "config_parse", "socket_reachable", "process_start_smoke",
-    "env_key_present", "live_store_state",
+    "env_key_present", "live_store_state", "wake_kws_state",
 }
 _ALLOWED_COST = {"cheap", "normal", "expensive"}
 _ALLOWED_SIDE_EFFECTS = {"none", "read_only", "starts_component", "other"}

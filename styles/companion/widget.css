@@ -1147,3 +1147,35 @@ entry.realmheart-companion-settings-entry:focus-within {
   min-width: 1px;
 }
 
+
+/* Hermes approvals popup (owner 2026-12-31): centered prompt for
+   gateway approval.request events answered via approval.respond. */
+.realmheart-approval-window {
+  background-color: @rh_background;
+  color: @rh_text;
+  border: 1px solid alpha(@rh_taskbar_gold, 0.45);
+  border-radius: 14px;
+  box-shadow: 0 10px 36px alpha(@rh_background, 0.55);
+}
+.realmheart-approval-title {
+  color: @rh_taskbar_gold;
+  font-weight: 800;
+  font-size: 18px;
+}
+.realmheart-approval-desc {
+  color: @rh_text;
+  font-size: 13.5px;
+}
+.realmheart-approval-command {
+  background-color: alpha(@rh_surface_variant, 0.85);
+  color: @rh_text;
+  font-family: monospace;
+  font-size: 12.5px;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.realmheart-approval-why {
+  color: @rh_text_muted;
+  font-size: 12px;
+  font-style: italic;
+}

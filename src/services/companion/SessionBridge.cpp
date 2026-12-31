@@ -809,6 +809,57 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
         saw_ready_ = true;
         return;
     }
+    // Approval control events are viewer-global (any session's prompt
+    // may be answered by an attached viewer), so they bypass the
+    // bound-session filter below. Payload shape mirrors Hermes'
+    // PendingControls.register prompt projection.
+    if (type == "approval.request" || type == "approval.settled") {
+        BridgeEvent event;
+        event.kind = type == "approval.request" ? BridgeEvent::Kind::ApprovalRequested
+                                                : BridgeEvent::Kind::ApprovalSettled;
+        stamp_identity(event);
+        event.prompt_id = json_string_field(body, "prompt_id");
+        event.execution_generation = json_long_field(body, "execution_generation", 0);
+        if (event.kind == BridgeEvent::Kind::ApprovalRequested) {
+            event.command = json_string_field(body, "command");
+            event.description = json_string_field(body, "description");
+            event.approval_kind = json_string_field(body, "approval_kind");
+            event.why = json_string_field(body, "why");
+            if (const JsonValue* choices = body.find("choices");
+                choices != nullptr && choices->as_array() != nullptr) {
+                for (const JsonValue& item : *choices->as_array()) {
+                    if (item.is_string()) {
+                        event.choices.push_back(item.as_string());
+                    }
+                }
+            }
+            if (const JsonValue* jobs = body.find("jobs");
+                jobs != nullptr && jobs->as_array() != nullptr) {
+                for (const JsonValue& job : *jobs->as_array()) {
+                    if (!job.is_object()) {
+                        continue;
+                    }
+                    event.job_indexes.push_back(json_long_field(job, "index", 0));
+                    std::string summary = json_string_field(job, "name");
+                    const std::string detail = json_string_field(job, "summary");
+                    if (!detail.empty()) {
+                        summary += summary.empty() ? detail : " — " + detail;
+                    }
+                    event.job_summaries.push_back(summary);
+                }
+            }
+            if (const JsonValue* timeout = body.find("timeout_s");
+                timeout != nullptr && timeout->is_number()) {
+                event.timeout_s = timeout->as_number();
+            }
+            if (const JsonValue* deadline = body.find("deadline_at");
+                deadline != nullptr && deadline->is_number()) {
+                event.deadline_at = deadline->as_number();
+            }
+        }
+        queue_event(std::move(event));
+        return;
+    }
     // Correlate by bound session when the envelope carries one (the gateway
     // stamps session_id on session events): foreign-session events drop.
     if (const JsonValue* sid = params.is_object() ? params.find("session_id") : nullptr;
@@ -1813,6 +1864,38 @@ bool SessionBridge::cancel_prompt(const std::string& admission_id, std::string& 
         outstanding_admission_.clear();
     }
     return true;
+}
+
+bool SessionBridge::respond_approval(const std::string& session_id,
+                                     const std::string& prompt_id,
+                                     long long execution_generation,
+                                     const std::string& choice,
+                                     const std::vector<long long>& include,
+                                     std::string& error) {
+    CallGuard guard(this);
+    if (!connected()) {
+        error = "not connected";
+        return false;
+    }
+    if (session_id.empty() || prompt_id.empty() || choice.empty()) {
+        error = "approval respond needs session, prompt and choice";
+        return false;
+    }
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id));
+    params.emplace_back("prompt_id", JsonValue(prompt_id));
+    params.emplace_back("execution_generation", JsonValue(execution_generation));
+    params.emplace_back("choice", JsonValue(choice));
+    if (!include.empty()) {
+        JsonValue::Array indexes;
+        for (const long long index : include) {
+            indexes.emplace_back(index);
+        }
+        params.emplace_back("include", JsonValue(std::move(indexes)));
+    }
+    const auto result =
+        rpc_call("approval.respond", JsonValue(std::move(params)), error);
+    return result.has_value();
 }
 
 std::pair<std::string, std::string> SessionBridge::attach_image_bytes(const std::string& base64_data,

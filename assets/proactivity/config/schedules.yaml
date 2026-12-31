@@ -8,6 +8,9 @@ heartbeat:
   # (48 = one per half-hour around the clock). Code default when
   # the key is absent: 12.
   max_wakes_per_day: 48
+  # Quiet-hours windows (local time, overnight wrap allowed):
+  # heartbeat stays silent inside them without consuming reschedules.
+  # Example: ["23:00-07:00"]. Empty = disabled.
   windows: []
   # Lane B noticing thresholds (script-tier evidence lines at wakes;
   # notices enrich wakes, they never trigger one alone).

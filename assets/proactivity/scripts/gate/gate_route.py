@@ -393,7 +393,8 @@ def rejected_digest_text(root: Path) -> str:
     return f"sha={sha} count={len(entries)}: {suffix}"
 
 
-def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
+def gemini_transport(prompt: str, model: str, api_key: str,
+                     endpoint_root: str | None = None) -> tuple[int, str]:
     """One generateContent POST. Returns (status, reply_text).
     Non-200 bodies are NOT returned (may echo request material).
 
@@ -405,7 +406,8 @@ def gemini_transport(prompt: str, model: str, api_key: str) -> tuple[int, str]:
     the gate falls back to the rules verdict. Generalising the
     transport (or building the Decisions API tier-1) is future work,
     not silent drift."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    root = (endpoint_root or "https://generativelanguage.googleapis.com").rstrip("/")
+    url = f"{root}/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0, "maxOutputTokens": 200},
@@ -902,7 +904,11 @@ def consult_decider(payload: dict, root: Path, tier: dict, now,
             return {"outcome": None, "detail": f"circuit_{circuit_now}",
                     "attempts": attempts}
         attempts += 1
-        status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"), api_key)
+        if transport is gemini_transport:
+            status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"),
+                                      api_key, tier.get("endpoint") or None)
+        else:
+            status, reply = transport(prompt, tier.get("model", "gemini-3.5-flash-lite"), api_key)
         if status == 200 and reply:
             verdict, confidence = parse_verdict(reply)
             _circuit_record_success(root)
@@ -948,13 +954,45 @@ def _escalate_request(payload: dict, secret: str, ts: int):
     }
 
 
+
+
+def deliver_escalate_socket(instruction: str) -> str:
+    """Deliver an escalate packet to the PERSISTENT HOME/LIVE session
+    via the companion socket (owner direction 2026-12-31): the widget
+    routes by user setting (LIVE desk or HOME hidden queue) so the
+    investigation lives in a permanent session, not a temp scout.
+    Returns the widget result string; never raises."""
+    payload = {"tool": "escalate", "instruction": instruction}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(str(sock_path()))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            data = b""
+            while not data.endswith(b"\n") and len(data) < 65536:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        reply = json.loads(data.decode("utf-8", errors="replace"))
+        result = reply.get("result") if isinstance(reply, dict) else None
+        return result if isinstance(result, str) and result else "unreachable:bad-reply"
+    except Exception as exc:
+        return f"unreachable:{type(exc).__name__}"
+
+
 def post_escalate(payload: dict, root: Path, tier: dict, now,
                   env_file: Path | None = None, opener=None) -> str:
-    """Fire the autonomous wake (Option A: main-agent webhook route).
+    """Fire the autonomous wake into the persistent HOME/LIVE session
+    via the companion socket (owner direction 2026-12-31), falling
+    back to the main-agent webhook route when the widget is absent.
     Returns a detail string; never raises. Daily-capped."""
     secret = read_env_value(env_file or companion_env_file(), "PROACTIVITY_WEBHOOK_SECRET")
     if not secret:
-        return "escalate_error:no_secret"
+        # Socket delivery (below) needs no webhook secret; it is tried
+        # first and only the webhook fallback requires one. Defer the
+        # no_secret verdict until the socket attempt fails.
+        secret = ""
     # M-25: reserve-before-POST under flock, rolled back on failure —
     # the flock is never held across the blocking POST (the old
     # charge-on-success-under-lock stalled concurrent escalations),
@@ -973,6 +1011,13 @@ def post_escalate(payload: dict, root: Path, tier: dict, now,
         .replace("{body}", str(payload.get("body", ""))[:2000])
         .replace("{context}", str(payload.get("context", ""))[:1000])
     )
+    # Persistent-session delivery first (widget routes by setting).
+    socket_result = deliver_escalate_socket(rendered["instruction"])
+    if socket_result.startswith("delivered"):
+        return "escalated:session"
+    if not secret:
+        _counter_release(root, "escalate-budget.json", "wakes", today)
+        return "escalate_error:no_secret"
     url, body, headers = _escalate_request(rendered, secret, int(now()))
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     detail = ""

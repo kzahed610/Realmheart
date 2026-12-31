@@ -221,6 +221,23 @@ class HeartbeatTests(unittest.TestCase):
             r = hb.run_check(root, now=lambda: T0 + 2100, env_file=env, opener=opener)
             self.assertEqual(r.get("reschedule_consumed"), 300)
 
+    def test_quiet_hours_windows_suppress(self) -> None:
+        import time as _t
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._setup(root)
+            (root / "config" / "schedules.yaml").write_text(
+                "heartbeat:\n  enabled: true\n  every: 30m\n"
+                "  windows:\n    - \"23:00-07:00\"\n", encoding="utf-8")
+            night = int(_t.mktime((2023, 11, 15, 3, 0, 0, 0, 0, -1)))
+            midday = int(_t.mktime((2023, 11, 15, 12, 0, 0, 0, 0, -1)))
+            self.assertTrue(hb._quiet_hours_active(root, night))
+            self.assertFalse(hb._quiet_hours_active(root, midday))
+            self._stamp(root, night - 7200)
+            r = hb.run_check(root, force=True, now=lambda: night,
+                             env_file=env)
+            self.assertEqual((r["action"], r["reason"]), ("silent", "quiet_hours"))
+
     def test_quiet_suppresses_wake_n03(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

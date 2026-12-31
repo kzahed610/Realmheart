@@ -61,6 +61,7 @@ SUPPORTED_CHECK_TYPES = frozenset(
         "config_parse",
         "env_key_present",
         "live_store_state",
+        "wake_kws_state",
         "socket_reachable",
         "process_start_smoke",
     }
@@ -6193,6 +6194,8 @@ class HealthCheckExecutor:
             return self._env_key_present(registry, spec, args, timeout_seconds)
         if check_kind == "live_store_state":
             return self._live_store_state(registry, spec, args, timeout_seconds)
+        if check_kind == "wake_kws_state":
+            return self._wake_kws_state(registry, spec, args, timeout_seconds)
         if check_kind == "socket_reachable":
             return self._socket_reachable(args, timeout_seconds)
         if check_kind == "version_probe":
@@ -6626,6 +6629,73 @@ class HealthCheckExecutor:
             "observed",
             detail=f"live profile current; summary through epoch {summary_epoch}",
             value=value,
+        )
+
+    def _wake_kws_state(
+        self,
+        registry: ManifestRegistry,
+        spec: object,
+        args: Mapping[str, Any],
+        timeout_seconds: float,
+    ) -> _CheckPayload:
+        """Sherpa gigaspeech KWS model + venv runtime presence.
+
+        The spec artifact resolves to the model dir's tokens.txt;
+        sibling encoder/decoder/joiner files and the provisioning
+        venv (voice-models/wake/venv) are observed by path only —
+        no file contents are read and no code is executed."""
+        path, _artifact, error = _resolve_check_path(registry, spec, args)
+        if error:
+            return _payload(HealthStatus.UNKNOWN, error, detail="canonical wake KWS path could not be established")
+        if path is None:
+            return _payload(HealthStatus.UNKNOWN, "invalid_artifact_path", detail="canonical wake KWS path could not be established")
+        model_dir = Path(path).parent
+        wake_root = model_dir.parent
+
+        def exists(candidate: Path) -> bool:
+            try:
+                observation = self._observe_path(candidate, include_sha256=False,
+                                                 timeout_seconds=timeout_seconds)
+            except BaseException:
+                return False
+            return observation is not None and bool(getattr(observation, "exists", False))
+
+        encoder_int8 = "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+        encoder_float = "encoder-epoch-12-avg-2-chunk-16-left-64.onnx"
+        groups = {
+            "tokens.txt": exists(model_dir / "tokens.txt"),
+            "encoder": exists(model_dir / encoder_int8) or exists(model_dir / encoder_float),
+            "decoder": exists(model_dir / "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")
+                       or exists(model_dir / "decoder-epoch-12-avg-2-chunk-16-left-64.onnx"),
+            "joiner": exists(model_dir / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx")
+                      or exists(model_dir / "joiner-epoch-12-avg-2-chunk-16-left-64.onnx"),
+        }
+        if not any(groups.values()):
+            return _payload(
+                HealthStatus.NOT_APPLICABLE,
+                "wake_kws_absent",
+                detail="wake KWS model not installed (Parakeet window spotting only)",
+            )
+        missing = [name for name, present in groups.items() if not present]
+        if missing:
+            return _payload(
+                HealthStatus.FAIL,
+                "wake_kws_incomplete",
+                detail="wake KWS model incomplete: missing " + ", ".join(missing),
+                value={"missing": missing},
+            )
+        venv_python = exists(wake_root / "venv" / "bin" / "python")
+        sherpa_pkg = any(
+            exists(wake_root / "venv" / "lib" / f"python{ver}" / "site-packages" / "sherpa_onnx")
+            for ver in ("3.11", "3.12", "3.13", "3.14")
+        )
+        runtime = "venv sherpa runtime present" if (venv_python and sherpa_pkg) else \
+            "venv sherpa runtime missing (system sherpa_onnx or Parakeet fallback required)"
+        return _payload(
+            HealthStatus.PASS,
+            "observed",
+            detail=f"wake KWS model present; {runtime}",
+            value={"venv_present": venv_python, "sherpa_package": sherpa_pkg},
         )
 
     def _socket_reachable(self, args: Mapping[str, Any], timeout_seconds: float) -> _CheckPayload:

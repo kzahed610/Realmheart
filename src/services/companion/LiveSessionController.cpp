@@ -312,7 +312,11 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
         "[Live voice session: the user is speaking with a live voice model "
         "that relays requests to you via ask_hermes. Reply in complete plain "
         "spoken prose (no markdown, tables, lists, symbols or URLs), under "
-        "300 words; use the companion panel tool for anything visual." +
+        "300 words; use the companion panel tool for anything visual. "
+        "You are the LIVE agent and NOT speaking to the user: your "
+        "reply is read aloud (paraphrased) by a separate voice model \u2014 "
+        "just return the message for it to speak; do not address the "
+        "user yourself or use alert/card tools for this reply." +
         live_transcript_pointer(false) + workspace_segment() + "]";
     {
         const std::size_t budget =
@@ -953,7 +957,12 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
             ? ("[Live voice session: the user is speaking with a live voice "
                "model that relays requests to you via ask_hermes. The live "
                "model converses naturally and speaks your replies "
-               "paraphrased, so reply COMPLETELY in plain spoken prose \u2014 "
+               "paraphrased. You are NOT speaking to the user in this "
+               "session \u2014 write for that relay voice model: never greet "
+               "or address the user yourself, and never use alert/card "
+               "tools to notify the user of your reply (the voice model "
+               "speaks it; panels only for separate visual content). "
+               "So reply COMPLETELY in plain spoken prose \u2014 "
                "full explanation, caveats and details included, written the "
                "way a person talks. No markdown, code blocks, tables, lists, "
                "symbols, URLs or emojis (speech mangles them); spell out "
@@ -972,7 +981,11 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
                "model that relays requests to you via ask_hermes. Reply "
                "completely in plain spoken prose (no markdown, code blocks, "
                "tables, lists, symbols or URLs), under 300 words; use the "
-               "companion panel tool for anything visual." +
+               "companion panel tool for anything visual. You are not "
+               "speaking to the user: your reply is read aloud "
+               "(paraphrased) by the live voice model \u2014 just return "
+               "the answer for it to speak; do not use alert tools "
+               "for your reply." +
                live_transcript_pointer(false) + workspace_segment() + "]");
     {
         const std::size_t budget =
@@ -1227,6 +1240,26 @@ void LiveSessionController::on_gemini_event(const GeminiLiveEvent& event) {
 
 void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
     using Kind = BridgeEvent::Kind;
+    if (event.kind == Kind::ApprovalRequested || event.kind == Kind::ApprovalSettled) {
+        LiveControllerEvent out;
+        out.kind = event.kind == Kind::ApprovalRequested
+                       ? LiveControllerEvent::Kind::ApprovalRequested
+                       : LiveControllerEvent::Kind::ApprovalSettled;
+        out.prompt_id = event.prompt_id;
+        out.approval_session_id = event.session_id;
+        out.execution_generation = event.execution_generation;
+        out.command = event.command;
+        out.text = event.command;
+        out.description = event.description;
+        out.approval_kind = event.approval_kind;
+        out.why = event.why;
+        out.choices = event.choices;
+        out.job_indexes = event.job_indexes;
+        out.job_summaries = event.job_summaries;
+        out.deadline_at = event.deadline_at;
+        emit(std::move(out));
+        return;
+    }
     if (event.kind == Kind::ReplyCompleted && !active_alert_token_.empty() &&
         event.core_token == active_alert_token_) {
         observe_owned_completion(event);

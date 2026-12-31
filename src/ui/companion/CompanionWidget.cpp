@@ -835,6 +835,31 @@ CompanionController::CompanionController(GtkApplication* application, int monito
     start_quiet_producer(); // H-01: §6.3 emitters (fullscreen/game/lock/apps)
     maybe_start_live_bridge_watch(); // LIVE finals surface even while closed
     {
+        // Boot briefing trigger (improvement, owner-approved 2026-12-31):
+        // shell start ≈ first activity of the day. The script self-gates
+        // (per-day marker, pause sentinel, quiet) and delivers back over
+        // the companion socket, so this is a fire-and-forget bounded run.
+        if (const char* cfg_dir = g_get_user_config_dir(); cfg_dir != nullptr) {
+            const std::filesystem::path briefing =
+                std::filesystem::path(cfg_dir) / "realmheart" / "proactivity" /
+                "scripts" / "gate" / "boot_briefing.py";
+            std::error_code bec;
+            if (std::filesystem::is_regular_file(briefing, bec)) {
+                std::thread([script = briefing.string()]() {
+                    core::CommandOptions options;
+                    options.deadline = std::chrono::seconds(60);
+                    options.max_output_bytes = 64 * 1024;
+                    const core::CommandResult result =
+                        core::run_capture({"python3", script}, options);
+                    if (!result.succeeded()) {
+                        g_warning("companion: boot briefing run failed: %s",
+                                  result.error.c_str());
+                    }
+                }).detach();
+            }
+        }
+    }
+    {
         // Missing/stale live profile: start generating IMMEDIATELY at boot
         // (owner 2026-12-26 — never leave the user hunting for Refresh).
         // Background only; applies from the next live epoch.
@@ -900,6 +925,12 @@ CompanionController::~CompanionController() {
         live_transcript_window_ = nullptr;
         live_transcript_text_ = nullptr;
     }
+    if (approval_window_ != nullptr) {
+        gtk_window_destroy(GTK_WINDOW(approval_window_));
+        approval_window_ = nullptr;
+    }
+    approval_pending_.clear();
+    approval_showing_key_.clear();
     panel_.reset(); // destroy the panel window before widget teardown
     stop_bridge_worker(); // joins the worker; no new marshals after this
     live_player_stop(true);
@@ -5976,6 +6007,7 @@ void CompanionController::ensure_live_controller() {
     LiveControllerConfig config;
     config.gemini.model = model;
     config.gemini.voice = voice;
+    config.gemini.endpoint_root = voice_config().live_endpoint;
     // Gated VAD (owner 2026-12-26): START low (idle noise guard) +
     // END high/400ms (snappy turn ends); the widget talk-over gate
     // guards overlap during replies, replacing patient's 900ms lag.
@@ -6944,6 +6976,25 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             surface_incoming_reply(event.text, full_text, /*user_owned=*/true);
             break;
         }
+        case Kind::ApprovalRequested: {
+            ApprovalPrompt prompt;
+            prompt.session_id = event.approval_session_id;
+            prompt.prompt_id = event.prompt_id;
+            prompt.generation = event.execution_generation;
+            prompt.command = event.command;
+            prompt.description = event.description;
+            prompt.kind = event.approval_kind;
+            prompt.why = event.why;
+            prompt.choices = event.choices;
+            prompt.job_indexes = event.job_indexes;
+            prompt.job_summaries = event.job_summaries;
+            prompt.deadline_at = event.deadline_at;
+            handle_approval_requested(std::move(prompt));
+            break;
+        }
+        case Kind::ApprovalSettled:
+            handle_approval_settled(event.approval_session_id, event.prompt_id);
+            break;
         case Kind::ProactiveAlertReady: {
             const bool via_live = live_alert_via_live_;
             live_alert_via_live_ = false;
@@ -6970,6 +7021,244 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             }
             break;
     }
+}
+
+void CompanionController::handle_approval_requested(ApprovalPrompt prompt) {
+    if (prompt.session_id.empty() || prompt.prompt_id.empty()) {
+        return;
+    }
+    const std::string key = prompt.session_id + "\n" + prompt.prompt_id;
+    if (approval_pending_.contains(key)) {
+        return; // both bridges may deliver the same prompt: show once
+    }
+    g_message("companion approval: requested session=%s prompt=%s kind=%s choices=%zu",
+              prompt.session_id.c_str(), prompt.prompt_id.c_str(),
+              prompt.kind.c_str(), prompt.choices.size());
+    approval_pending_.emplace(key, std::move(prompt));
+    show_next_approval();
+}
+
+void CompanionController::handle_approval_settled(const std::string& session_id,
+                                                  const std::string& prompt_id) {
+    const std::string key = session_id + "\n" + prompt_id;
+    approval_pending_.erase(key);
+    if (approval_showing_key_ == key) {
+        close_approval_popup();
+    }
+}
+
+void CompanionController::close_approval_popup() {
+    if (approval_window_ != nullptr) {
+        gtk_window_destroy(GTK_WINDOW(approval_window_));
+    }
+}
+
+void CompanionController::on_approval_window_destroy() {
+    approval_window_ = nullptr;
+    approval_showing_key_.clear();
+    show_next_approval();
+}
+
+void CompanionController::respond_to_approval(const std::string& choice) {
+    const auto it = approval_pending_.find(approval_showing_key_);
+    if (it == approval_pending_.end()) {
+        close_approval_popup();
+        return;
+    }
+    const ApprovalPrompt prompt = it->second;
+    approval_pending_.erase(it);
+    BridgeCommand command;
+    command.kind = BridgeCommand::Kind::RespondApproval;
+    command.approval_session_id = prompt.session_id;
+    command.approval_prompt_id = prompt.prompt_id;
+    command.approval_generation = prompt.generation;
+    command.approval_choice = choice;
+    if (choice != "deny") {
+        command.approval_include = prompt.job_indexes;
+    }
+    g_message("companion approval: responding choice=%s prompt=%s",
+              choice.c_str(), prompt.prompt_id.c_str());
+    enqueue_bridge_command(std::move(command));
+    close_approval_popup();
+}
+
+void CompanionController::on_approval_button_clicked(GtkButton* button, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    const char* choice = static_cast<const char*>(
+        g_object_get_data(G_OBJECT(button), "approval-choice"));
+    if (self != nullptr && choice != nullptr) {
+        self->respond_to_approval(choice);
+    }
+}
+
+gboolean CompanionController::on_approval_key_pressed(GtkEventControllerKey* /*controller*/,
+                                                      guint keyval, guint /*keycode*/,
+                                                      guint /*state*/, gpointer data) {
+    auto* self = static_cast<CompanionController*>(data);
+    if (self == nullptr || keyval != GDK_KEY_Escape) {
+        return FALSE;
+    }
+    const auto it = self->approval_pending_.find(self->approval_showing_key_);
+    const bool can_deny =
+        it != self->approval_pending_.end() &&
+        std::find(it->second.choices.begin(), it->second.choices.end(), "deny") !=
+            it->second.choices.end();
+    if (can_deny) {
+        self->respond_to_approval("deny");
+    } else {
+        self->close_approval_popup(); // leave pending for another viewer
+    }
+    return TRUE;
+}
+
+void CompanionController::show_next_approval() {
+    if (approval_window_ != nullptr || approval_pending_.empty()) {
+        return;
+    }
+    const auto it = approval_pending_.begin();
+    approval_showing_key_ = it->first;
+    const ApprovalPrompt& prompt = it->second;
+
+    auto* window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Approval needed");
+    gtk_window_set_default_size(GTK_WINDOW(window), 640, 420);
+    if (window_ != nullptr) {
+        gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(window_));
+    }
+    gtk_widget_add_css_class(window, "realmheart-approval-window");
+
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+
+    auto* title = gtk_label_new("Hermes needs your approval");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_widget_add_css_class(title, "realmheart-approval-title");
+    gtk_box_append(GTK_BOX(box), title);
+
+    if (!prompt.description.empty()) {
+        auto* desc = gtk_label_new(prompt.description.c_str());
+        gtk_label_set_wrap(GTK_LABEL(desc), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(desc), 0.0f);
+        gtk_widget_add_css_class(desc, "realmheart-approval-desc");
+        gtk_box_append(GTK_BOX(box), desc);
+    }
+    if (!prompt.command.empty()) {
+        auto* scrolled = gtk_scrolled_window_new();
+        gtk_widget_set_vexpand(scrolled, TRUE);
+        gtk_widget_set_size_request(scrolled, -1, 110);
+        auto* view = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+        GtkTextBuffer* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        std::string shown = prompt.command.substr(0, 8000);
+        if (prompt.command.size() > shown.size()) {
+            shown += "\n… (truncated)";
+        }
+        gtk_text_buffer_set_text(buffer, shown.c_str(), -1);
+        gtk_widget_add_css_class(view, "realmheart-approval-command");
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), view);
+        gtk_box_append(GTK_BOX(box), scrolled);
+    }
+    if (!prompt.why.empty()) {
+        auto* why = gtk_label_new(prompt.why.c_str());
+        gtk_label_set_wrap(GTK_LABEL(why), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(why), 0.0f);
+        gtk_widget_add_css_class(why, "realmheart-approval-why");
+        gtk_box_append(GTK_BOX(box), why);
+    }
+    if (!prompt.job_summaries.empty()) {
+        std::string jobs_text;
+        for (const std::string& job : prompt.job_summaries) {
+            jobs_text += "• " + job + "\n";
+        }
+        auto* jobs = gtk_label_new(jobs_text.c_str());
+        gtk_label_set_wrap(GTK_LABEL(jobs), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(jobs), 0.0f);
+        gtk_box_append(GTK_BOX(box), jobs);
+    }
+    if (prompt.deadline_at > 0.0) {
+        const double remaining = prompt.deadline_at - g_get_real_time() / 1000000.0;
+        if (remaining > 0.0) {
+            auto* expiry = gtk_label_new(
+                ("Expires in ~" + std::to_string(static_cast<long long>(remaining)) + "s")
+                    .c_str());
+            gtk_label_set_xalign(GTK_LABEL(expiry), 0.0f);
+            gtk_widget_add_css_class(expiry, "realmheart-approval-why");
+            gtk_box_append(GTK_BOX(box), expiry);
+        }
+    }
+
+    auto* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    const auto label_for = [](const std::string& choice) {
+        if (choice == "once") {
+            return std::string("Allow once");
+        }
+        if (choice == "session") {
+            return std::string("Allow for session");
+        }
+        if (choice == "always") {
+            return std::string("Always allow");
+        }
+        if (choice == "deny") {
+            return std::string("Deny");
+        }
+        return choice;
+    };
+    std::vector<std::string> ordered;
+    for (const char* preferred : {"once", "session", "always"}) {
+        if (std::find(prompt.choices.begin(), prompt.choices.end(), preferred) !=
+            prompt.choices.end()) {
+            ordered.emplace_back(preferred);
+        }
+    }
+    for (const std::string& choice : prompt.choices) {
+        if (choice != "once" && choice != "session" && choice != "always" &&
+            choice != "deny") {
+            ordered.push_back(choice);
+        }
+    }
+    if (std::find(prompt.choices.begin(), prompt.choices.end(), "deny") !=
+        prompt.choices.end()) {
+        ordered.emplace_back("deny");
+    }
+    GtkWidget* deny_button = nullptr;
+    GtkWidget* first_button = nullptr;
+    for (const std::string& choice : ordered) {
+        auto* button = gtk_button_new_with_label(label_for(choice).c_str());
+        g_object_set_data_full(G_OBJECT(button), "approval-choice",
+                               g_strdup(choice.c_str()), g_free);
+        g_signal_connect(button, "clicked",
+                         G_CALLBACK(&CompanionController::on_approval_button_clicked),
+                         this);
+        if (choice == "deny") {
+            gtk_widget_add_css_class(button, "destructive-action");
+            deny_button = button;
+        } else if (first_button == nullptr) {
+            first_button = button;
+            gtk_widget_add_css_class(button, "suggested-action");
+        }
+        gtk_box_append(GTK_BOX(buttons), button);
+    }
+    gtk_box_append(GTK_BOX(box), buttons);
+
+    auto* keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed",
+                     G_CALLBACK(&CompanionController::on_approval_key_pressed), this);
+    gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(keys));
+    g_signal_connect(window, "destroy",
+                     G_CALLBACK(+[](GtkWidget* /*widget*/, gpointer data) {
+                         static_cast<CompanionController*>(data)
+                             ->on_approval_window_destroy();
+                     }),
+                     this);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    approval_window_ = window;
+    gtk_window_present(GTK_WINDOW(window));
+    gtk_widget_grab_focus(deny_button != nullptr ? deny_button : first_button);
 }
 
 void CompanionController::marshal_live_event(services::companion::LiveControllerEvent event) {
@@ -9460,6 +9749,80 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         return "alert shown";
     }
 
+    if (tool == "onboarding") {
+        // Onboarding launcher (owner 2026-12-31): the full wizard goes
+        // to the PERSISTENT target session (HOME-N hidden queue, or the
+        // LIVE desk whose agent phrases it and the Live model speaks),
+        // never a temporary webhook session. Resume sends carry the
+        // CONTINUE wording so a fresh session picks up mid-wizard.
+        const std::string wizard = str_field("wizard");
+        if (wizard.empty()) {
+            return "Error: onboarding needs wizard text";
+        }
+        if (core_.quiet_active()) {
+            return "held:quiet";
+        }
+        if (proactivity_paused()) {
+            return "held:paused";
+        }
+        const JsonValue* resume_value = parsed->find("resume");
+        const bool resume = resume_value != nullptr && resume_value->is_bool() &&
+                            resume_value->as_bool();
+        std::string packet =
+            resume
+                ? "[Onboarding already started — CONTINUE the proactivity "
+                  "onboarding from state/onboarding-state.json at the last "
+                  "unanswered question; do not restart finished steps. "
+                  "The user needs to receive this message.]\n"
+                : "[Onboarding — proactivity setup. The user needs to "
+                  "receive this message and answer you.]\n";
+        packet += wizard;
+        if (voice_config().enabled &&
+            voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+            live_available()) {
+            if (live_deliver_proactive_speech(packet, /*user_owned=*/false,
+                                              /*direct=*/false)) {
+                return "delivered:live";
+            }
+        }
+        if (pending_hidden_.size() >= 16) {
+            return "Error: hidden queue full";
+        }
+        pending_hidden_.push_back(PendingHidden{packet, false, true});
+        pump_hidden_queue();
+        return "delivered:home";
+    }
+    if (tool == "escalate") {
+        // Gate escalation routed to the PERSISTENT session by setting
+        // (owner 2026-12-31): LIVE desk phrases it through the voice
+        // model; HOME hidden queue surfaces the investigation reply.
+        // The webhook temp-scout route remains the gate's fallback
+        // when this socket delivery does not return "delivered:*".
+        const std::string instruction = str_field("instruction");
+        if (instruction.empty()) {
+            return "Error: escalate needs instruction";
+        }
+        if (core_.quiet_active()) {
+            return "held:quiet";
+        }
+        if (proactivity_paused()) {
+            return "held:paused";
+        }
+        if (voice_config().enabled &&
+            voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+            live_available()) {
+            if (live_deliver_proactive_speech(instruction, /*user_owned=*/false,
+                                              /*direct=*/false)) {
+                return "delivered:live";
+            }
+        }
+        if (pending_hidden_.size() >= 16) {
+            return "Error: hidden queue full";
+        }
+        pending_hidden_.push_back(PendingHidden{instruction, false, true});
+        pump_hidden_queue();
+        return "delivered:home";
+    }
     if (tool == "boot_briefing") {
         // Owner direction 2026-12-30: no card, no webhook wake. The
         // two-layer packet (short speakable brief + full ledger) goes
@@ -12707,6 +13070,25 @@ void CompanionController::handle_bridge_event(services::companion::BridgeEvent&&
             settle_outstanding_token(event.core_token, event.status != "complete");
             break;
         }
+        case BridgeEvent::Kind::ApprovalRequested: {
+            ApprovalPrompt prompt;
+            prompt.session_id = event.session_id;
+            prompt.prompt_id = event.prompt_id;
+            prompt.generation = event.execution_generation;
+            prompt.command = event.command;
+            prompt.description = event.description;
+            prompt.kind = event.approval_kind;
+            prompt.why = event.why;
+            prompt.choices = event.choices;
+            prompt.job_indexes = event.job_indexes;
+            prompt.job_summaries = event.job_summaries;
+            prompt.deadline_at = event.deadline_at;
+            handle_approval_requested(std::move(prompt));
+            break;
+        }
+        case BridgeEvent::Kind::ApprovalSettled:
+            handle_approval_settled(event.session_id, event.prompt_id);
+            break;
         case BridgeEvent::Kind::ToolStarted:
             active_tool_ = event.tool_name.empty() ? "a tool" : event.tool_name;
             refresh_transient_status();
@@ -13013,6 +13395,19 @@ void CompanionController::bridge_worker_loop() {
                             }
                             first_submit = false;
                         }
+                    }
+                    break;
+                }
+                case BridgeCommand::Kind::RespondApproval: {
+                    std::string approval_error;
+                    if (!bridge.respond_approval(command.approval_session_id,
+                                                  command.approval_prompt_id,
+                                                  command.approval_generation,
+                                                  command.approval_choice,
+                                                  command.approval_include,
+                                                  approval_error)) {
+                        g_warning("companion approval: respond failed: %s",
+                                  approval_error.c_str());
                     }
                     break;
                 }

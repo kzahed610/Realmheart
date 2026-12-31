@@ -249,6 +249,9 @@ std::string VoiceConfig::to_json() const {
     JsonObject live_json;
     live_json.emplace_back("mode", JsonValue(live_voice_mode_name(live_mode)));
     live_json.emplace_back("model", JsonValue(live_model));
+    if (!live_endpoint.empty()) {
+        live_json.emplace_back("endpoint", JsonValue(live_endpoint));
+    }
     live_json.emplace_back("voice", JsonValue(live_voice));
     live_json.emplace_back("mirror_to_home", JsonValue(live_mirror_to_home));
     root.emplace_back("live", JsonValue(std::move(live_json)));
@@ -357,6 +360,14 @@ bool VoiceConfig::from_json(const std::string& text, std::string& error) {
         if (!live_str_field("model", next.live_model) ||
             !live_str_field("voice", next.live_voice)) {
             return false;
+        }
+        if (const JsonValue* endpoint = live->find("endpoint");
+            endpoint != nullptr) {
+            if (!endpoint->is_string()) {
+                error = "voice live.endpoint must be a string";
+                return false;
+            }
+            next.live_endpoint = endpoint->as_string(); // empty = Google default
         }
         if (const JsonValue* mirror = live->find("mirror_to_home"); mirror != nullptr) {
             if (!mirror->is_bool()) {

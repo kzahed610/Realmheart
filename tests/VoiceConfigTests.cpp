@@ -138,6 +138,17 @@ int main() {
                     error),
                 "cloud JSON parses: " + error);
         require(cloud.tts.voice == "linnet-en-f1", "cloud tts untouched by migration");
+
+        // Custom Gemini endpoint roundtrips (installer-set).
+        VoiceConfig live_ep;
+        require(live_ep.from_json(
+                    R"({"live":{"mode":"live","model":"gemini-4-live","endpoint":"https://proxy.example.test"}})",
+                    error),
+                "live endpoint JSON parses: " + error);
+        require(live_ep.live_endpoint == "https://proxy.example.test",
+                "live endpoint preserved");
+        require(live_ep.to_json().find("proxy.example.test") != std::string::npos,
+                "live endpoint serializes when set");
     }
     // Bad backend rejected, original untouched.
     {

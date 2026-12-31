@@ -424,6 +424,11 @@ private:
         } else if (method == "session.mutate") {
             respond(id, object_of({{"deleted_ids", JsonValue(JsonValue::Array{JsonValue("local-fake-session-1")})},
                                    {"operation", JsonValue("delete")}}));
+        } else if (method == "approval.respond") {
+            respond(id, object_of({{"status", JsonValue("resolved")},
+                                   {"prompt_id", params.find("prompt_id") != nullptr
+                                                     ? *params.find("prompt_id")
+                                                     : JsonValue("")}}));
         } else if (method == "session.stats") {
             respond(id, object_of({{"compression_count", JsonValue(2)}, {"api_calls", JsonValue(5)}}));
         } else if (method == "image.attach_bytes") {
@@ -1474,6 +1479,79 @@ void test_foreign_completion_identity_stamps() {
     require(done != nullptr && done->seq == 1, "foreign completion seq stamped");
 }
 
+void test_approval_events_and_respond() {
+    Rig rig;
+    std::string error;
+    require(rig.bridge.connect(error), "approval connect: " + error);
+    require(rig.bridge.bind_session(error), "approval bind: " + error);
+    JsonValue::Object job;
+    job.emplace_back("index", JsonValue(1));
+    job.emplace_back("name", JsonValue("daily-backup"));
+    job.emplace_back("summary", JsonValue("runs at 08:00"));
+    JsonValue::Object payload;
+    payload.emplace_back("kind", JsonValue("approval"));
+    payload.emplace_back("prompt_id", JsonValue("ap-1"));
+    payload.emplace_back("execution_generation", JsonValue(7));
+    payload.emplace_back("command", JsonValue("rm -rf /tmp/x"));
+    payload.emplace_back("description", JsonValue("dangerous command"));
+    payload.emplace_back("approval_kind", JsonValue("command"));
+    payload.emplace_back("why", JsonValue("recursive delete"));
+    payload.emplace_back("choices", JsonValue(JsonValue::Array{
+        JsonValue("once"), JsonValue("deny"), JsonValue("session"), JsonValue("always")}));
+    payload.emplace_back("jobs", JsonValue(JsonValue::Array{JsonValue(std::move(job))}));
+    payload.emplace_back("timeout_s", JsonValue(300));
+    rig.gateway->inject_event("approval.request", JsonValue(std::move(payload)));
+    const BridgeEvent* seen = nullptr;
+    for (int i = 0; i < 200 && seen == nullptr; ++i) {
+        rig.bridge.pump(50);
+        for (const auto& e : rig.events) {
+            if (e.kind == BridgeEvent::Kind::ApprovalRequested) {
+                seen = &e;
+            }
+        }
+    }
+    require(seen != nullptr, "approval.request reaches callback");
+    require(seen != nullptr && seen->prompt_id == "ap-1", "approval prompt id");
+    require(seen != nullptr && seen->execution_generation == 7, "approval generation");
+    require(seen != nullptr && seen->command == "rm -rf /tmp/x", "approval command");
+    require(seen != nullptr && seen->choices.size() == 4 &&
+                seen->choices[0] == "once" && seen->choices[3] == "always",
+            "approval choices parsed");
+    require(seen != nullptr && seen->job_indexes.size() == 1 &&
+                seen->job_indexes[0] == 1 &&
+                seen->job_summaries[0].find("daily-backup") != std::string::npos,
+            "approval jobs parsed");
+    require(seen != nullptr && seen->session_id == "local-fake-session-1",
+            "approval session stamped");
+
+    JsonValue::Object settled;
+    settled.emplace_back("prompt_id", JsonValue("ap-1"));
+    settled.emplace_back("execution_generation", JsonValue(7));
+    rig.gateway->inject_event("approval.settled", JsonValue(std::move(settled)));
+    bool saw_settled = false;
+    for (int i = 0; i < 200 && !saw_settled; ++i) {
+        rig.bridge.pump(50);
+        for (const auto& e : rig.events) {
+            if (e.kind == BridgeEvent::Kind::ApprovalSettled && e.prompt_id == "ap-1") {
+                saw_settled = true;
+            }
+        }
+    }
+    require(saw_settled, "approval.settled reaches callback");
+
+    require(rig.bridge.respond_approval("local-fake-session-1", "ap-1", 7, "once", {1}, error),
+            "approval respond accepted: " + error);
+    const auto respond = rig.gateway->find("approval.respond");
+    require(respond.has_value(), "approval.respond RPC sent");
+    const JsonValue* choice = respond.has_value() ? respond->params.find("choice") : nullptr;
+    const JsonValue* include = respond.has_value() ? respond->params.find("include") : nullptr;
+    require(choice != nullptr && choice->as_string() == "once", "respond choice once");
+    require(include != nullptr && include->as_array() != nullptr &&
+                include->as_array()->size() == 1 &&
+                (*include->as_array())[0].as_int(0) == 1,
+            "respond include carries job index");
+}
+
 } // namespace
 
 int main() {
@@ -1506,6 +1584,7 @@ int main() {
     test_attach_interrupt_fast();
     test_live_lane_and_surface_submit();
     test_foreign_completion_identity_stamps();
+    test_approval_events_and_respond();
 
     std::cout << "SessionBridge tests passed (" << g_checks << " checks)\n";
     return 0;

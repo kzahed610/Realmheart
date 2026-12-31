@@ -375,13 +375,17 @@ def verify_local_engine(state_home: Path, engine: str) -> tuple[bool, str]:
     return False, f"unknown engine {engine}"
 
 
-def update_voice_json_live_model(state_home: Path, model: str) -> Path:
-    """Set live.model in voice.json (preserving every other section)."""
+def update_voice_json_live_model(state_home: Path, model: str,
+                                 endpoint: str = "") -> Path:
+    """Set live.model (+ optional live.endpoint) in voice.json,
+    preserving every other section."""
     data = _read_voice_json(state_home)
     live = data.get("live")
     if not isinstance(live, dict):
         live = {}
     live["model"] = model
+    if endpoint:
+        live["endpoint"] = endpoint
     data["live"] = live
     path = voice_json_path(state_home)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,8 +393,9 @@ def update_voice_json_live_model(state_home: Path, model: str) -> Path:
     return path
 
 
-def update_gate_rules_model(config_home: Path, model: str) -> Path:
-    """Set decision_tier.model in the installed gate-rules.yaml."""
+def update_gate_rules_model(config_home: Path, model: str,
+                            endpoint: str = "") -> Path:
+    """Set decision_tier.model (+ optional endpoint) in gate-rules.yaml."""
     path = proactivity_root(Path(config_home)) / "config" / "gate-rules.yaml"
     lines: list[str] = []
     if path.is_file():
@@ -415,6 +420,20 @@ def update_gate_rules_model(config_home: Path, model: str) -> Path:
             lines.append("")
         # Minimal valid block when the shipped file is absent/odd.
         lines += ["decision_tier:", f"  model: {model}"]
+    if endpoint:
+        # Insert/replace endpoint right after the model line.
+        done = False
+        for idx, line in enumerate(lines):
+            if line.strip().startswith("endpoint:"):
+                indent = line[: len(line) - len(line.lstrip())]
+                lines[idx] = f"{indent}endpoint: {endpoint}"
+                done = True
+                break
+        if not done:
+            for idx, line in enumerate(lines):
+                if line.strip().startswith("model:"):
+                    lines.insert(idx + 1, f"  endpoint: {endpoint}")
+                    break
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -566,10 +585,14 @@ def run_install_voice_setup(
         gemini_key = getpass_fn(
             "Gemini API key (hidden, leave empty to skip): ").strip()
         if gemini_key:
+            gemini_endpoint = input_fn(
+                "Gemini API endpoint (empty = Google default "
+                "https://generativelanguage.googleapis.com): ").strip()
             emit("Testing the Gemini key now (one small models-list "
                  "request)...")
             key_ok, _, key_detail = fetch_cloud_models(
-                "https://generativelanguage.googleapis.com/v1beta", gemini_key)
+                (gemini_endpoint or "https://generativelanguage.googleapis.com")
+                + "/v1beta", gemini_key)
             if not key_ok:
                 record_failure("gemini", "cloud",
                                f"Gemini key test failed: {key_detail}")
@@ -578,12 +601,14 @@ def run_install_voice_setup(
                 live_model = input_fn(
                     f"Gemini Live model (empty = {GEMINI_LIVE_DEFAULT_MODEL}): "
                 ).strip() or GEMINI_LIVE_DEFAULT_MODEL
-                update_voice_json_live_model(state_home, live_model)
+                update_voice_json_live_model(state_home, live_model,
+                                             gemini_endpoint)
                 pro_model = input_fn(
                     "Proactivity model (empty = "
                     f"{GEMINI_PROACTIVITY_DEFAULT_MODEL}): ").strip() \
                     or GEMINI_PROACTIVITY_DEFAULT_MODEL
-                update_gate_rules_model(config_home, pro_model)
+                update_gate_rules_model(config_home, pro_model,
+                                        gemini_endpoint)
                 summary["gemini"] = {"backend": "cloud", "ok": True,
                                      "detail": f"key stored; live={live_model}, "
                                                f"proactivity={pro_model}"}

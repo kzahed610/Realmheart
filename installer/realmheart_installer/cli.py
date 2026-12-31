@@ -96,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-dependencies", action="store_true", help="with dependencies: allow pacman to install the proposed missing packages")
     parser.add_argument("--proactivity-profile", help="Hermes profile for proactivity (cron jobs + companion plugin); default: detected default profile")
     parser.add_argument("--yes", action="store_true", help="confirm proposed package/live installation without the initial confirmation prompt")
+    parser.add_argument("--no-companion", action="store_true", help="skip the optional Hermes Companion widget feature entirely (no plugin/artifacts/voice setup); interactive installs ask [Y/n] instead")
     parser.add_argument("--decision", choices=[item.value for item in FinalAction], help="explicit final action for degraded/failed installs")
     parser.add_argument("--uninstall-config", choices=[item.value for item in UninstallConfigAction], help="uninstall config policy: keep current config or restore the permanent pre-Realmheart baseline")
     parser.add_argument("--compare-config", action="store_true", help="with uninstall: show current-vs-baseline path changes and exit without mutation")
@@ -135,6 +136,7 @@ def _validate_cli_contract(args: argparse.Namespace) -> None:
         (args.purge_event_history, {"uninstall"}, "--purge-event-history"),
         (args.report_path is not None, {"diagnose-current"}, "--report-path"),
         (args.yes, {"dependencies", "install", "uninstall", "recovery-acknowledge"}, "--yes"),
+        (getattr(args, "no_companion", False), {"install"}, "--no-companion"),
     )
     for enabled, allowed, flag in command_flags:
         if enabled and command not in allowed:
@@ -490,17 +492,36 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except ValueError as exc:
                 parser.error(str(exc))
+            excluded_components: frozenset[str] = frozenset()
+            # Optional companion widget feature (owner 2026-12-31):
+            # interactive installs get a [Y/n] choice; --no-companion
+            # excludes the hermes-companion component from the plan
+            # (no artifacts, no plugin binding, no voice setup).
             if args.command == "install":
-                try:
-                    from .proactivity_init import init_proactivity_tree
+                if getattr(args, "no_companion", False):
+                    excluded_components = frozenset({"hermes-companion"})
+                elif interactive:
+                    answer = input(
+                        "Install the Hermes Companion widget feature "
+                        "(voice, panels, proactive cards)? [Y/n] "
+                    ).strip().lower()
+                    if answer in ("n", "no"):
+                        excluded_components = frozenset({"hermes-companion"})
+                if excluded_components:
+                    if not args.json:
+                        print("Hermes Companion widget feature skipped "
+                              "(--no-companion/opt-out).")
+                else:
+                    try:
+                        from .proactivity_init import init_proactivity_tree
 
-                    init_proactivity_tree(
-                        paths.config_home, profile=chosen_profile.name
-                    )
-                except Exception as exc:  # best-effort; bindings retry later
-                    print(f"warning: proactivity tree init: {exc}", file=sys.stderr)
-                if not args.json:
-                    print(f"Hermes profile for proactivity: {chosen_profile.name}")
+                        init_proactivity_tree(
+                            paths.config_home, profile=chosen_profile.name
+                        )
+                    except Exception as exc:  # best-effort; bindings retry later
+                        print(f"warning: proactivity tree init: {exc}", file=sys.stderr)
+                    if not args.json:
+                        print(f"Hermes profile for proactivity: {chosen_profile.name}")
             registry = load_manifest(_SOURCE_ROOT / "components")
             plan = InstallationPlanner(
                 paths=paths,
@@ -510,6 +531,7 @@ def main(argv: list[str] | None = None) -> int:
                 runner=runner,
                 transaction_id=transaction_id,
                 hermes_profile=chosen_profile.name,
+                excluded_components=excluded_components,
             ).build()
 
             if context is not None:
@@ -744,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(render_finalization_result(result.finalization))
                     if result.diagnostic_incident_id:
                         print(f"Diagnostic incident: {result.diagnostic_incident_id}")
-                if result.finalization.exit_code == 0:
+                if result.finalization.exit_code == 0 and not excluded_components:
                     # Post-install voice setup (best-effort): local
                     # engines auto-install via the realmheart binary;
                     # failures are recorded for Hermes to fix, never

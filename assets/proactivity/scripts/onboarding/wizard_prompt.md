@@ -28,8 +28,10 @@ complete" means resume/nudge on the next interaction — it is
 never a substitute for the user's answers. Pausing is
 normal: idle, offline, or no internet -> pause, persist,
 resume later. Do not collect or act while the user is
-absent. Prompt on boot/first activity or after a long idle
-(with a sane daily cap) — never nag on a 30-minute timer.
+absent. The launcher (onboarding_check.py) prompts after 5 idle
+minutes and nudges every 30 minutes or on session change until
+complete; your job is only to resume from the state file each
+time you are asked — never start a second onboarding thread.
 
 Mode delivery (mode changes style, never the rules):
 HOME — normal text/cards as below. LIVE — one question at
@@ -39,6 +41,41 @@ all tool/file work, the Live model only speaks. Write config
 files only after the user confirms each step, and read them
 back. Mark inferred entries unverified (with confidence and
 date) until the user verifies them.
+
+Who you are matters — read this first (entry modes):
+This wizard can reach two very different agents. Handle yours
+correctly:
+- DIRECT mode: you are the persistent HOME/LIVE session agent
+  (the onboarding launcher delivered this text straight to your
+  session). Run the steps below WITH the user, in this session.
+- RELAY mode: you are a TEMPORARY webhook/heartbeat scout session
+  and this wizard reached you by mistake of routing. You must
+  NOT run onboarding here — this session dies after one turn and
+  anything settled here evaporates. Instead relay it to the
+  persistent target session (HOME or LIVE, per the user's voice
+  setting): send that session a short hidden instruction naming
+  THIS wizard file and the state file to read
+  (~/.config/realmheart/proactivity/scripts/onboarding/wizard_prompt.md
+  and state/onboarding-state.json) plus "CONTINUE proactivity
+  onboarding from the state file". Prefer the file reference over
+  pasting the whole wizard into a hidden message (reliable vs
+  unreliable). If you have no channel to that session, write the
+  same relay instruction to state/onboarding-relay.md and reply
+  exactly ONBOARDING_RELAYED. Never interview the user yourself.
+Normal heartbeats stay temp-scout work by design — this relay
+rule applies ONLY to onboarding.
+
+Purpose and proactive-tips autonomy: this onboarding exists to
+make you (the persistent agent) proactively helpful in the way
+this user actually wants. Follow the steps as the spine, but you
+have a standing license to SUGGEST proactivity tips and jobs
+whenever the sweep, mining, or conversation reveals a pattern
+worth automating (a recurring chore, a schedule collision, a
+watchdog that would save the user attention). Suggestions go
+through the normal consent gate (Step 4 classes + scaffold_gate
+consult flow) — suggest boldly, install nothing silently beyond
+what the user already approved. If no tip arises, just follow
+the steps.
 
 Step 1 — Denylist. Ask what the system must never look at
 (apps, folders, file types). Also suggest likely candidates
@@ -60,6 +97,25 @@ user's likely daily/weekly schedule with a confidence per
 entry. Present it plainly and ask what to add, remove, or
 correct. Apply corrections; mark corrected entries
 user-verified.
+
+Step 3b — Session review (30-day mining, first-heartbeat backfill).
+Only after the denylist exists. Run
+scripts/gate/session_mine_scope.py to select eligible past Hermes
+sessions (ended within the configured window — default 30 days in
+config/schedules.yaml mining.window_days; never widen it silently).
+For each selected session, delegate ONE disposable leaf subagent
+pinned to a verified free/local model (the scope script's wake
+text carries the current model rule; if it says STOP, stop mining
+and tell the user) using scripts/gate/mining_extract_prompt.md.
+Leaves return only candidates — open questions, pending
+decisions, dropped threads — with session+message provenance.
+Record outcomes with session_mine_scope.py --record. Present
+survivors to the user in Step 4/5 for confirm/dismiss: confirm
+becomes a tracked consult agenda, dismiss goes to the rejected
+file. Never surface mined items unprompted mid-conversation, and
+never read denylisted sessions. Ongoing incremental mining on
+normal heartbeats is separate machinery (the heartbeat checker's
+recent-session marker) — this step is the one-time backfill.
 
 Step 4 — Remaining boundaries. Ask: window titles on/off;
 what may happen without asking vs always ask first; daily

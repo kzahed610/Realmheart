@@ -57,11 +57,15 @@ def resolve_component_handler_specs(
 
     manifest_ids = tuple(manifest.component_order)
     plan_ids = tuple(item.id for item in plan.components)
-    if plan_ids != manifest_ids:
+    # Optional components may be excluded from the plan (e.g.
+    # --no-companion); the rest must follow canonical manifest order.
+    positions = [manifest_ids.index(item_id) if item_id in manifest_ids else -1
+                 for item_id in plan_ids]
+    if -1 in positions or positions != sorted(positions):
         raise ValueError("InstallationPlan component order does not match canonical manifest")
 
     specs: list[ComponentHandlerSpec] = []
-    for component_id in manifest_ids:
+    for component_id in plan_ids:
         component = plan_by_id[component_id]
         artifact_actions = tuple(item for item in plan.artifact_actions if item.component_id == component_id)
         config_actions = tuple(item for item in plan.config_actions if item.component_id == component_id)

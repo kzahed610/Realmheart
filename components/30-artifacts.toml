@@ -1259,6 +1259,25 @@ side_effects = "none"
 timeout_ms = 500
 contexts = ["doctor_background", "doctor_manual"]
 
+[[artifacts]]
+id = "companion.wake.kws.tokens"
+component_id = "hermes-companion"
+path = "$XDG_STATE_HOME/realmheart/companion/voice-models/wake/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/tokens.txt"
+type = "file"
+required = false
+ownership = "user"
+managed = false
+
+[[health_checks]]
+id = "check.companion.wake.kws_state"
+component_id = "hermes-companion"
+check = "wake_kws_state"
+artifact_id = "companion.wake.kws.tokens"
+cost = "cheap"
+side_effects = "none"
+timeout_ms = 500
+contexts = ["doctor_background", "doctor_manual"]
+
 [[health_checks]]
 id = "check.companion.pin.home.exists"
 component_id = "hermes-companion"

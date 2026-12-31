@@ -27,6 +27,9 @@ namespace realmheart::services::companion {
 struct GeminiLiveConfig {
     std::string model = "gemini-4-live";
     std::string voice = "Kore";
+    // Optional custom Gemini API root (e.g. https://proxy.example.com);
+    // empty = Google default. Token + WS URLs derive from it.
+    std::string endpoint_root;
     std::string system_instruction; // persona + profile (built by caller)
     // Server-side compression (owner 2026-12-29): trigger 40k ->
     // retained target 15k (fewer mid-conversation compressions; the

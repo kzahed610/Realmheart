@@ -46,6 +46,9 @@ class LiveDoctorChecksTest(unittest.TestCase):
         self.store_dir = self.root / "companion" / "live"
         self.profile_path = self.store_dir / "profile.txt"
         self.source_path = self.root / ".hermes" / "SOUL.md"
+        self.kws_dir = (self.root / "voice-models" / "wake"
+                        / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")
+        self.kws_tokens = self.kws_dir / "tokens.txt"
         components = self.root / "components"
         components.mkdir(parents=True)
         body = f'''schema_version = 1
@@ -84,6 +87,22 @@ artifact_id = "demo.env"
 contexts = ["doctor_background"]
 [health_checks.args]
 key = "GEMINI_API_KEY"
+
+[[artifacts]]
+id = "demo.kws.tokens"
+component_id = "demo"
+path = "{self.kws_tokens}"
+type = "file"
+required = false
+ownership = "user"
+managed = false
+
+[[health_checks]]
+id = "check.wake_kws"
+component_id = "demo"
+check = "wake_kws_state"
+artifact_id = "demo.kws.tokens"
+contexts = ["doctor_background"]
 
 [[health_checks]]
 id = "check.store_state"
@@ -203,6 +222,42 @@ contexts = ["doctor_background"]
         self.assertEqual(result.reason_code, "summary_pending")
         self.assertEqual(result.value["pending_records"], 1)
         self.assertNotIn("SECRET-RECORD-TEXT", result.detail or "")
+
+    # wake_kws_state -----------------------------------------------------
+
+    def _seed_kws(self, complete: bool = True, venv: bool = True) -> None:
+        self._add_file(self.kws_tokens, b"<blk> 0\n")
+        if complete:
+            for name in (
+                "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+            ):
+                self._add_file(self.kws_dir / name, b"x")
+        if venv:
+            wake_root = self.kws_dir.parent
+            self._add_file(wake_root / "venv" / "bin" / "python", b"")
+            self.ops.paths[wake_root / "venv" / "lib" / "python3.14"
+                           / "site-packages" / "sherpa_onnx"] = PathObservation(
+                True, 0o755, "directory")
+
+    def test_kws_absent_not_applicable(self) -> None:
+        result = self._run("check.wake_kws")
+        self.assertEqual(result.status, HealthStatus.NOT_APPLICABLE)
+        self.assertEqual(result.reason_code, "wake_kws_absent")
+
+    def test_kws_complete_passes_with_venv(self) -> None:
+        self._seed_kws(complete=True, venv=True)
+        result = self._run("check.wake_kws")
+        self.assertEqual(result.status, HealthStatus.PASS, result.detail)
+        self.assertTrue(result.value["sherpa_package"])
+
+    def test_kws_incomplete_fails(self) -> None:
+        self._seed_kws(complete=False, venv=False)
+        result = self._run("check.wake_kws")
+        self.assertEqual(result.status, HealthStatus.FAIL)
+        self.assertEqual(result.reason_code, "wake_kws_incomplete")
+        self.assertIn("encoder", result.detail or "")
 
 
 if __name__ == "__main__":

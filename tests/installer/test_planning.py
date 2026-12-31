@@ -207,7 +207,7 @@ class PlanningTests(unittest.TestCase):
             warnings=self._installation(origin, mode).warnings,
         )
 
-    def _build(self, root: Path, snapshot: EnvironmentSnapshot, *, pacman_adapter=None, txid="RH-TEST-0001"):
+    def _build(self, root: Path, snapshot: EnvironmentSnapshot, *, pacman_adapter=None, txid="RH-TEST-0001", excluded=frozenset()):
         paths = self._paths(root) if not root.joinpath("home").exists() else XdgPaths.resolve(env={
             "HOME": str(root / "home"),
             "XDG_CONFIG_HOME": str(root / "cfg"),
@@ -226,7 +226,28 @@ class PlanningTests(unittest.TestCase):
             prefix=root / "prefix",
             sysconf=root / "etc",
             pacman_adapter=pacman_adapter,
+            excluded_components=excluded,
         ).build()
+
+    def test_no_companion_excludes_component_and_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = self._paths(root)
+            snapshot = self._snapshot(paths)
+            plan = self._build(root, snapshot,
+                               excluded=frozenset({"hermes-companion"}))
+            self.assertTrue(plan.ready, plan.blockers)
+            self.assertNotIn("hermes-companion",
+                             {item.id for item in plan.components})
+            self.assertFalse(any(a.component_id == "hermes-companion"
+                                 for a in plan.artifact_actions))
+            self.assertFalse(any(a.component_id == "hermes-companion"
+                                 for a in plan.config_actions))
+            from realmheart_installer.components.handlers import (
+                resolve_component_handler_specs,
+            )
+            specs = resolve_component_handler_specs(plan, self.registry)
+            self.assertFalse(any(s.component.id == "hermes-companion" for s in specs))
 
     def test_legacy_reinstall_uses_pre_adoption_not_fake_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

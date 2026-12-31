@@ -75,6 +75,9 @@ struct VoiceConfig {
     // Live-mode settings (persisted; absent section = Standard defaults).
     LiveVoiceMode live_mode = LiveVoiceMode::Standard;
     std::string live_model = kGeminiLiveDefaultModel;
+    // Optional custom Gemini API root (installer/wizard-set; empty =
+    // Google default). Live client derives token + WS URLs from it.
+    std::string live_endpoint;
     std::string live_voice = kGeminiLiveDefaultVoice;
     // Mirror the epoch-end summary pointer note into HOME (plan §15).
     // Default on per owner decision; user-toggleable in Settings.

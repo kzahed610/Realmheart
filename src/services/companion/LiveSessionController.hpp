@@ -66,6 +66,8 @@ struct LiveControllerEvent {
         // Widget surfaces it when no epoch is live; active epochs consume
         // it via the controller's pending relay instead.
         ForeignLiveReply,
+        ApprovalRequested, // Hermes approval prompt on the LIVE session (widget popup)
+        ApprovalSettled,
         Error, // text = detail
     };
 
@@ -76,6 +78,18 @@ struct LiveControllerEvent {
     std::string request_text;
     std::string result_text;
     bool quota = false; // LiveEnded: quota-shaped failure
+    // ApprovalRequested/Settled payload (mirrors BridgeEvent fields).
+    std::string prompt_id;
+    std::string approval_session_id;
+    long long execution_generation = 0;
+    std::string command;
+    std::string description;
+    std::string approval_kind;
+    std::string why;
+    std::vector<std::string> choices;
+    std::vector<long long> job_indexes;
+    std::vector<std::string> job_summaries;
+    double deadline_at = 0.0;
     std::vector<std::uint8_t> audio_pcm;
     GeminiLiveUsage usage;
 };

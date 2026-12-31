@@ -63,7 +63,7 @@ Conversation context: {conversation_section}
 User context: {user_context_summary}
 Availability: if the user context shows deep work (editor, terminal, meeting, or a fullscreen-focused app), prefer agenda-seeding or a card-only alert over a spoken one — speak only when genuinely time-sensitive (a reminder due soon, a schedule commitment at risk). Do not uselessly disturb the user mid-work.
 Check the agendas and recent activity yourself (records above + agenda tool) and find anything that might need doing; the script's signal is a hint, not a verdict.
-Long-horizon seeding (§21A, note-first, M-26): you may also seed up to 3 long-horizon agenda items for later resumed passes, but only genuine follow-ups spotted in the records above, deduped against open agendas, the rejected file, and the ledger first. Seed via ~/.config/realmheart/proactivity/scripts/gate/agenda.py add --horizon long --cost-estimate "<rough cost>" --checkpoint "<where a resumed pass starts>" — silence is success: seeding sends no card. Actively offer a seeded item only when its relevance window is closing.
+Long-horizon seeding (§21A, note-first, M-26): you may also seed up to 3 long-horizon agenda items for later resumed passes, but only genuine follow-ups spotted in the records above, deduped against open agendas, the rejected file, and the ledger first. Seed via ~/.config/realmheart/proactivity/scripts/gate/agenda.py add --horizon long --cost-estimate "<rough cost>" --checkpoint "<where a resumed pass starts>" — silence is success: seeding sends no card. Actively offer a seeded item only when its relevance window is closing. Proactivity tips are also welcome seeds: if the records show a recurring pattern worth automating, seed ONE consult agenda item suggesting the job/hook (exact path, command and permissions spelled out) for the scaffold gate to judge \u2014 suggest boldly, install nothing yourself.
 Preference capture (§21B, M-26): if the user overrides a mined prior live, or reacts to a card/agenda during this run, record it via ~/.config/realmheart/proactivity/scripts/gate/preferences.py append (action-class, user-response, inferred, confidence, source). Live reactions override mined priors; never-again taps already promote automatically.
 Schedule burden check: also glance at the schedule hypothesis for commitments coming up in the next day, and at state/reminders.json for anything due soon (that due-ness also judges time-sensitivity above). For each, ask whether its GOAL can be met with less burden \u2014 consider reshaping or skipping anything whose purpose survives without it, attending with your assistance so the user spends near-zero energy, doing preparatory work yourself, or any other route you can think of; the shape of the help is your judgment, not a fixed menu. SUGGEST only (agenda consult or your one card): never decline, reschedule, attend, or automate anything on the user's behalf without explicit acceptance, only propose alternatives you can execute reliably without errors (if reliability is doubtful, say so instead of promising), and never optimise away the actual goal of a commitment.
 If nothing needs attention, reply exactly HEARTBEAT_OK and do nothing else. Do not infer or repeat old tasks from prior chats.
@@ -301,7 +301,7 @@ def _mining_section(updated: list[dict]) -> str:
         f"{e['session_id']} \"{e['title']}\" ({e['message_count']} msgs)"
         for e in updated)
     return (f"{len(updated)} session(s) updated since the last check: "
-            f"{listing}. Read only a bounded slice of the newest listed "
+            f"{listing}. Beyond the conversation context above, read only a bounded slice of the newest listed "
             f"session(s) — last 20 messages or ~20k tokens total, "
             f"read-only, honoring config/denylist.yaml. Extract only "
             f"discuss-worthy material (things the user mentioned, open "
@@ -672,6 +672,69 @@ def _quiet_active(root: Path) -> bool:
     return isinstance(quiet, dict) and quiet.get("active") is True
 
 
+def _quiet_hours_active(root: Path, ts: int) -> bool:
+    """schedules.yaml heartbeat.windows quiet-hours (owner improvement
+    2026-12-31): entries are "HH:MM-HH:MM" local-time ranges (overnight
+    wrap allowed, invalid entries ignored). Inside a window the
+    heartbeat stays silent without consuming reschedules/dedupe (same
+    posture as quiet contexts). Empty/absent list = disabled."""
+    cfg = root / "config" / "schedules.yaml"
+    try:
+        lines = cfg.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    windows: list[str] = []
+    in_windows = False
+    for line in lines:
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped.startswith("windows:"):
+            in_windows = True
+            rest = stripped.split(":", 1)[1].strip()
+            if rest and rest != "[]":
+                windows.append(rest.strip('"').strip("'"))
+            continue
+        if in_windows:
+            if stripped.startswith("-"):
+                windows.append(stripped[1:].strip().strip('"').strip("'"))
+            elif stripped and indent <= 2:
+                break
+    if not windows:
+        return False
+    lt = time.localtime(ts)
+    now_min = lt.tm_hour * 60 + lt.tm_min
+
+    def parse(value: str):
+        parts = value.split("-")
+        if len(parts) != 2:
+            return None
+        out = []
+        for part in parts:
+            hm = part.strip().split(":")
+            if len(hm) != 2:
+                return None
+            try:
+                hour, minute = int(hm[0]), int(hm[1])
+            except ValueError:
+                return None
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                return None
+            out.append(hour * 60 + minute)
+        return out
+
+    for entry in windows:
+        parsed = parse(entry)
+        if parsed is None:
+            continue
+        start, end = parsed
+        if start <= end:
+            if start <= now_min < end:
+                return True
+        elif now_min >= start or now_min < end:
+            return True
+    return False
+
+
 def run_check(root: Path, simulate: bool = False, force: bool = False,
               now=time.time, env_file: Path | None = None, opener=None,
               db_path: Path | None = None) -> dict:
@@ -688,6 +751,12 @@ def run_check(root: Path, simulate: bool = False, force: bool = False,
     # unconsumed, snapshot/dedupe unadvanced — return before either).
     if _quiet_active(root):
         result.update(action="silent", reason="quiet")
+        if not simulate:
+            _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
+        return result
+
+    if _quiet_hours_active(root, ts):
+        result.update(action="silent", reason="quiet_hours")
         if not simulate:
             _append_audit(root, {"ts": ts, "route": "heartbeat", **result})
         return result

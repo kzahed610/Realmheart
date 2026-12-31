@@ -907,6 +907,48 @@ class EscalateTests(unittest.TestCase):
             pending = json.loads((root / "state/pending-approvals.json").read_text())
             self.assertEqual(pending[0]["verdict"], "ESCALATE")
 
+    def test_escalate_socket_session_first(self) -> None:
+        # Owner direction 2026-12-31: escalations go to the persistent
+        # HOME/LIVE session via the socket first; webhook is fallback.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = self._env_with_secret(root)
+            sock_file = root / "fake.sock"
+            received: list[dict] = []
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(sock_file)); server.listen(1); server.settimeout(5)
+            def serve() -> None:
+                conn, _ = server.accept()
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                received.append(json.loads(data.decode()))
+                conn.sendall(b'{"result": "delivered:live"}\n')
+                conn.close(); server.close()
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            old = os.environ.get("REALMHEART_COMPANION_SOCK")
+            os.environ["REALMHEART_COMPANION_SOCK"] = str(sock_file)
+            def boom_opener(req, timeout=None):
+                raise AssertionError("webhook must not fire when socket delivers")
+            try:
+                detail = gate.post_escalate(
+                    {"title": "Crash loop", "body": "x400", "context": "ctx"},
+                    root, {}, lambda: 1_700_000_000, env_file=env,
+                    opener=boom_opener)
+            finally:
+                if old is None:
+                    os.environ.pop("REALMHEART_COMPANION_SOCK", None)
+                else:
+                    os.environ["REALMHEART_COMPANION_SOCK"] = old
+            thread.join(timeout=5)
+            self.assertEqual(detail, "escalated:session")
+            self.assertEqual(received[0]["tool"], "escalate")
+            self.assertIn("Crash loop", received[0]["instruction"])
+
     def test_escalate_poster_failure_keeps_pass(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

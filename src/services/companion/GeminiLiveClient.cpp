@@ -15,10 +15,33 @@ namespace realmheart::services::companion {
 namespace {
 
 constexpr const char* kApiRoot = "https://generativelanguage.googleapis.com";
-constexpr const char* kTokenUrl = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
-constexpr const char* kWsBaseUrl =
-    "wss://generativelanguage.googleapis.com/ws/"
-    "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained";
+constexpr const char* kWsPath =
+    "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained";
+
+// Endpoint derivation (custom endpoint_root support): token mint is
+// {root}/v1beta/auth_tokens; the Live WS swaps scheme http(s)->ws(s)
+// on the same root and appends the BidiGenerateContent path.
+[[nodiscard]] std::string gemini_api_root(const GeminiLiveConfig& config) {
+    std::string root = config.endpoint_root.empty() ? kApiRoot : config.endpoint_root;
+    while (!root.empty() && root.back() == '/') {
+        root.pop_back();
+    }
+    return root;
+}
+
+[[nodiscard]] std::string gemini_token_url(const GeminiLiveConfig& config) {
+    return gemini_api_root(config) + "/v1beta/auth_tokens";
+}
+
+[[nodiscard]] std::string gemini_ws_url(const GeminiLiveConfig& config) {
+    std::string root = gemini_api_root(config);
+    if (root.rfind("https://", 0) == 0) {
+        root = "wss://" + root.substr(8);
+    } else if (root.rfind("http://", 0) == 0) {
+        root = "ws://" + root.substr(7);
+    }
+    return root + kWsPath;
+}
 
 using JsonObject = JsonValue::Object;
 
@@ -544,7 +567,7 @@ std::optional<std::string> mint_gemini_live_token(const GeminiLiveConfig& config
     };
     HttpPoster effective = poster ? poster : default_http_poster();
     std::string poster_error;
-    const auto response = effective(kTokenUrl, headers, JsonValue(std::move(body)).dump(),
+    const auto response = effective(gemini_token_url(config), headers, JsonValue(std::move(body)).dump(),
                                     deadline_ms, poster_error);
     if (!response.has_value()) {
         error = "Gemini Live token mint failed: " + scrub_secret(poster_error, api_key);
@@ -586,7 +609,7 @@ bool GeminiLiveClient::mint_and_connect(const std::string& api_key, std::string&
 bool GeminiLiveClient::connect(const std::string& token, std::string& error) {
     close();
     char* escaped = g_uri_escape_string(token.c_str(), nullptr, FALSE);
-    const std::string url = std::string(kWsBaseUrl) + "?access_token=" +
+    const std::string url = gemini_ws_url(config_) + "?access_token=" +
                             (escaped != nullptr ? escaped : "");
     g_free(escaped);
     const auto parsed_url = parse_ws_url(url);

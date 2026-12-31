@@ -86,6 +86,7 @@ private:
             Cancel,
             Rewind,
             NewSession,
+            RespondApproval,
         };
         Kind kind = Kind::Submit;
         std::string core_token;
@@ -93,6 +94,12 @@ private:
         std::string api_prefix; // H-traces: model-side only, never display text
         bool hidden = false;
         std::vector<std::string> attachments{}; // capture file paths (panel images)
+        // RespondApproval payload (Hermes approval.respond RPC).
+        std::string approval_session_id{};
+        std::string approval_prompt_id{};
+        long long approval_generation = 0;
+        std::string approval_choice{};
+        std::vector<long long> approval_include{};
     };
 
     struct MarshaledCall {
@@ -182,6 +189,35 @@ private:
     static gboolean on_deferred_refresh(gpointer data);
     void handle_live_event(services::companion::LiveControllerEvent&& event);
     static gboolean on_marshaled_live_event(gpointer data);
+    // Hermes approvals popup (owner 2026-12-31): any-session
+    // approval.request control events queue here; one centered popup
+    // at a time answers via the HOME bridge's approval.respond RPC.
+    struct ApprovalPrompt {
+        std::string session_id;
+        std::string prompt_id;
+        long long generation = 0;
+        std::string command;
+        std::string description;
+        std::string kind;
+        std::string why;
+        std::vector<std::string> choices;
+        std::vector<long long> job_indexes;
+        std::vector<std::string> job_summaries;
+        double deadline_at = 0.0;
+    };
+    std::map<std::string, ApprovalPrompt> approval_pending_; // key: session\nprompt
+    std::string approval_showing_key_;
+    GtkWidget* approval_window_ = nullptr;
+    void handle_approval_requested(ApprovalPrompt prompt);
+    void handle_approval_settled(const std::string& session_id, const std::string& prompt_id);
+    void show_next_approval();
+    void close_approval_popup();
+    void respond_to_approval(const std::string& choice);
+    static void on_approval_button_clicked(GtkButton* button, gpointer data);
+    static gboolean on_approval_key_pressed(GtkEventControllerKey* controller,
+                                            guint keyval, guint keycode, guint state,
+                                            gpointer data);
+    void on_approval_window_destroy();
     // Epoch-end summary loop (Phase 4): async throwaway-session summary +
     // HOME pointer note (mirror-gated). Pending derives from store state.
     bool live_summary_inflight_ = false;
