@@ -107,5 +107,67 @@ class BacklogDropTests(unittest.TestCase):
                                              total=10000, processed_until=16000))
 
 
+class KwsModelTests(unittest.TestCase):
+    """M-14 spike: gigaspeech zipformer KWS wiring helpers."""
+
+    def _fake_model_dir(self, root: Path, int8: bool = True) -> Path:
+        model = root / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+        model.mkdir(parents=True)
+        (model / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+        suffix = ".int8.onnx" if int8 else ".onnx"
+        for kind in ("encoder", "decoder", "joiner"):
+            name = f"{kind}-epoch-12-avg-2-chunk-16-left-64{suffix}"
+            (model / name).write_bytes(b"x")
+        return model
+
+    def test_kws_model_files_prefers_int8(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model = self._fake_model_dir(root, int8=True)
+            # float variants also present: int8 must win the pick order
+            for kind in ("encoder", "decoder", "joiner"):
+                (model / f"{kind}-epoch-12-avg-2-chunk-16-left-64.onnx").write_bytes(b"x")
+            files = wake_spotter.kws_model_files(model)
+            self.assertIsNotNone(files)
+            self.assertTrue(all(name.endswith(".int8.onnx") for name in files[1:]))
+
+    def test_kws_model_files_missing_dir(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertIsNone(wake_spotter.kws_model_files(Path(temp) / "nope"))
+
+    def test_baked_pieces_for_default_phrases(self):
+        self.assertEqual(wake_spotter.kws_pieces_for_phrase("Hey Hermes", "/nope"),
+                         "▁HE Y ▁HER ME S")
+        self.assertEqual(wake_spotter.kws_pieces_for_phrase("hey assistant", "/nope"),
+                         "▁HE Y ▁ LU M EN")
+        self.assertIsNone(wake_spotter.kws_pieces_for_phrase("Hey Jarvis", "/nope"))
+
+    def test_find_kws_venv_python_order(self):
+        import os
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model = self._fake_model_dir(root)
+            venv_py = root / "venv" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(wake_spotter.find_kws_venv_python(model), str(venv_py))
+                custom = root / "custom-python"
+                custom.write_text("", encoding="utf-8")
+                with mock.patch.dict(os.environ,
+                                     {"REALMHEART_KWS_PYTHON": str(custom)}):
+                    self.assertEqual(wake_spotter.find_kws_venv_python(model),
+                                     str(custom))
+
+    def test_kws_result_keyword_normalizes(self):
+        self.assertEqual(wake_spotter.kws_result_keyword("HEY_HERMES"), "HEY HERMES")
+        self.assertEqual(wake_spotter.kws_result_keyword("  hey   assistant "),
+                         "HEY LUMEN")
+
+
 if __name__ == "__main__":
     unittest.main()

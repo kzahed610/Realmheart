@@ -58,6 +58,11 @@ struct VoiceConfig {
     // voice_configure enables voice; a pre-existing voice.json without
     // the field migrates to enabled (it was explicitly set up).
     bool enabled = false;
+    // H-03 (owner middle option 2026-12-30): a pre-flag voice.json
+    // migrates to enabled=true AND sets this so the widget can give a
+    // loud one-time notice (then persists the explicit field, so it
+    // never repeats). Not serialized.
+    bool migrated_legacy_enabled = false;
     VoiceEngineConfig wake;
     VoiceEngineConfig stt;
     VoiceEngineConfig tts;
@@ -89,6 +94,14 @@ struct VoiceConfig {
     [[nodiscard]] std::string to_json() const;
     [[nodiscard]] bool from_json(const std::string& text, std::string& error);
 };
+
+// Wake KWS model (M-14 spike winner, owner 2026-12-30): sherpa-onnx
+// zipformer-gigaspeech 3.3M int8 set. Directory name under
+// companion_voice_models_dir(Wake); wake.local_model_path points here
+// and the spotter streams it as the primary listener (Parakeet
+// confirms hits + strided fallback windows). See WAKE_BUDGET.md.
+inline constexpr const char* kWakeKwsModelDirName =
+    "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
 
 // Pocket TTS (Kyutai) suggested local TTS: the 18.2M-parameter English
 // model (`english_18m_2026-10`: 15.6M flow LM + 2.6M decoder) run by the

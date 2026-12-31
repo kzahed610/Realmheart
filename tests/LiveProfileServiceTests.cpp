@@ -386,7 +386,8 @@ void test_runner_roundtrip() {
     const auto profile = store.read_profile();
     require(profile.has_value(), "profile readable after run");
     if (profile.has_value()) {
-        require(live_estimate_tokens(*profile) <= 2000, "profile within 2000 tokens");
+        require(live_estimate_tokens(*profile) <= kLiveProfileMaxTokens,
+                "profile within the 3000-token cap (N-03)");
         require(!profile->starts_with("You are the voice of the user's assistant."),
                 "profile body has no snippet (snippet lives in persona)");
         require(profile->find("Profile fact number 0") != std::string::npos,

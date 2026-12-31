@@ -17,8 +17,8 @@ struct HyprlandSessionWindow {
     int focus_history_id = std::numeric_limits<int>::max();
     bool active = false;
     bool fullscreen = false; // H-01 quiet-policy producer input
-    // Screen geometry for point_at element lists (additive;
-    // has_geometry=false when Hyprland didn't report at/size).
+    // Screen geometry (additive; has_geometry=false when
+    // Hyprland didn't report at/size).
     int at_x = 0;
     int at_y = 0;
     int width = 0;

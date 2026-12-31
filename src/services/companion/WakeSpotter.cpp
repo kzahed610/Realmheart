@@ -22,6 +22,10 @@ struct WakeSpotter::State {
     bool ready = false;
     bool running = false;
     bool stopping = false;
+    // NM-9: bumped at every stop/start boundary; async callbacks from
+    // a previous helper generation check it and go inert.
+    std::uint64_t generation = 0;
+    void* pending_stop = nullptr; // StopJob* (cpp-local), while winding down
 };
 
 namespace {
@@ -42,14 +46,16 @@ void read_line_more(const std::shared_ptr<WakeSpotter::State>& state);
 
 struct LineHolder {
     std::shared_ptr<WakeSpotter::State> state;
+    std::uint64_t generation = 0;
 };
 
 void on_line(GObject* source, GAsyncResult* result, gpointer data) {
     auto* holder = static_cast<LineHolder*>(data);
     std::shared_ptr<WakeSpotter::State> state = holder->state;
+    const std::uint64_t generation = holder->generation;
     delete holder;
-    if (!state->running) {
-        return;
+    if (generation != state->generation || !state->running) {
+        return; // stale helper (async stop/restart overlap): inert
     }
     GError* error = nullptr;
     gchar* line = g_data_input_stream_read_line_finish(
@@ -87,7 +93,7 @@ void read_line_more(const std::shared_ptr<WakeSpotter::State>& state) {
     if (!state->running || state->input == nullptr) {
         return;
     }
-    auto* holder = new LineHolder{state};
+    auto* holder = new LineHolder{state, state->generation};
     g_data_input_stream_read_line_async(G_DATA_INPUT_STREAM(state->input),
                                         G_PRIORITY_DEFAULT, state->cancellable,
                                         &on_line, holder);
@@ -96,6 +102,7 @@ void read_line_more(const std::shared_ptr<WakeSpotter::State>& state) {
 struct WriteHolder {
     std::shared_ptr<WakeSpotter::State> state;
     GBytes* bytes = nullptr; // owned until the write completes
+    std::uint64_t generation = 0;
 };
 
 void pump_writes(const std::shared_ptr<WakeSpotter::State>& state);
@@ -104,7 +111,21 @@ void on_written(GObject* source, GAsyncResult* result, gpointer data) {
     auto* holder = static_cast<WriteHolder*>(data);
     std::shared_ptr<WakeSpotter::State> state = holder->state;
     GBytes* bytes = holder->bytes;
+    const std::uint64_t generation = holder->generation;
     delete holder;
+    if (generation != state->generation) {
+        // Stale write from the previous helper: just release the bytes;
+        // the new generation owns write_in_flight/pump state.
+        if (bytes != nullptr) {
+            g_bytes_unref(bytes);
+        }
+        GError* ignored = nullptr;
+        (void)g_output_stream_write_finish(G_OUTPUT_STREAM(source), result, &ignored);
+        if (ignored != nullptr) {
+            g_error_free(ignored);
+        }
+        return;
+    }
     state->write_in_flight = false;
     GError* error = nullptr;
     (void)g_output_stream_write_finish(G_OUTPUT_STREAM(source), result, &error);
@@ -128,13 +149,120 @@ void pump_writes(const std::shared_ptr<WakeSpotter::State>& state) {
     GBytes* bytes = state->write_queue.front();
     state->write_queue.pop_front();
     state->write_in_flight = true;
-    auto* holder = new WriteHolder{state, bytes};
+    auto* holder = new WriteHolder{state, bytes, state->generation};
     gsize size = 0;
     const gconstpointer data = g_bytes_get_data(bytes, &size);
     g_output_stream_write_async(G_OUTPUT_STREAM(state->output),
                                 const_cast<gpointer>(data), size,
                                 G_PRIORITY_DEFAULT, state->cancellable, &on_written,
                                 holder);
+}
+
+// NM-9: shared graceful-stop escalation (stdin close -> 5s SIGTERM ->
+// 7s force-exit) driven entirely by main-context callbacks. The job
+// owns the old process/input/cancellable refs; state_ fields are
+// cleared at begin so a fresh start() can spawn immediately.
+struct StopJob {
+    std::shared_ptr<WakeSpotter::State> state;
+    GSubprocess* process = nullptr;
+    GDataInputStream* input = nullptr;
+    GCancellable* cancellable = nullptr;
+    guint term_source = 0;
+    guint kill_source = 0;
+    GMainLoop* loop = nullptr; // blocking stop() only
+};
+
+void finish_stop_job(StopJob* job) {
+    const auto state = job->state;
+    if (job->term_source != 0) {
+        g_source_remove(job->term_source);
+    }
+    if (job->kill_source != 0) {
+        g_source_remove(job->kill_source);
+    }
+    if (state->pending_stop == job) {
+        state->pending_stop = nullptr;
+        if (state->process == nullptr) {
+            state->stopping = false;
+        }
+    }
+    if (job->input != nullptr) {
+        g_object_unref(job->input);
+    }
+    if (job->cancellable != nullptr) {
+        g_object_unref(job->cancellable);
+    }
+    if (job->process != nullptr) {
+        g_object_unref(job->process);
+    }
+    if (job->loop != nullptr) {
+        g_main_loop_quit(job->loop);
+    }
+    delete job;
+}
+
+void on_stop_wait_done(GObject* source, GAsyncResult* result, gpointer data) {
+    auto* job = static_cast<StopJob*>(data);
+    GError* error = nullptr;
+    (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
+    if (error != nullptr) {
+        g_error_free(error);
+    }
+    finish_stop_job(job);
+}
+
+gboolean escalate_term(gpointer data) {
+    auto* job = static_cast<StopJob*>(data);
+    job->term_source = 0;
+    g_subprocess_send_signal(job->process, SIGTERM);
+    return G_SOURCE_REMOVE;
+}
+
+gboolean escalate_kill(gpointer data) {
+    auto* job = static_cast<StopJob*>(data);
+    job->kill_source = 0;
+    g_subprocess_force_exit(job->process);
+    return G_SOURCE_REMOVE;
+}
+
+// Begin (or return the in-flight) graceful stop. H-07 rationale kept:
+// closing stdin lets the helper exit + reap its server grandchild;
+// SIGTERM (helper turns it into clean SystemExit) only after grace,
+// force-exit last. Returns nullptr when nothing is running.
+StopJob* begin_stop(const std::shared_ptr<WakeSpotter::State>& state) {
+    if (state->pending_stop != nullptr) {
+        return static_cast<StopJob*>(state->pending_stop);
+    }
+    if (state->process == nullptr) {
+        return nullptr;
+    }
+    state->stopping = true;
+    state->running = false;
+    state->ready = false;
+    ++state->generation; // stale line/write callbacks go inert
+    if (state->cancellable != nullptr) {
+        g_cancellable_cancel(state->cancellable);
+    }
+    while (!state->write_queue.empty()) {
+        g_bytes_unref(state->write_queue.front());
+        state->write_queue.pop_front();
+    }
+    auto* job = new StopJob{state, state->process, state->input,
+                            state->cancellable};
+    state->pending_stop = job;
+    state->process = nullptr;
+    state->input = nullptr;
+    state->output = nullptr; // owned by the process object; job cleanup unrefs it
+    state->cancellable = nullptr;
+    state->write_in_flight = false;
+    if (GOutputStream* out = g_subprocess_get_stdin_pipe(job->process);
+        out != nullptr) {
+        g_output_stream_close(out, nullptr, nullptr);
+    }
+    g_subprocess_wait_async(job->process, nullptr, &on_stop_wait_done, job);
+    job->term_source = g_timeout_add(5000, &escalate_term, job);
+    job->kill_source = g_timeout_add(7000, &escalate_kill, job);
+    return job;
 }
 
 [[nodiscard]] std::filesystem::path exe_dir() {
@@ -182,9 +310,11 @@ std::filesystem::path WakeSpotter::resolve_helper_path() {
 
 bool WakeSpotter::start(const std::filesystem::path& stt_model_path,
                         const std::filesystem::path& server_bin, const std::string& phrase,
+                        const std::filesystem::path& kws_model_dir,
                         WakeCallback on_wake, ReadyCallback on_ready, ErrorCallback on_error,
                         const std::filesystem::path& helper_override) {
-    stop();
+    stop_async(); // NM-9: never block the caller on the old helper
+    ++state_->generation;
     state_->on_wake = std::move(on_wake);
     state_->on_ready = std::move(on_ready);
     state_->on_error = std::move(on_error);
@@ -209,13 +339,25 @@ bool WakeSpotter::start(const std::filesystem::path& stt_model_path,
     const std::string model_arg = stt_model_path.string();
     const std::string server_arg = server_bin.string();
     const std::string helper_arg = helper.string();
+    const std::string kws_arg = kws_model_dir.string();
     GError* error = nullptr;
-    GSubprocess* process = g_subprocess_new(
-        static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
-                                      G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                      G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-        &error, python, helper_arg.c_str(), "--server-bin", server_arg.c_str(),
-        "--stt-model", model_arg.c_str(), "--phrase", phrase.c_str(), nullptr);
+    GSubprocess* process = nullptr;
+    if (kws_arg.empty()) {
+        process = g_subprocess_new(
+            static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                          G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                          G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+            &error, python, helper_arg.c_str(), "--server-bin", server_arg.c_str(),
+            "--stt-model", model_arg.c_str(), "--phrase", phrase.c_str(), nullptr);
+    } else {
+        process = g_subprocess_new(
+            static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                          G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                          G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+            &error, python, helper_arg.c_str(), "--server-bin", server_arg.c_str(),
+            "--stt-model", model_arg.c_str(), "--phrase", phrase.c_str(),
+            "--kws-model-dir", kws_arg.c_str(), nullptr);
+    }
     g_free(python);
     if (process == nullptr) {
         const std::string message =
@@ -255,85 +397,28 @@ void WakeSpotter::feed(const std::int16_t* samples, std::size_t count) {
     pump_writes(state_);
 }
 
+void WakeSpotter::stop_async() {
+    if (state_ == nullptr) {
+        return;
+    }
+    (void)begin_stop(state_);
+}
+
 void WakeSpotter::stop() {
     if (state_ == nullptr) {
         return;
     }
-    state_->stopping = true;
-    state_->running = false;
-    state_->ready = false;
-    if (state_->cancellable != nullptr) {
-        g_cancellable_cancel(state_->cancellable);
+    StopJob* job = begin_stop(state_);
+    if (job == nullptr) {
+        state_->stopping = false;
+        return;
     }
-    while (!state_->write_queue.empty()) {
-        g_bytes_unref(state_->write_queue.front());
-        state_->write_queue.pop_front();
-    }
-    if (state_->process != nullptr) {
-        // H-07: graceful stop first. SIGKILL (the old force_exit path)
-        // skips the helper's finally, orphaning the parakeet-server
-        // grandchild on every stop. Closing stdin gives the helper EOF:
-        // its main loop exits and its finally reaps the server. Escalate
-        // SIGTERM (helper turns it into a clean SystemExit) only after a
-        // grace window, and force-exit only as the last resort.
-        if (state_->output != nullptr) {
-            g_output_stream_close(state_->output, nullptr, nullptr);
-        }
-        struct ExitWait {
-            GMainLoop* loop = nullptr;
-            bool exited = false;
-        };
-        ExitWait wait{g_main_loop_new(nullptr, FALSE), false};
-        const auto on_wait_done = [](GObject* source, GAsyncResult* result,
-                                     gpointer data) {
-            auto* ctx = static_cast<ExitWait*>(data);
-            GError* error = nullptr;
-            (void)g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
-            if (error != nullptr) {
-                g_error_free(error);
-            }
-            ctx->exited = true;
-            g_main_loop_quit(ctx->loop);
-        };
-        const auto on_timeout = [](gpointer data) {
-            g_main_loop_quit(static_cast<GMainLoop*>(data));
-            return G_SOURCE_REMOVE;
-        };
-        g_subprocess_wait_async(state_->process, nullptr, on_wait_done, &wait);
-        const auto run_for = [&wait, &on_timeout](guint timeout_ms) {
-            const guint source_id = g_timeout_add(timeout_ms, on_timeout, wait.loop);
-            g_main_loop_run(wait.loop);
-            // If the wait completed first, the timeout is still armed:
-            // remove it. If the timeout fired, it self-removed (G_SOURCE_REMOVE).
-            if (wait.exited) {
-                g_source_remove(source_id);
-            }
-        };
-        run_for(5000); // stdin-close grace: helper exits, reaps its server
-        if (!wait.exited) {
-            g_subprocess_send_signal(state_->process, SIGTERM);
-            run_for(2000);
-        }
-        if (!wait.exited) {
-            g_subprocess_force_exit(state_->process);
-            // Exit is now guaranteed; run without a timeout to reap.
-            g_main_loop_run(wait.loop);
-        }
-        g_main_loop_unref(wait.loop);
-        g_object_unref(state_->process);
-        state_->process = nullptr;
-    }
-    if (state_->input != nullptr) {
-        g_object_unref(state_->input);
-        state_->input = nullptr;
-    }
-    state_->output = nullptr; // owned by the process object
-    if (state_->cancellable != nullptr) {
-        g_object_unref(state_->cancellable);
-        state_->cancellable = nullptr;
-    }
-    state_->write_in_flight = false;
-    state_->stopping = false;
+    // Blocking path (destructor/teardown only): pump until the shared
+    // async escalation finishes the job (finish_stop_job quits us).
+    job->loop = g_main_loop_new(nullptr, FALSE);
+    GMainLoop* loop = job->loop;
+    g_main_loop_run(loop);
+    g_main_loop_unref(loop);
 }
 
 bool WakeSpotter::ready() const {

@@ -47,6 +47,9 @@ inline constexpr const char* kLiveProfileSnippet =
 // profile Realmheart stores Realmheart-side and injects into the live
 // system instruction. Refresh is hash-driven (LiveMemoryStore fingerprints
 // the sources); stale profiles keep serving until regeneration succeeds.
+// N-03 (owner 2026-12-30): the cap is exactly this bound — generation,
+// truncation, and validation all share it.
+inline constexpr std::size_t kLiveProfileMaxTokens = 3000;
 
 // Default-profile personality sources under the Hermes home
 // ($HERMES_HOME or ~/.hermes), existing files only, in prompt order.

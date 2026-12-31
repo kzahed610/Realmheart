@@ -24,6 +24,14 @@ spec = importlib.util.spec_from_file_location("gate_route", SCRIPT)
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
+# Test isolation (2026-12-31): PASS/reminder process() calls attempt a
+# REAL card delivery to the companion socket. Without this, the
+# reminder-route tests queued live reminder pills on the owner's
+# widget (gate-…/rem-x fixtures, journal 21:43 + 22:54 on 2026-12-30).
+# Tests that verify the wire format override the env to a fake socket.
+os.environ.setdefault("REALMHEART_COMPANION_SOCK",
+                      "/tmp/realmheart-test-no-such.sock")
+
 
 def write_rules(root: Path, text: str) -> None:
     (root / "config").mkdir(parents=True, exist_ok=True)

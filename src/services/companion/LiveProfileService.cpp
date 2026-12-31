@@ -82,7 +82,7 @@ std::string build_live_profile_prompt(
            "- Drop text-only style rules (markdown, emoji, code formatting). "
            "Keep rules that affect speech.\n\n"
            "FORMAT\n"
-           "Use these headings, skip empty ones, stay under about 1800 tokens:\n"
+           "Use these headings, skip empty ones, stay under about 2800 tokens:\n"
            "IDENTITY: your name, role and relationship to the user; the user's "
            "name, preferred address and language.\n"
            "PERSONALITY: tone, humor, energy, and when the mood shifts (e.g. "
@@ -187,10 +187,11 @@ void LiveProfileJob::run_async(std::filesystem::path store_dir,
             return;
         }
         // Snippet lives in the persona (single copy); profile.txt is body only.
-        const std::string capped = cap_live_summary_text(reply_text, 2000);
+        const std::string capped = cap_live_summary_text(reply_text, kLiveProfileMaxTokens);
         LiveMemoryStore store(store_dir);
         std::string validation_error;
-        if (!LiveMemoryStore::validate_profile_text(capped, 2000, validation_error)) {
+        if (!LiveMemoryStore::validate_profile_text(capped, kLiveProfileMaxTokens,
+                                                    validation_error)) {
             cleanup();
             finish(false, "generated profile invalid");
             return;

@@ -172,15 +172,16 @@ VoiceEngineConfig& VoiceConfig::for_kind(VoiceEngineKind kind) {
 VoiceConfig VoiceConfig::suggested_defaults() {
     VoiceConfig config;
     config.enabled = false; // H-03: text-only until explicitly enabled
-    config.wake.phrase = "Hey Assistant";
-    // L-27: the windowed-ASR spotter verifies phrases against the STT
-    // stack (spotter_server probes the STT model + parakeet-server);
-    // there is no sherpa KWS model. The old default pointed at a
-    // sherpa directory nothing downloads or probes — repurposed to
-    // the asset the spotter actually needs. (Phrase unchanged per
-    // owner direction: wake-word rebase is parked separately.)
+    // M-23 (owner 2026-12-30): shipped code default is "Hey Hermes".
+    // Existing live configs keep whatever phrase they already saved
+    // (the owner's own setup stays "Hey Assistant" until he changes it).
+    config.wake.phrase = "Hey Hermes";
+    // M-14 (owner 2026-12-30): dedicated KWS model dir is the wake
+    // asset (sherpa-onnx zipformer-gigaspeech 3.3M). The spotter
+    // streams it as primary and confirms hits with the STT stack;
+    // wake setup pulls this model AND the Parakeet stack.
     config.wake.local_model_path =
-        (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
+        (companion_voice_models_dir(VoiceEngineKind::Wake) / kWakeKwsModelDirName).string();
     config.stt.local_command = "parakeet-cli transcribe --model {model} --input {wav} --decoder tdt --json";
     config.stt.local_model_path =
         (companion_voice_models_dir(VoiceEngineKind::Stt) / "tdt_ctc-110m-q8_0.gguf").string();
@@ -373,8 +374,10 @@ bool VoiceConfig::from_json(const std::string& text, std::string& error) {
         next.enabled = enabled_field->as_bool();
     } else {
         // Migration: a voice.json predating the flag was explicitly set
-        // up by its owner — keep voice on rather than silently muting it.
+        // up by its owner — keep voice on rather than silently muting it,
+        // and flag it so the surface gives a loud one-time notice.
         next.enabled = true;
+        next.migrated_legacy_enabled = true;
     }
     *this = std::move(next);
     return true;

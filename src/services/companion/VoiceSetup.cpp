@@ -31,6 +31,18 @@ constexpr const char* kSttModelSha256 =
     "614feee3a990cf0e672b0314f4da0c80ae8da9094507f5ccb7c42e43b5fc5a12";
 constexpr const char* kSttModelName = "tdt_ctc-110m-q8_0.gguf";
 constexpr const char* kSttBinaryName = "parakeet-cli";
+// M-14 spike winner (2026-12-30): sherpa-onnx KWS zipformer-gigaspeech
+// 3.3M tarball (GitHub kws-models release), SHA-256 pinned from the
+// measured download. Contains float + int8 encoder/decoder/joiner.
+constexpr const char* kWakeKwsUrl =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
+    "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
+constexpr const char* kWakeKwsSha256 =
+    "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a";
+constexpr const char* kWakeKwsEncoderInt8 =
+    "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx";
+constexpr const char* kWakeKwsEncoderFloat =
+    "encoder-epoch-12-avg-2-chunk-16-left-64.onnx";
 
 [[nodiscard]] bool cancelled_now(const std::atomic<bool>* cancelled) {
     return cancelled != nullptr && cancelled->load();
@@ -302,7 +314,110 @@ std::optional<std::filesystem::path> spotter_server(const VoiceConfig& config) {
 
 VoiceSizeCaps voice_size_caps() {
     return VoiceSizeCaps{256ull * 1024 * 1024, 512ull * 1024 * 1024,
-                         32ull * 1024 * 1024, 256ull * 1024 * 1024};
+                         32ull * 1024 * 1024, 256ull * 1024 * 1024,
+                         64ull * 1024 * 1024};
+}
+
+namespace {
+
+[[nodiscard]] bool wake_kws_dir_ready(const std::filesystem::path& dir) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(dir / "tokens.txt", ec) &&
+           (std::filesystem::is_regular_file(dir / kWakeKwsEncoderInt8, ec) ||
+            std::filesystem::is_regular_file(dir / kWakeKwsEncoderFloat, ec));
+}
+
+// Best-effort KWS python runtime (sherpa-onnx + sentencepiece in a
+// venv beside the model). Provisioned by REAL wake setups (installer
+// CLI / widget setup thread, i.e. no injected test fetcher) unless
+// REALMHEART_KWS_VENV=0; unit tests pass fake fetchers and skip pip.
+// Failures degrade to Parakeet-only spotting, never a setup failure.
+[[nodiscard]] std::string ensure_wake_kws_venv(const std::filesystem::path& wake_models_dir,
+                                               const std::atomic<bool>* cancelled,
+                                               bool allow_provision) {
+    const char* gate = std::getenv("REALMHEART_KWS_VENV");
+    if (!allow_provision || (gate != nullptr && std::string(gate) == "0")) {
+        return "KWS venv not provisioned (Parakeet-only spotting remains; "
+               "rerun wake setup with REALMHEART_KWS_VENV=1 to install "
+               "the sherpa-onnx runtime)";
+    }
+    const std::filesystem::path venv = wake_models_dir / "venv";
+    const std::filesystem::path venv_python = venv / "bin" / "python";
+    core::CommandOptions options;
+    options.max_output_bytes = 256 * 1024;
+    options.deadline = std::chrono::seconds(900);
+    if (cancelled != nullptr) {
+        options.cancelled = [cancelled]() { return cancelled->load(); };
+    }
+    if (std::filesystem::is_regular_file(venv_python)) {
+        const core::CommandResult probe = core::run_capture(
+            {venv_python.string(), "-c",
+             "import sherpa_onnx, sentencepiece"},
+            options);
+        if (probe.succeeded()) {
+            return "KWS venv ready";
+        }
+    } else {
+        const core::CommandResult made =
+            core::run_capture({"python3", "-m", "venv", venv.string()}, options);
+        if (!made.succeeded()) {
+            return "KWS venv creation failed (Parakeet-only spotting remains)";
+        }
+    }
+    const core::CommandResult pip = core::run_capture(
+        {venv_python.string(), "-m", "pip", "install", "--quiet",
+         "sherpa-onnx==2.0.4", "sentencepiece"},
+        options);
+    if (!pip.succeeded()) {
+        return "KWS venv pip install failed (Parakeet-only spotting remains)";
+    }
+    return "KWS venv ready";
+}
+
+} // namespace
+
+VoiceSetupResult pull_wake_kws_model(const std::filesystem::path& models_dir,
+                                     VoiceFetcher fetcher, VoiceExtractor extractor,
+                                     const std::atomic<bool>* cancelled) {
+    const std::filesystem::path dest = models_dir / kWakeKwsModelDirName;
+    if (wake_kws_dir_ready(dest)) {
+        return setup_ok("wake",
+                        "wake KWS model ready (" + dest.string() + ")",
+                        dest);
+    }
+    if (cancelled_now(cancelled)) {
+        return setup_cancelled("wake");
+    }
+    if (!fetcher) {
+        fetcher = default_voice_fetcher(cancelled);
+    }
+    if (!extractor) {
+        extractor = default_voice_extractor(cancelled);
+    }
+    const std::filesystem::path archive =
+        models_dir / (std::string(kWakeKwsModelDirName) + ".tar.bz2");
+    std::string error;
+    if (!fetch_verified(kWakeKwsUrl, archive, kWakeKwsSha256,
+                        voice_size_caps().wake_kws_max_bytes, 900, fetcher,
+                        cancelled, error)) {
+        return setup_error("wake", error);
+    }
+    if (!extractor(archive.string(), models_dir.string(), error)) {
+        return setup_error("wake", "extract failed for " + archive.string() + ": " + error);
+    }
+    if (!wake_kws_dir_ready(dest)) {
+        return setup_error("wake", "extracted KWS model incomplete: " + dest.string());
+    }
+    return setup_ok("wake", "wake KWS model ready (" + dest.string() + ")", dest);
+}
+
+std::optional<std::filesystem::path> wake_kws_model_dir(const VoiceConfig& config) {
+    const VoiceEngineConfig& wake = config.for_kind(VoiceEngineKind::Wake);
+    const std::filesystem::path dir(expand_home_path(wake.local_model_path));
+    if (wake_kws_dir_ready(dir)) {
+        return dir;
+    }
+    return std::nullopt;
 }
 
 VoiceSetupResult pull_stt_stack(const std::filesystem::path& models_dir,
@@ -655,10 +770,14 @@ VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
                               const std::atomic<bool>* cancelled) {
     switch (kind) {
         case VoiceEngineKind::Wake: {
-            // The spotter verifies wake phrases with the Parakeet server
-            // from the STT stack; wake setup therefore ensures that stack
-            // (the KWS-model pull was evaluated and rejected on recall).
+            // M-14 hybrid spotter: KWS model (primary) + Parakeet stack
+            // (confirm/fallback). Wake setup ensures BOTH; the Parakeet
+            // stack result still gates success, KWS absence degrades
+            // to Parakeet-only spotting with an honest detail note.
             const VoiceEngineConfig& stt = config.for_kind(VoiceEngineKind::Stt);
+            const bool live_fetch = !fetcher; // real CLI/widget setup vs tests
+            VoiceFetcher wake_fetcher = fetcher;
+            VoiceExtractor wake_extractor = extractor;
             VoiceSetupResult result = pull_stt_stack(
                 companion_voice_models_dir(VoiceEngineKind::Stt),
                 std::move(fetcher), std::move(extractor), cancelled,
@@ -667,6 +786,24 @@ VoiceSetupResult setup_engine(VoiceEngineKind kind, const VoiceConfig& config,
             // and rewire keying read "wake" for a wake setup, not the
             // delegated stack's "stt" results.
             result.engine = "wake";
+            if (!result.ok) {
+                return result;
+            }
+            const std::filesystem::path wake_models =
+                companion_voice_models_dir(VoiceEngineKind::Wake);
+            const VoiceSetupResult kws = pull_wake_kws_model(
+                wake_models, std::move(wake_fetcher), std::move(wake_extractor),
+                cancelled);
+            if (kws.ok) {
+                const std::string venv_note =
+                    ensure_wake_kws_venv(wake_models, cancelled, live_fetch);
+                result.detail += "; wake KWS ready (" + kws.installed_path + "; " +
+                                 venv_note + ")";
+                result.installed_path = kws.installed_path;
+            } else {
+                result.detail += "; wake KWS unavailable (" + kws.error +
+                                 ") — Parakeet window spotting only";
+            }
             return result;
         }
         case VoiceEngineKind::Stt: {

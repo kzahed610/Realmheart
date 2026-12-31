@@ -37,10 +37,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") == "Bearer test-key":
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"data":[]}')
+            self.wfile.write(b'{"data":[{"id":"whisper-1"},{"id":"tts-1"}]}')
         else:
             self.send_response(401)
             self.end_headers()
+
+    def do_POST(self):  # noqa: N802 (http.server API)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.headers.get("Authorization") != "Bearer test-key":
+            self.send_response(401)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.end_headers()
+        if self.path.endswith("/audio/transcriptions"):
+            self.wfile.write(b'{"text": "test transcript"}')
+        else:
+            self.wfile.write(b"RIFF" + b"\x00" * 500)
 
     def log_message(self, *args):  # silence test server
         pass
@@ -145,8 +160,10 @@ class InstallVoiceSetupTests(unittest.TestCase):
             cfg,
             state,
             interactive=interactive,
+            consented=answers.pop("consented", True),
             input_fn=fake_input,
-            getpass_fn=lambda _p: answers.get("key", ""),
+            getpass_fn=lambda p: answers.get("gemini_key", "")
+            if "Gemini" in p else answers.get("key", ""),
             emit=lambda _m: None,
         )
         return summary, cfg, state
@@ -161,6 +178,23 @@ class InstallVoiceSetupTests(unittest.TestCase):
             self.assertTrue(summary["wake"]["ok"])
             calls = binary.log.read_text(encoding="utf-8").split()
             self.assertEqual(calls, ["stt", "tts", "wake"])
+
+    def test_interactive_decline_downloads_nothing_n01(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = _FakeBinary(root)
+            summary, _, _ = self._run(root, binary.path, {"_order": ["n"]})
+            self.assertIn("skipped", summary["voice_setup"]["detail"])
+            self.assertFalse(binary.log.exists())
+
+    def test_noninteractive_without_consent_downloads_nothing_n01(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = _FakeBinary(root)
+            summary, _, _ = self._run(
+                root, binary.path, {"consented": False}, interactive=False)
+            self.assertIn("skipped", summary["voice_setup"]["detail"])
+            self.assertFalse(binary.log.exists())
 
     def test_local_failure_records_request_for_hermes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -196,7 +230,7 @@ class InstallVoiceSetupTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
         answers = {
-            "_order": ["c", endpoint, "whisper-1", "l"],
+            "_order": ["y", "c", endpoint, "whisper-1", "l"],
             "key": "test-key",
         }
         with tempfile.TemporaryDirectory() as temp:
@@ -216,7 +250,7 @@ class InstallVoiceSetupTests(unittest.TestCase):
 
     def test_cloud_probe_failure_writes_nothing(self) -> None:
         answers = {
-            "_order": ["c", "http://127.0.0.1:1/v1", "whisper-1", "l"],
+            "_order": ["y", "c", "http://127.0.0.1:1/v1", "whisper-1", "l"],
             "key": "test-key",
         }
         with tempfile.TemporaryDirectory() as temp:
@@ -226,6 +260,89 @@ class InstallVoiceSetupTests(unittest.TestCase):
             self.assertFalse(summary["stt"]["ok"])
             self.assertFalse(voice_json_path(state).exists())
             self.assertFalse(companion_env_path(state).exists())
+
+
+class InstallerFlowGapTests(unittest.TestCase):
+    """2026-12-31 owner spec: model list + custom override, Gemini
+    ask, final verification report."""
+
+    def _cloud_server(self):
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/v1"
+
+    def _run(self, root: Path, binary, answers: dict, interactive=True, **kw):
+        cfg = root / "cfg"; state = root / "state"
+        prompts = iter(answers.pop("_order", []))
+        def fake_input(prompt: str) -> str:
+            return answers.get(prompt, next(prompts, ""))
+        summary = run_install_voice_setup(
+            binary, cfg, state, interactive=interactive,
+            consented=answers.pop("consented", True),
+            input_fn=fake_input,
+            getpass_fn=lambda pr: answers.get("gemini_key", "")
+            if "Gemini" in pr else answers.get("key", ""),
+            emit=lambda _m: None, **kw)
+        return summary, cfg, state
+
+    def test_cloud_model_list_pick_by_number(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = _FakeBinary(root)
+            endpoint = self._cloud_server()
+            answers = {"_order": ["y", "c", endpoint, "1", "l"], "key": "test-key"}
+            summary, _, state = self._run(root, binary.path, answers)
+            self.assertTrue(summary["stt"]["ok"])
+            data = json.loads(voice_json_path(state).read_text())
+            self.assertEqual(data["stt"]["cloud_model"], "whisper-1")
+            self.assertTrue(data["stt"]["endpoint"].endswith("/audio/transcriptions"))
+
+    def test_cloud_custom_model_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = _FakeBinary(root)
+            endpoint = self._cloud_server()
+            answers = {"_order": ["y", "c", endpoint, "my-custom-model", "l"],
+                       "key": "test-key"}
+            summary, _, state = self._run(root, binary.path, answers)
+            self.assertTrue(summary["stt"]["ok"])
+            data = json.loads(voice_json_path(state).read_text())
+            self.assertEqual(data["stt"]["cloud_model"], "my-custom-model")
+
+    def test_gemini_key_ask_writes_env_and_models(self) -> None:
+        from unittest import mock as _mock
+        from realmheart_installer import voice_setup as _vs
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = _FakeBinary(root)
+            answers = {"_order": ["y", "l", "l", "", ""],
+                       "gemini_key": "test-key"}
+            with _mock.patch.object(_vs, "fetch_cloud_models",
+                                    return_value=(True, [], "ok")):
+                summary, cfg, state = self._run(root, binary.path, answers)
+            self.assertTrue(summary["gemini"]["ok"], summary)
+            env_text = companion_env_path(state).read_text()
+            self.assertIn("GEMINI_API_KEY=test-key", env_text)
+            data = json.loads(voice_json_path(state).read_text())
+            self.assertEqual(data["live"]["model"], "gemini-4-live")
+            rules = (cfg / "realmheart" / "proactivity" / "config"
+                     / "gate-rules.yaml").read_text()
+            self.assertIn("model: gemini-3.5-flash-lite", rules)
+
+    def test_final_verification_report_on_missing_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = _FakeBinary(root)  # installs nothing on disk
+            summary, cfg, _ = self._run(root, binary.path, {}, interactive=False)
+            self.assertTrue(summary["stt"]["ok"])  # setup claimed ok
+            self.assertFalse(summary["verification"]["ok"])
+            report = (cfg / "realmheart" / "proactivity" / "state"
+                      / "voice-setup-request-final-verification.json")
+            self.assertTrue(report.is_file())
+            self.assertIn("final verification failed",
+                          json.loads(report.read_text())["error"])
 
 
 if __name__ == "__main__":

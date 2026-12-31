@@ -347,7 +347,6 @@ add_library(realmheart_ui STATIC
     src/services/companion/LiveSessionController.cpp
     src/services/companion/LiveSummaryService.cpp
     src/services/companion/LiveProfileService.cpp
-    src/ui/companion/CompanionAnnotation.cpp
     src/ui/companion/CompanionPanel.cpp
     src/ui/companion/CompanionWidget.cpp
     src/ui/NotesGeometry.cpp
@@ -1756,10 +1755,6 @@ if(BUILD_TESTING)
         src/services/companion/GatewayProtocol.cpp)
     target_link_libraries(realmheart_panel_document_tests PRIVATE PkgConfig::GIO)
     realmheart_register_test(realmheart_panel_document_tests)
-
-    add_executable(realmheart_capture_context_tests
-        tests/CaptureContextTests.cpp)
-    realmheart_register_test(realmheart_capture_context_tests)
 
     add_executable(realmheart_cursor_evader_tests
         tests/CursorEvaderTests.cpp

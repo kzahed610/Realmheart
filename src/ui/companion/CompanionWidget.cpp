@@ -895,7 +895,6 @@ CompanionController::~CompanionController() {
     alive_->store(false);
     stop_quiet_producer(); // H-01: no quiet callbacks past this point
     stop_panel_listener();
-    annotation_.reset();
     if (live_transcript_window_ != nullptr) {
         gtk_window_destroy(GTK_WINDOW(live_transcript_window_));
         live_transcript_window_ = nullptr;
@@ -1415,25 +1414,16 @@ void CompanionController::build_window() {
     auto* input_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     input_row_ = input_row;
     gtk_widget_add_css_class(input_row, "realmheart-companion-entryrow");
-    // Hybrid entry-left mark button: left-click = mark area,
-    // right-click = fullscreen capture (gesture below).
+    // Entry-left capture button: fullscreen capture only (the
+    // annotation overlay/mark-area flow was removed, NH-1).
     auto* mark_entry_button = gtk_button_new_with_label("⌗");
     gtk_widget_add_css_class(mark_entry_button, "realmheart-companion-mark-entry");
     gtk_widget_set_tooltip_text(mark_entry_button,
-                                "Mark area (right-click: fullscreen capture)");
+                                "Capture screen (fullscreen)");
     gtk_widget_set_cursor_from_name(mark_entry_button, "pointer");
     gtk_widget_set_size_request(mark_entry_button, 36, 36);
     gtk_widget_set_valign(mark_entry_button, GTK_ALIGN_CENTER);
     g_signal_connect(mark_entry_button, "clicked", G_CALLBACK(on_mark_clicked), this);
-    {
-        auto* right_gesture = gtk_gesture_click_new();
-        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right_gesture),
-                                      GDK_BUTTON_SECONDARY);
-        g_signal_connect(right_gesture, "pressed",
-                         G_CALLBACK(on_mark_right_clicked), this);
-        gtk_widget_add_controller(mark_entry_button,
-                                  GTK_EVENT_CONTROLLER(right_gesture));
-    }
     gtk_box_append(GTK_BOX(input_row), mark_entry_button);
     entry_ = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), "Message, or tap the mic and speak…");
@@ -1842,15 +1832,6 @@ void CompanionController::queue_temporal_context_trace(gint64 now_ms) {
     push_context_trace(std::move(text));
 }
 
-void CompanionController::on_evade_home_timeout(guint generation) {
-    // see_screen evade return: only the latest evade's timer wins, and
-    // only while still evaded (toggle/show paths may have homed us).
-    if (generation != evade_home_gen_ || !evader_.moved_away()) {
-        return;
-    }
-    evader_.go_home();
-    apply_evade_rect(evader_.home_rect());
-}
 
 void CompanionController::apply_effects(const std::vector<services::companion::Effect>& effects) {
     using services::companion::EffectKind;
@@ -4341,19 +4322,13 @@ void CompanionController::present_demo_inbox_card() {
 gboolean CompanionController::on_capture_flight_done(gpointer data) {
     auto* flight = static_cast<CaptureFlight*>(data);
     if (flight->alive->load()) {
-        flight->self->finish_manual_capture(std::move(*flight->outcome), flight->generation);
+        flight->self->finish_capture(std::move(*flight->outcome), flight->generation);
     }
     delete flight->outcome;
     delete flight;
     return G_SOURCE_REMOVE;
 }
 
-CompanionAnnotation& CompanionController::ensure_annotation() {
-    if (!annotation_) {
-        annotation_ = std::make_unique<CompanionAnnotation>(application_, monitor_index_);
-    }
-    return *annotation_;
-}
 
 std::string CompanionController::monitor_connector() const {
     GdkDisplay* display = gdk_display_get_default();
@@ -4452,159 +4427,13 @@ void CompanionController::apply_evade_rect(const services::companion::EvadeRect&
     set_docked_fraction(at_home ? 1.0 : 0.0);
 }
 
-std::optional<std::string> CompanionController::focused_window_class() const {
-    // M-11: the probe runs on a worker thread with a hard 2s bound —
-    // the old g_spawn_command_line_sync on the UI thread could freeze
-    // the whole shell indefinitely on a wedged hyprctl socket. Timeout
-    // or failure returns nullopt (point_at deny fails closed, M-09).
-    auto promise = std::make_shared<std::promise<std::optional<std::string>>>();
-    auto future = promise->get_future();
-    std::thread([promise]() {
-        core::CommandOptions options;
-        options.max_output_bytes = 256 * 1024;
-        const auto snapshot = services::HyprlandSession::read(options);
-        std::optional<std::string> result;
-        if (snapshot.available) {
-            for (const auto& window : snapshot.windows) {
-                if (window.active && !window.app_id.empty()) {
-                    result = window.app_id;
-                    break;
-                }
-            }
-        }
-        try {
-            promise->set_value(result);
-        } catch (...) {
-            // Reader abandoned after timeout; a late set on a broken
-            // promise is harmless but must not escape the thread.
-        }
-    }).detach();
-    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        return std::nullopt;
-    }
-    return future.get();
-}
-
-std::optional<services::HyprlandSessionSnapshot>
-CompanionController::hyprland_snapshot_bounded() const {
-    // Same bounded-probe pattern as focused_window_class (worker
-    // thread, hard 2s bound, UI thread never wedges on hyprctl).
-    auto promise = std::make_shared<
-        std::promise<std::optional<services::HyprlandSessionSnapshot>>>();
-    auto future = promise->get_future();
-    std::thread([promise]() {
-        core::CommandOptions options;
-        options.max_output_bytes = 256 * 1024;
-        auto snapshot = services::HyprlandSession::read(options);
-        std::optional<services::HyprlandSessionSnapshot> result;
-        if (snapshot.available) {
-            result = std::move(snapshot);
-        }
-        try {
-            promise->set_value(std::move(result));
-        } catch (...) {
-        }
-    }).detach();
-    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        return std::nullopt;
-    }
-    return future.get();
-}
-
-void CompanionController::begin_manual_capture() {
-    const std::uint64_t generation = ++annotation_gen_;
-    auto started = services::companion::CompanionEvent::annotation_mark_started();
-    started.generation = generation;
-    fire_core(started);
-    // Mark-mode evasion (behaviour slice; look/animation later): the
-    // widget stays visible but dodges the cursor via the shared
-    // CursorEvader. Tracking exists only while selecting.
-    {
-        const auto [mon_w, mon_h] = monitor_geometry_size();
-        const int widget_w = gtk_widget_get_width(window_) > 0 ? gtk_widget_get_width(window_) : kWidgetWidth;
-        const int widget_h = gtk_widget_get_height(window_) > 0 ? gtk_widget_get_height(window_) : 360;
-        evade_screen_width_ = mon_w;
-        evade_screen_height_ = mon_h;
-        evader_.reset(mon_w, mon_h, widget_w, widget_h);
-    }
-    // The silhouette morphs with POSITION, not with mark mode itself
-    // (owner preference): while the widget sits at home it keeps the
-    // docked flare, and it turns into the rounded rectangle only once
-    // evasion actually moves it away. apply_evade_rect drives that
-    // (fraction 0 when the rect differs from home), and the selection
-    // completion callback returns home, restoring the flare.
-    ensure_annotation().set_motion_callback([this](int cx, int cy) {
-        const auto rect = evader_.update(cx, cy, g_get_monotonic_time() / 1000);
-        if (evader_.should_hide()) {
-            // Boxed in: no refuge anywhere — vanish rather than sit
-            // in the user's drag box (space -> move, none -> vanish).
-            if (!evade_concealed_) {
-                evade_concealed_ = true;
-                set_revealed(false);
-            }
-            return;
-        }
-        if (evade_concealed_) {
-            evade_concealed_ = false;
-            set_revealed(true);
-        }
-        if (rect) {
-            apply_evade_rect(*rect);
-        }
-    });
-    ensure_annotation().set_avoid_callback(
-        [this](bool has_rect, int x, int y, int w, int h) {
-            evader_.set_avoid_rect(
-                has_rect ? std::optional<services::companion::EvadeRect>{
-                               services::companion::EvadeRect{x, y, w, h}}
-                         : std::nullopt);
-        });
-    ensure_annotation().begin_selection(
-        [this, generation](bool has_rect, int x, int y, int width, int height) {
-            ensure_annotation().set_motion_callback(nullptr);
-            ensure_annotation().set_avoid_callback(nullptr);
-            evader_.set_avoid_rect(std::nullopt);
-            // Marking finished: reshow if evasion concealed us, then
-            // return to the dock home.
-            if (evade_concealed_) {
-                evade_concealed_ = false;
-                set_revealed(true);
-            }
-            evader_.go_home();
-            apply_evade_rect(evader_.home_rect());
-            if (!has_rect) {
-                auto cancelled = services::companion::CompanionEvent::annotation_cancelled();
-                cancelled.generation = generation;
-                fire_core(cancelled);
-                return;
-            }
-            if (voice_debug_enabled()) {
-                g_message("voice-debug: manual selection rect %dx%d+%d+%d -> capture",
-                          width, height, x, y);
-            }
-            const int scale = monitor_scale_factor();
-            services::companion::CaptureServiceRequest request;
-            request.connector = monitor_connector();
-            request.crop = realmheart::screenshot::PixelRect{
-                x * scale, y * scale, std::max(1, width * scale), std::max(1, height * scale)};
-            // M-08: conceal the widget itself for the shot (paired via
-            // capture_concealed_, restored by finish_manual_capture),
-            // then launch through the unmap-waiting flight path.
-            capture_concealed_ = revealed_;
-            if (revealed_) {
-                set_revealed(false);
-            }
-            launch_capture_flight(request, generation);
-        });
-}
-
 void CompanionController::launch_capture_flight(
     services::companion::CaptureServiceRequest request, std::uint64_t generation) {
-    // M-08: wait until the annotation overlay has ACTUALLY unmapped
-    // (compositor commit), not a fixed sleep — the old crop path raced
-    // the hide entirely and could shoot its own selection outline and
-    // widget into the capture. 150ms floor stays as a belt; polls cap
-    // at ~1s, then capture proceeds best-effort.
+    // M-08: wait until the widget window has ACTUALLY unmapped
+    // (compositor commit), not a fixed sleep — the old path raced
+    // the hide entirely and could shoot the widget into the capture.
+    // 150ms floor stays as a belt; polls cap at ~1s, then capture
+    // proceeds best-effort. (Annotation overlay removed, NH-1.)
     auto* flight = new CaptureFlight{alive_, this, nullptr, generation};
     const auto alive = alive_;
     std::thread([flight, alive, self = this, request]() mutable {
@@ -4627,8 +4456,8 @@ void CompanionController::launch_capture_flight(
                     auto* p = static_cast<Probe*>(data);
                     {
                         std::lock_guard<std::mutex> lock(p->mutex);
-                        p->mapped = p->alive->load() && p->self->annotation_ != nullptr &&
-                                    p->self->annotation_->visible();
+                        p->mapped = p->alive->load() && p->self->window_ != nullptr &&
+                                    gtk_widget_get_mapped(p->self->window_);
                         p->ran = true;
                     }
                     p->done.notify_one();
@@ -4667,7 +4496,7 @@ void CompanionController::begin_fullscreen_capture() {
     launch_capture_flight(request, generation);
 }
 
-void CompanionController::finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
+void CompanionController::finish_capture(services::companion::CaptureServiceOutcome outcome,
                                                 std::uint64_t generation) {
     if (generation != annotation_gen_) {
         // Stale flight (widget closed / re-marked since): drop + unlink.
@@ -5222,11 +5051,6 @@ void CompanionController::on_panel_read_finish(GObject* source, GAsyncResult* re
     if (self != nullptr && state->output != nullptr) {
         services::companion::JsonValue::Object reply_object{
             {"result", services::companion::JsonValue(result_text)}};
-        if (!self->tool_screenshot_path_.empty()) {
-            reply_object.emplace_back(
-                "screenshot_path",
-                services::companion::JsonValue(self->tool_screenshot_path_));
-        }
         const services::companion::JsonValue reply(
             services::companion::JsonValue(std::move(reply_object)));
         const std::string payload = reply.dump() + "\n";
@@ -5265,6 +5089,25 @@ services::companion::VoiceConfig& CompanionController::voice_config() {
             voice_config_load_error_ = error;
             g_warning("companion voice config: %s (using suggested defaults)", error.c_str());
             voice_config_ = services::companion::VoiceConfig::suggested_defaults();
+        } else if (voice_config_.migrated_legacy_enabled && !legacy_voice_notice_shown_) {
+            // H-03 owner middle option: keep legacy voice on, but say so
+            // LOUDLY once — then persist the explicit enabled field so
+            // the notice never repeats on later starts.
+            legacy_voice_notice_shown_ = true;
+            voice_config_.migrated_legacy_enabled = false;
+            g_warning("companion voice: legacy voice.json had no explicit "
+                      "enabled field; voice stays ENABLED (migration). "
+                      "Turn it off in Settings if you do not want the mic on.");
+            std::string save_error;
+            if (!voice_config_.save_to(
+                    services::companion::companion_voice_config_path(), save_error)) {
+                g_warning("companion voice: legacy migration persist failed: %s",
+                          save_error.c_str());
+            }
+            if (g_main_context_is_owner(nullptr)) {
+                set_subtitle("Voice was enabled from an old config — turn it off "
+                             "in Settings if you don't want the microphone on");
+            }
         }
         // H-05: VoiceConfig is the single source of truth for the wake
         // phrase; sync the core reflex matcher so wake-prefixed reflex
@@ -5877,7 +5720,7 @@ bool CompanionController::start_voice_capture_only() {
             if (phase == VoicePhase::Idle) {
                 return;
             }
-            wake_spotter_.stop();
+            wake_spotter_.stop_async(); // NM-9: never freeze the UI on helper exit
             stop_tts_playback();
             ++stt_generation_;
             stt_queue_.clear();
@@ -5913,7 +5756,8 @@ void CompanionController::start_voice_spotting() {
         return; // cloud wake has no spotter in slice 2; status reports it
     }
     const auto server_bin = spotter_server(config);
-    if (!server_bin.has_value()) {
+    const auto kws_dir = wake_kws_model_dir(config);
+    if (!server_bin.has_value() && !kws_dir.has_value()) {
         return; // honest absence: voice_status reports not-ready
     }
     std::string stt_model = config.stt.local_model_path;
@@ -5928,10 +5772,12 @@ void CompanionController::start_voice_spotting() {
         return;
     }
     const bool spotting = wake_spotter_.start(
-        std::filesystem::path(stt_model), *server_bin,
+        std::filesystem::path(stt_model),
+        server_bin.has_value() ? *server_bin : std::filesystem::path{},
         // H-05: empty phrase falls back to the core matcher default
         // (single source) — never a divergent third phrase.
         config.wake.phrase.empty() ? "Hey Hermes" : config.wake.phrase,
+        kws_dir.has_value() ? *kws_dir : std::filesystem::path{},
         [this]() { on_wake_spotted(); },
         [this]() {
             // Healthy again: forget the failure streak.
@@ -6008,7 +5854,7 @@ void CompanionController::stop_voice() {
     }
     stop_tts_playback();
     voice_capture_.stop();
-    wake_spotter_.stop();
+    wake_spotter_.stop_async(); // NM-9: never freeze the UI on helper exit
     vad_.reset();
     utterance_text_.clear();
     utterance_finalizing_ = false;
@@ -6546,7 +6392,7 @@ void CompanionController::maybe_rewire_spotter_after_exchange() {
     if (!voice_config_.enabled) {
         return;
     }
-    wake_spotter_.stop();
+    wake_spotter_.stop_async(); // NM-9: never freeze the UI on helper exit
     voice_capture_.stop();
     if (voice_phase_ == VoicePhase::Spotting) {
         voice_phase_ = VoicePhase::Idle;
@@ -9187,7 +9033,6 @@ void CompanionController::tts_chunk_played(std::uint64_t generation) {
 }
 
 std::string CompanionController::dispatch_panel_payload(const std::string& line) {
-    tool_screenshot_path_.clear();
     // M-11: never-raise boundary. The socket is the untrusted-input
     // seam (agent-supplied JSON/documents); an escaping exception
     // (e.g. bad_alloc under a maximal payload) would terminate the
@@ -9200,22 +9045,6 @@ std::string CompanionController::dispatch_panel_payload(const std::string& line)
     } catch (...) {
         return "Error: companion surface failure (unknown)";
     }
-}
-
-namespace {
-struct EvadeHomeRequest {
-    CompanionController* self = nullptr;
-    guint generation = 0;
-};
-} // namespace
-
-gboolean CompanionController::on_evade_home_timeout_cb(gpointer data) {
-    auto* request = static_cast<EvadeHomeRequest*>(data);
-    if (request->self != nullptr) {
-        request->self->on_evade_home_timeout(request->generation);
-    }
-    delete request;
-    return G_SOURCE_REMOVE;
 }
 
 std::string CompanionController::dispatch_panel_payload_inner(const std::string& line) {
@@ -9350,8 +9179,10 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             if (config.wake.backend == VoiceBackend::Cloud) {
                 cloud_ready(config.wake, ready, detail);
             } else {
-                ready = spotter_server(config).has_value();
-                detail = ready ? "parakeet window spotter ready"
+                const bool kws_ready = wake_kws_model_dir(config).has_value();
+                ready = spotter_server(config).has_value() || kws_ready;
+                detail = ready ? (kws_ready ? "KWS wake model ready (Parakeet confirm/fallback)"
+                                            : "parakeet window spotter ready")
                                : "spotter runtime/model missing — run voice setup";
             }
             root.emplace_back("wake", engine_json(config.wake, ready, detail));
@@ -9528,7 +9359,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                 stop_tts_playback();
                 ++stt_generation_;
                 stt_queue_.clear();
-                wake_spotter_.stop();
+                wake_spotter_.stop_async(); // NM-9: never freeze the UI on helper exit
                 voice_capture_.stop();
                 voice_phase_ = VoicePhase::Idle;
                 pending_spotter_rewire_ = false;
@@ -9550,7 +9381,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                 pending_spotter_rewire_ = true;
                 spotter_rewire_deferred = true;
             } else {
-                wake_spotter_.stop();
+                wake_spotter_.stop_async(); // NM-9: never freeze the UI on helper exit
                 voice_capture_.stop();
                 if (voice_phase_ == VoicePhase::Spotting) {
                     voice_phase_ = VoicePhase::Idle;
@@ -9628,221 +9459,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         show();
         return "alert shown";
     }
-    if (tool == "point_at") {
-        const JsonValue* x_value = parsed->find("x");
-        const JsonValue* y_value = parsed->find("y");
-        if (x_value == nullptr || !x_value->is_number() || y_value == nullptr ||
-            !y_value->is_number()) {
-            return "Error: point_at needs numeric x and y";
-        }
-        const double x = x_value->as_number();
-        const double y = y_value->as_number();
-        // Agent-initiated annotation never points into a browser window
-        // (payments/API/personal pages). User-initiated mark/fullscreen
-        // captures are unaffected — those are the user's own gesture.
-        const auto focused_class = focused_window_class();
-        if (!focused_class.has_value()) {
-            return "Error: point_at blocked (could not verify the focused window)";
-        }
-        if (services::companion::window_class_is_browser(*focused_class)) {
-            return "Error: point_at is not available while a browser window is focused";
-        }
-        // I-02: validate against the annotation monitor's geometry.
-        // Off-screen or wrong-display points used to draw invisibly
-        // and still ack "point shown"; refuse honestly instead
-        // (fail-closed when the display cannot be resolved, matching
-        // the M-09 browser-probe posture above).
-        {
-            GtkWidget* anchor = window_ != nullptr ? window_ : hotspot_window_;
-            GdkMonitor* monitor = anchor != nullptr
-                                      ? resolve_layer_surface_monitor(anchor, monitor_index_)
-                                      : nullptr;
-            if (monitor == nullptr) {
-                return "Error: point_at blocked (could not resolve annotation display)";
-            }
-            GdkRectangle geometry{};
-            gdk_monitor_get_geometry(monitor, &geometry);
-            if (x < geometry.x || x >= geometry.x + geometry.width ||
-                y < geometry.y || y >= geometry.y + geometry.height) {
-                return "Error: point_at coordinates outside the annotation display";
-            }
-        }
-        const std::string shape_name = str_field("shape");
-        AnnotationShape shape;
-        shape.label = str_field("label").substr(0, 80); // I-02: bounded label
-        if (shape_name == "rect") {
-            shape.kind = AnnotationShapeKind::Rect;
-            shape.x1 = x - 70.0;
-            shape.y1 = y - 45.0;
-            shape.x2 = x + 70.0;
-            shape.y2 = y + 45.0;
-        } else if (shape_name == "arrow") {
-            shape.kind = AnnotationShapeKind::Arrow;
-            shape.x1 = x - 110.0;
-            shape.y1 = y - 70.0;
-            shape.x2 = x;
-            shape.y2 = y;
-        } else {
-            shape.kind = AnnotationShapeKind::Circle;
-            shape.x1 = x;
-            shape.y1 = y;
-            shape.x2 = 38.0; // radius
-        }
-        const JsonValue* duration_value = parsed->find("duration_ms");
-        const int duration_ms = duration_value != nullptr
-                                    ? static_cast<int>(std::clamp(
-                                          duration_value->as_int(4000), 500LL, 30000LL))
-                                    : 4000;
-        const JsonValue* see_screen_value = parsed->find("see_screen");
-        const bool see_screen = see_screen_value != nullptr &&
-                                see_screen_value->is_bool() &&
-                                see_screen_value->as_bool();
-        std::string suffix;
-        if (see_screen) {
-            // Choreography: the widget must not be in its own
-            // screenshot. Target inside the widget rect -> evade it
-            // aside (mark-mode CursorEvader logic, avoid-rect on the
-            // target); otherwise conceal for the shot and restore
-            // exactly what was hidden. Capture runs synchronously on
-            // the UI thread (~100ms screencopy) while concealed —
-            // invisible by construction; the settle sleep lets the
-            // compositor present the unconcealed/evaded frame first.
-            const auto [mon_w, mon_h] = monitor_geometry_size();
-            const int win_w = gtk_widget_get_width(window_) > 0
-                                  ? gtk_widget_get_width(window_)
-                                  : kWidgetWidth;
-            const int win_h = gtk_widget_get_height(window_) > 0
-                                  ? gtk_widget_get_height(window_)
-                                  : 600;
-            if (evade_screen_width_ <= 0) {
-                evader_.reset(mon_w, mon_h, win_w, win_h);
-                evade_screen_width_ = mon_w;
-                evade_screen_height_ = mon_h;
-            }
-            const int px = static_cast<int>(x);
-            const int py = static_cast<int>(y);
-            const services::companion::EvadeRect widget_rect =
-                evader_.current_rect();
-            const bool target_near_widget =
-                px >= widget_rect.x - 48 &&
-                px < widget_rect.x + widget_rect.width + 48 &&
-                py >= widget_rect.y - 48 &&
-                py < widget_rect.y + widget_rect.height + 48;
-            bool evaded = false;
-            if (target_near_widget && revealed_) {
-                evader_.set_avoid_rect(
-                    services::companion::EvadeRect{px - 90, py - 90, 180, 180});
-                if (const auto rect = evader_.update(px, py, 0);
-                    rect.has_value() && !evader_.should_hide()) {
-                    apply_evade_rect(*rect);
-                    evaded = true;
-                }
-                evader_.set_avoid_rect(std::nullopt);
-            }
-            // Exclude the widget from the frame itself: instant
-            // visibility-off (set_revealed's clip animation keeps the
-            // window mapped ~280ms — the mark-mode flight path waits
-            // for unmap for the same reason), then wait for BOTH the
-            // GTK unmap AND a minimum settle floor (compositor must
-            // present widget-free frames before screencopy samples
-            // one — exiting on the GTK flag alone raced the frame and
-            // shipped the widget in the shot). Capture, then show
-            // again (clip state untouched, restore is instant; evaded
-            // widgets reappear at their evaded rect and return home
-            // when the marker expires).
-            // DUCT-TAPE (noted 2026-12-12, feature closed): the 250ms
-            // floor is a timing guess, not a compositor guarantee.
-            // Proper fix if this ever resurfaces: mirror the mark-mode
-            // flight path — capture on a worker thread after polling
-            // the real unmap, reply deferred — instead of this
-            // synchronous UI-thread settle.
-            const bool was_revealed = revealed_;
-            if (was_revealed || gtk_widget_get_mapped(window_)) {
-                gtk_widget_set_visible(window_, FALSE);
-                const gint64 hide_start_us = g_get_monotonic_time();
-                const gint64 deadline_us = hide_start_us + 1000000;
-                while (g_get_monotonic_time() < deadline_us) {
-                    g_main_context_iteration(nullptr, FALSE);
-                    const gint64 now_us = g_get_monotonic_time();
-                    if (!gtk_widget_get_mapped(window_) &&
-                        now_us - hide_start_us >= 250000) {
-                        break;
-                    }
-                    g_usleep(5000);
-                }
-            }
-            services::companion::CaptureServiceRequest request;
-            request.connector = monitor_connector();
-            request.fullscreen = true;
-            const auto outcome = services::companion::run_capture(request);
-            if (was_revealed) {
-                gtk_widget_set_visible(window_, TRUE);
-            }
-            if (!outcome.ok) {
-                return "Error: see_screen capture failed (" + outcome.error + ")";
-            }
-            if (evaded) {
-                // Return home when the marker expires (was: stranded
-                // at the evaded rect until a manual toggle homed it).
-                const guint generation = ++evade_home_gen_;
-                auto* home_request = new EvadeHomeRequest{this, generation};
-                g_timeout_add(static_cast<guint>(std::max(0, duration_ms) + 250),
-                              on_evade_home_timeout_cb, home_request);
-            }
-            // Same-turn inline delivery: report the staged PNG path in
-            // this reply; the plugin reads it and returns the
-            // multimodal envelope, so the model sees the screenshot in
-            // THIS tool result (no follow-up turn). The 64KB UDS reply
-            // cap can't carry pixels — the path can.
-            tool_screenshot_path_ = outcome.image_path;
-            suffix = "; screenshot attached inline in this tool result";
-            if (const auto snapshot = hyprland_snapshot_bounded();
-                snapshot.has_value() && snapshot->available) {
-                int shown = 0;
-                for (const auto& win : snapshot->windows) {
-                    if (!win.has_geometry || shown >= 24) {
-                        continue;
-                    }
-                    std::string title = win.title;
-                    for (char& c : title) {
-                        if (c == '\n' || c == '\r') {
-                            c = ' ';
-                        }
-                    }
-                    if (title.size() > 60) {
-                        title.resize(60);
-                    }
-                    suffix += "\n- " + win.app_id + " \"" + title + "\" rect=" +
-                              std::to_string(win.at_x) + "," +
-                              std::to_string(win.at_y) + " " +
-                              std::to_string(win.width) + "x" +
-                              std::to_string(win.height) + " ws" +
-                              std::to_string(win.workspace_id) +
-                              (win.active ? " [active]" : "");
-                    ++shown;
-                }
-                if (shown == 0) {
-                    suffix += "\n(no window geometry available)";
-                }
-            } else {
-                suffix += "\n(window list unavailable)";
-            }
-        }
-        const bool screenshot_only = see_screen && x == 0.0 && y == 0.0;
-        std::string ack = "point shown";
-        if (!screenshot_only) {
-            const std::size_t dropped =
-                ensure_annotation().show_shapes({std::move(shape)}, duration_ms);
-            // L-08: distinct ack when the cap evicted the oldest mark —
-            // the agent must know its earlier mark is gone.
-            if (dropped > 0) {
-                ack += " (oldest mark dropped, cap 16)";
-            }
-        } else {
-            ack = "screenshot captured";
-        }
-        return ack + suffix;
-    }
+
     if (tool == "boot_briefing") {
         // Owner direction 2026-12-30: no card, no webhook wake. The
         // two-layer packet (short speakable brief + full ledger) goes
@@ -10110,15 +9727,6 @@ void CompanionController::on_morph_hover_leave(GtkEventControllerMotion* /*motio
     }
     self->morph_hovered_ = false;
     self->refresh_morph_icons();
-}
-
-void CompanionController::on_mark_right_clicked(GtkGestureClick* /*gesture*/,
-                                                int n_press, double /*x*/,
-                                                double /*y*/, gpointer data) {
-    if (n_press < 1) {
-        return;
-    }
-    static_cast<CompanionController*>(data)->begin_fullscreen_capture();
 }
 
 void CompanionController::on_rail_clicked(GtkButton* button, gpointer data) {
@@ -10667,7 +10275,7 @@ void CompanionController::build_settings_page() {
                                  "realmheart-companion-settings-entry");
         gtk_widget_set_size_request(wake_phrase_entry_, 220, -1);
         gtk_widget_set_halign(wake_phrase_entry_, GTK_ALIGN_START);
-        gtk_entry_set_placeholder_text(GTK_ENTRY(wake_phrase_entry_), "Hey Assistant");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(wake_phrase_entry_), "Hey Hermes");
         g_signal_connect(wake_phrase_entry_, "activate",
                          G_CALLBACK(on_wake_phrase_entry_activate), this);
         gtk_box_append(GTK_BOX(wake_edit_box_), wake_phrase_entry_);
@@ -11214,7 +10822,7 @@ bool CompanionController::commit_voice_config(
     if (rewire_wake) {
         // Same immediate rewire as a wake voice_configure (M-20): the
         // running spotter picks the new phrase up now, not at restart.
-        wake_spotter_.stop();
+        wake_spotter_.stop_async(); // NM-9: never freeze the UI on helper exit
         voice_capture_.stop();
         if (voice_phase_ == VoicePhase::Spotting) {
             voice_phase_ = VoicePhase::Idle;
@@ -12692,7 +12300,7 @@ void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer
 }
 
 void CompanionController::on_mark_clicked(GtkButton* /*button*/, gpointer data) {
-    static_cast<CompanionController*>(data)->begin_manual_capture();
+    static_cast<CompanionController*>(data)->begin_fullscreen_capture(); // annotation overlay removed (NH-1)
 }
 
 void CompanionController::on_backdrop_resize(GtkWidget* /*widget*/, int width, int height, gpointer data) {
@@ -12958,6 +12566,30 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
                 }
             }
         }
+        if (event.flag && event.token == "wake") {
+            // Same KWS rewire contract as the CLI path: only when the
+            // configured wake path does not already resolve to a
+            // usable KWS dir (a custom working model dir wins).
+            using namespace services::companion;
+            VoiceConfig& config = self->voice_config();
+            if (!wake_kws_model_dir(config).has_value()) {
+                const std::filesystem::path kws_dir =
+                    companion_voice_models_dir(VoiceEngineKind::Wake) /
+                    kWakeKwsModelDirName;
+                VoiceConfig probe = config;
+                probe.wake.local_model_path = kws_dir.string();
+                if (wake_kws_model_dir(probe).has_value()) {
+                    config.wake.local_model_path = kws_dir.string();
+                    std::string save_error;
+                    if (!config.save_to(companion_voice_config_path(), save_error)) {
+                        self->voice_config_load_error_ = save_error;
+                        self->last_voice_setup_ += " (rewire save failed: " + save_error + ")";
+                        g_warning("companion: wake KWS rewire save failed: %s",
+                                  save_error.c_str());
+                    }
+                }
+            }
+        }
         if (event.flag && event.token == "tts") {
             // Pocket rewire, same contract as STT above: only when the
             // configured command does not resolve to a working binary.
@@ -13108,6 +12740,10 @@ void CompanionController::bridge_worker_loop() {
     // actually admitted, so a later DeleteTurn can resolve its rewind
     // target by exact text. Bounded: consumed by Rewind, evicted oldest.
     std::map<std::string, std::string> hidden_submit_texts;
+    // M-01 deep integration (2026-12-30): core token -> committed user
+    // row id from the turn's persisted_turn receipt. When present the
+    // rewind targets that exact row — no history text search at all.
+    std::map<std::string, long long> hidden_submit_row_ids;
     std::map<std::string, std::vector<std::string>> flight_paths; // token -> capture files
     const auto unlink_flight_paths = [&](const std::string& token) {
         const auto it = flight_paths.find(token);
@@ -13138,11 +12774,20 @@ void CompanionController::bridge_worker_loop() {
     };
     services::companion::SessionBridge bridge(std::move(config),
                                               [this, &admissions, &turn_settled_pending,
-                                               &unlink_flight_paths](
+                                               &unlink_flight_paths, &hidden_submit_row_ids](
                                                   const BridgeEvent& event) {
                                                   if (event.kind == BridgeEvent::Kind::ReplyCompleted) {
                                                       admissions.erase(event.core_token);
                                                       turn_settled_pending = true; // M-04
+                                                      if (event.user_row_id > 0 &&
+                                                          !event.core_token.empty()) {
+                                                          if (hidden_submit_row_ids.size() >= 8) {
+                                                              hidden_submit_row_ids.erase(
+                                                                  hidden_submit_row_ids.begin());
+                                                          }
+                                                          hidden_submit_row_ids[event.core_token] =
+                                                              event.user_row_id;
+                                                      }
                                                       // Terminal completion: the gateway has
                                                       // consumed any attachment paths by now.
                                                       unlink_flight_paths(event.core_token);
@@ -13157,7 +12802,7 @@ void CompanionController::bridge_worker_loop() {
         "System note: you are talking to the user through the Realmheart companion widget "
         "— a desktop-shell surface, not a chat app or terminal. Messages may arrive by "
         "voice or by text, and system notes prefixed \"System note:\" come from the shell, "
-        "not the user. Tools available to you here: companion panels, cards, point_at, "
+        "not the user. Tools available to you here: companion panels, cards, "
         "send_hidden, voice status/configure/setup, and reminders. Useful locations "
         "(all relative to the user's home): ~/.config/realmheart/proactivity/ holds the "
         "agenda (see state/agenda.json; use scripts/gate/agenda.py to add or track "
@@ -13356,7 +13001,9 @@ void CompanionController::bridge_worker_loop() {
                         }
                         if (command.hidden) {
                             if (hidden_submit_texts.size() >= 8) {
+                                const auto evicted = hidden_submit_texts.begin()->first;
                                 hidden_submit_texts.erase(hidden_submit_texts.begin());
+                                hidden_submit_row_ids.erase(evicted);
                             }
                             hidden_submit_texts[command.core_token] = command.text;
                         }
@@ -13389,6 +13036,12 @@ void CompanionController::bridge_worker_loop() {
                     }
                     const std::string hidden_text = text_it->second;
                     hidden_submit_texts.erase(text_it);
+                    const auto row_it = hidden_submit_row_ids.find(command.core_token);
+                    const long long hidden_row =
+                        row_it != hidden_submit_row_ids.end() ? row_it->second : 0;
+                    if (row_it != hidden_submit_row_ids.end()) {
+                        hidden_submit_row_ids.erase(row_it);
+                    }
                     const auto wait_deadline = std::chrono::steady_clock::now() +
                                                std::chrono::seconds(2);
                     while (admissions.count(command.core_token) > 0 &&
@@ -13398,7 +13051,14 @@ void CompanionController::bridge_worker_loop() {
                     }
                     if (bound) {
                         std::string rewind_error;
-                        if (!bridge.rewind_turn(hidden_text, rewind_error)) {
+                        // Exact row from the turn receipt wins; the
+                        // exact-text history search is only the fallback
+                        // for receipts without a committed user row.
+                        const bool rewound =
+                            hidden_row > 0
+                                ? bridge.rewind_turn_row(hidden_row, rewind_error)
+                                : bridge.rewind_turn(hidden_text, rewind_error);
+                        if (!rewound) {
                             g_warning("companion: session rewind failed: %s",
                                       rewind_error.c_str());
                         }

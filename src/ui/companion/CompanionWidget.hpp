@@ -15,7 +15,6 @@
 #include "services/companion/VoiceConfig.hpp"
 #include "services/companion/VoiceVad.hpp"
 #include "services/companion/WakeSpotter.hpp"
-#include "ui/companion/CompanionAnnotation.hpp"
 #include "ui/companion/CompanionPanel.hpp"
 
 #include <gtk/gtk.h>
@@ -333,14 +332,12 @@ private:
     void record_reminder_outcome(const std::string& rid, const std::string& title,
                                   const std::string& outcome, const std::string& detail);
     void dismiss_inbox_card(const std::string& notice_id);
-    CompanionAnnotation& ensure_annotation();
-    void begin_manual_capture();
     void begin_fullscreen_capture();
     void launch_capture_flight(services::companion::CaptureServiceRequest request,
                                std::uint64_t generation); // M-08: conceal-aware launch
     void refresh_attachment_strip();
     void clear_attachment_strip(bool unlink_files);
-    void finish_manual_capture(services::companion::CaptureServiceOutcome outcome,
+    void finish_capture(services::companion::CaptureServiceOutcome outcome,
                                std::uint64_t generation);
     void pump_hidden_queue();
     void settle_outstanding_token(const std::string& token, bool failed, bool not_admitted = false);
@@ -362,13 +359,6 @@ private:
     [[nodiscard]] int monitor_scale_factor() const;
     [[nodiscard]] std::pair<int, int> monitor_geometry_size() const;
     void apply_evade_rect(const services::companion::EvadeRect& rect);
-    // Focused window class via hyprctl (point_at browser guard);
-    // nullopt = probe failed (caller fails closed).
-    [[nodiscard]] std::optional<std::string> focused_window_class() const;
-    // point_at see_screen: bounded (2s) Hyprland window snapshot for
-    // the recognized-elements list (nullopt on timeout/failure).
-    [[nodiscard]] std::optional<services::HyprlandSessionSnapshot>
-    hyprland_snapshot_bounded() const;
     void set_subtitle(const std::string& text);
     void submit_entry_text();
     // Runs one core event, applies its effects, and returns them so callers
@@ -387,8 +377,6 @@ private:
     static void on_morph_hover_leave(GtkEventControllerMotion* /*motion*/,
                                      gpointer data);
     void refresh_morph_icons();
-    static void on_mark_right_clicked(GtkGestureClick* gesture, int n_press,
-                                      double x, double y, gpointer data);
     void start_manual_voice();
     // Manual-voice capture plumbing (owner ask 2026-12-28): the morph
     // mic button must not depend on the wake spotter succeeding.
@@ -621,7 +609,6 @@ private:
     GtkWidget* inbox_box_ = nullptr;
     std::map<std::string, GtkWidget*> inbox_cards_;
     std::unique_ptr<CompanionPanel> panel_;
-    std::unique_ptr<CompanionAnnotation> annotation_;
     std::shared_ptr<std::atomic_bool> alive_ = std::make_shared<std::atomic_bool>(true);
     std::uint64_t annotation_gen_ = 0;
     struct OutstandingInfo {
@@ -706,6 +693,7 @@ private:
     std::atomic<bool> voice_setup_cancel_{false};
     std::string last_voice_setup_;
     std::string voice_config_load_error_;
+    bool legacy_voice_notice_shown_ = false; // H-03 one-time migration notice
     services::companion::VoiceConfig& voice_config();
     void start_voice_spotting();
     void maybe_rewire_spotter_after_exchange(); // M-20 deferred rewire
@@ -960,13 +948,6 @@ private:
     // so "mute" halts STT completely, in-flight jobs included.
     std::uint64_t stt_generation_ = 0;
     std::vector<std::string> pending_context_traces_; // L-24: queue, cap 8, joined at send
-    // point_at see_screen side-channel: PNG staged by the dispatch,
-    // reported as screenshot_path in the same UDS reply (cleared per
-    // dispatch; consumed+unlinked by the plugin). UI-thread serial.
-    std::string tool_screenshot_path_;
-    guint evade_home_gen_ = 0; // see_screen evade: return-home generation
-    void on_evade_home_timeout(guint generation);
-    static gboolean on_evade_home_timeout_cb(gpointer data);
     // System hidden notes (H-series): widget-side trace producers.
     void push_context_trace(std::string trace);
     void queue_temporal_context_trace(gint64 now_ms); // H11 (threshold-gated)

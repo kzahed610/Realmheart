@@ -475,6 +475,27 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (result.ok && kind == VoiceEngineKind::Wake &&
+                !wake_kws_model_dir(config).has_value()) {
+                // Point the wake engine at the pulled KWS model dir
+                // (fresh defaults already do; legacy configs may point
+                // at the old STT stack or a stale sherpa path).
+                const std::filesystem::path kws_dir =
+                    companion_voice_models_dir(VoiceEngineKind::Wake) /
+                    kWakeKwsModelDirName;
+                VoiceConfig probe = config;
+                probe.wake.local_model_path = kws_dir.string();
+                if (wake_kws_model_dir(probe).has_value()) {
+                    config.wake.local_model_path = kws_dir.string();
+                    std::string save_error;
+                    std::error_code ec;
+                    std::filesystem::create_directories(cfg_path.parent_path(), ec);
+                    if (!config.save_to(cfg_path, save_error)) {
+                        result.ok = false;
+                        result.error = "rewire save failed: " + save_error;
+                    }
+                }
+            }
             std::string tts_program;
             if (kind == VoiceEngineKind::Tts) {
                 std::istringstream tts_tokens(config.tts.local_command);

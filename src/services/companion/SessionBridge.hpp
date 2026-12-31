@@ -81,6 +81,7 @@ struct BridgeEvent {
     std::string replay_epoch;
     long long seq = -1;
     long long final_row_id = 0;
+    long long user_row_id = 0; // persisted_turn.user_row_id (exact rewind target)
 };
 
 // SessionBridge: persistent canonical-gateway WS client for the one pinned
@@ -131,6 +132,11 @@ public:
     // mutates on a match with a row_id — otherwise refuses and leaves
     // the transcript untouched (honest failure, never a guessed target).
     bool rewind_turn(const std::string& user_text, std::string& error);
+    // Exact-target rewind (M-01 deep integration, 2026-12-30): rewind to
+    // just before the committed user row `user_row_id` (captured from
+    // the turn's persisted_turn receipt at completion — no history
+    // text search, no guessing). Fences refresh via resume first.
+    bool rewind_turn_row(long long user_row_id, std::string& error);
     // Close the transport from another thread (bounded join on shutdown):
     // blocked reads/writes wake with errors instead of parking forever.
     void interrupt();

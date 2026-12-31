@@ -765,6 +765,7 @@ def main(argv: list[str] | None = None) -> int:
                                 and not args.yes
                                 and not args.json
                             ),
+                            consented=bool(args.yes),
                             emit=(
                                 (lambda m: print(m, file=sys.stderr))
                                 if args.json

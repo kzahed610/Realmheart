@@ -31,89 +31,10 @@ class FiniteNumberTests(unittest.TestCase):
         self.assertTrue(plugin._is_finite_number(3))
         self.assertTrue(plugin._is_finite_number(-1.5))
 
-    def test_point_at_rejects_bool_and_nonfinite(self) -> None:
-        for bad in ({"x": True, "y": 5}, {"x": 5, "y": False},
-                    {"x": float("inf"), "y": 5},
-                    {"x": 5, "y": float("nan")}):
-            out = plugin._companion_point_at(bad)
-            self.assertTrue(out.startswith("Error:"), bad)
-            self.assertIn("numeric x and y", out)
-
-    def test_point_at_valid_passes_through(self) -> None:
-        seen = {}
-        original = plugin._send
-        def fake_send(payload):
-            seen.update(payload)
-            return {"result": "point shown"}
-        plugin._send = fake_send
-        try:
-            out = plugin._companion_point_at(
-                {"x": 10, "y": 20, "duration_ms": True})
-        finally:
-            plugin._send = original
-        self.assertEqual(out, "point shown")
-        self.assertEqual(seen["x"], 10)
-        # bool duration ignored, not coerced to 1.
-        self.assertNotIn("duration_ms", seen)
-
-    def test_point_at_see_screen_strict_bool_only(self) -> None:
-        seen = {}
-        original = plugin._send
-        def fake_send(payload):
-            seen.update(payload)
-            return {"result": "ok"}
-        plugin._send = fake_send
-        try:
-            plugin._companion_point_at({"x": 0, "y": 0, "see_screen": True})
-            self.assertIs(seen.get("see_screen"), True)
-            seen.clear()
-            plugin._companion_point_at({"x": 0, "y": 0, "see_screen": 1})
-            self.assertNotIn("see_screen", seen)
-            seen.clear()
-            plugin._companion_point_at({"x": 0, "y": 0, "see_screen": "yes"})
-            self.assertNotIn("see_screen", seen)
-        finally:
-            plugin._send = original
-
-    def test_point_at_see_screen_returns_multimodal_envelope(self) -> None:
-        import base64
-        import tempfile
-        with tempfile.TemporaryDirectory() as temp:
-            shot = Path(temp) / "shot.png"
-            shot.write_bytes(b"\x89PNG-fake")
-            original = plugin._send
-            plugin._send = lambda payload: {
-                "result": "point shown; screenshot attached inline",
-                "screenshot_path": str(shot),
-            }
-            try:
-                out = plugin._companion_point_at(
-                    {"x": 10, "y": 20, "see_screen": True})
-            finally:
-                plugin._send = original
-            self.assertIsInstance(out, dict)
-            self.assertIs(out.get("_multimodal"), True)
-            texts = [p for p in out["content"] if p.get("type") == "text"]
-            images = [p for p in out["content"] if p.get("type") == "image_url"]
-            self.assertEqual(len(texts), 1)
-            self.assertEqual(len(images), 1)
-            url = images[0]["image_url"]["url"]
-            self.assertTrue(url.startswith("data:image/png;base64,"))
-            self.assertEqual(base64.b64decode(url.split(",", 1)[1]),
-                             b"\x89PNG-fake")
-            self.assertFalse(shot.exists())  # consumed + unlinked
-
-    def test_point_at_see_screen_missing_file_falls_back_to_text(self) -> None:
-        original = plugin._send
-        plugin._send = lambda payload: {
-            "result": "screenshot captured",
-            "screenshot_path": "/nonexistent/shot.png",
-        }
-        try:
-            out = plugin._companion_point_at({"x": 0, "y": 0, "see_screen": True})
-        finally:
-            plugin._send = original
-        self.assertEqual(out, "screenshot captured")
+    def test_point_at_tool_removed_entirely(self) -> None:
+        # Owner 2026-12-31: the annotation/point_at tool is gone — no
+        # agent-driven showing/drawing on screen at all (NH-1 ext.).
+        self.assertFalse(hasattr(plugin, "_companion_point_at"))
 
 
 class ErrorBoundTests(unittest.TestCase):

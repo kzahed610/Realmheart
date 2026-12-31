@@ -10,11 +10,16 @@ Mechanical CLI around state/agenda.json and state/rejected.json:
   agenda.py reject --route R --title T [--body B] [--reason X]
   agenda.py is-rejected --route R --title T [--body B]
 
-Safety demotion (M-27, inverted to allowlist semantics): an item may
-stay AUTO only when it is provably safe-complete — a safe-intent verb
-(read/review/fix/diagnose/...), no sensitive/mutating language, and
-inventoried provenance. Anything else requested as auto demotes to
-consult. Provenance is mandatory: empty/malformed source or route is
+Safety demotion (M-27, stricter allowlist semantics, owner
+2026-12-30): an item may stay AUTO only when it is provably
+safe-complete — a purely OBSERVATIONAL intent verb
+(read/review/inspect/check/...), no sensitive or mutating
+language anywhere in title/body (belt regex, so mixed intents
+like "read the notes then wipe the cache" demote), and
+inventoried provenance. Mutating verbs (fix/repair/prepare/
+organize/...) are NOT auto-safe however benign they sound.
+Anything else requested as auto demotes to consult.
+Provenance is mandatory: empty/malformed source or route is
 refused outright (no provenance, no agenda item).
 Rejection is by content hash (same formula as gate_route.py
 content_hash — keep in sync). Nothing here schedules or sends.
@@ -55,15 +60,30 @@ SENSITIVE_WORDS = (
     "send ", "publish", "external", ".env",
 )
 
-# M-27: AUTO requires a positive safe-intent signal. The old
+# M-27: AUTO requires a positive OBSERVATIONAL intent signal. The old
 # denylist-only demotion passed any destructive phrasing that avoided
 # nine words ("wipe the cache", "transmit logs", "chmod +x"); the
 # allowlist inverts the burden of proof. The sensitive-word demotion
-# stays as a belt over mixed intents ("check, then delete ...").
+# stays as a belt over mixed intents ("check, then delete ..."), and
+# the mutating-verb belt (owner stricter fix 2026-12-30) demotes any
+# title/body containing an action verb — including formerly-allowed
+# fix/repair/prepare — so AUTO means read-only, mechanically.
 SAFE_AUTO_RE = re.compile(
-    r"\b(read|review|inspect|check|audit|diagnose|investigate|fix|repair|"
-    r"prepare|draft|note|summarize|summarise|monitor|watch|remind|"
-    r"list|show|explain|organize|organise|sort|tidy)\b"
+    r"\b(read|review|inspect|check|audit|diagnose|investigate|"
+    r"summarize|summarise|monitor|watch|list|show|explain)\b"
+)
+MUTATING_RE = re.compile(
+    r"\b(wipe|wiped|delete|deleted|remove|removed|move|moved|rename|renamed|"
+    r"write|written|edit|edited|modify|modified|overwrite|overwritten|"
+    r"truncate|truncated|chmod|chown|kill|killed|stop|stopped|restart|"
+    r"restarted|install|installed|uninstall|uninstalled|upgrade|upgraded|"
+    r"upload|uploaded|publish|published|transmit|transmitted|deploy|"
+    r"deployed|commit|committed|push|pushed|execute|executed|create|"
+    r"created|append|appended|insert|inserted|patch|patched|migrate|"
+    r"migrated|format|formatted|drop|dropped|destroy|destroyed|purge|"
+    r"purged|clear|cleared|reset|replaced|fix|fixed|repair|repaired|"
+    r"prepare|prepared|draft|drafted|organize|organised|organized|sort|"
+    r"sorted|tidy|tidied|update|updated|change|changed|send|sent)\b"
 )
 _SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]*(:[A-Za-z0-9_.\-]+)?$")
 
@@ -115,12 +135,16 @@ def _write_array(path: Path, items: list) -> None:
 
 
 def _demote(title: str, body: str, safety: str, source: str = "") -> tuple[str, bool]:
-    """AUTO survives only when provably safe-complete (M-27): safe
-    intent verb present, no sensitive language, inventoried source."""
+    """AUTO survives only when provably safe-complete (M-27 stricter):
+    observational verb present, no sensitive/mutating language,
+    inventoried source. Format-only provenance residual documented
+    in the module docstring (accepted, owner-visible)."""
     if safety != "auto":
         return safety, False
     hay = f"{title} {body}".lower()
     if any(w in hay for w in SENSITIVE_WORDS):
+        return "consult", True
+    if MUTATING_RE.search(hay):
         return "consult", True
     if not _source_inventoried(source):
         return "consult", True

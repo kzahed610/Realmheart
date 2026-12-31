@@ -126,8 +126,8 @@ HyprlandSessionSnapshot HyprlandSession::parse(
                 client["focusHistoryID"].is_number_integer()) {
                 window.focus_history_id = client["focusHistoryID"].get<int>();
             }
-            // Geometry for point_at element lists (tolerant: missing
-            // or malformed at/size leaves has_geometry=false).
+            // Window geometry (tolerant: missing or malformed
+            // at/size leaves has_geometry=false).
             const auto read_pair = [&client](const char* key, int& first, int& second) {
                 if (!client.contains(key) || !client[key].is_array() ||
                     client[key].size() != 2 ||

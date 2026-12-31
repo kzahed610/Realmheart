@@ -58,11 +58,25 @@ using VoiceExtractor = std::function<bool(const std::string& archive_path,
                                             VoiceExtractor extractor = {},
                                             const std::atomic<bool>* cancelled = nullptr);
 
+// Gigaspeech KWS model pull (M-14): SHA-256-pinned sherpa-onnx
+// tarball extracted under the wake models dir. Best-effort within
+// wake setup — the Parakeet window spotter remains functional
+// without it. Venv provisioning (sherpa-onnx python runtime) runs
+// only when REALMHEART_KWS_VENV=1 (documented consent/network step).
+[[nodiscard]] VoiceSetupResult pull_wake_kws_model(
+    const std::filesystem::path& models_dir, VoiceFetcher fetcher = {},
+    VoiceExtractor extractor = {},
+    const std::atomic<bool>* cancelled = nullptr);
+
 // Presence probes for status reporting (no network, no execution).
 // The wake spotter is a sliding-window Parakeet verifier served by
 // parakeet-server from the STT runtime; readiness = server binary
 // (executable) + configured STT model present.
 [[nodiscard]] std::optional<std::filesystem::path> spotter_server(const VoiceConfig& config);
+// Configured KWS model dir when it holds a usable gigaspeech set
+// (tokens + encoder/decoder/joiner). Nullopt = Parakeet-only mode.
+[[nodiscard]] std::optional<std::filesystem::path> wake_kws_model_dir(
+    const VoiceConfig& config);
 [[nodiscard]] bool stt_binary_ready(const std::string& command_template);
 [[nodiscard]] std::optional<std::filesystem::path> find_stt_binary(
     const std::filesystem::path& models_dir);
@@ -78,6 +92,8 @@ struct VoiceSizeCaps {
     // (setup pre-warm; disclosed before any pull).
     std::uintmax_t tts_runtime_max_bytes = 0;
     std::uintmax_t tts_model_max_bytes = 0;
+    // Wake KWS: pinned sherpa-onnx gigaspeech tarball (~17.6 MB).
+    std::uintmax_t wake_kws_max_bytes = 0;
 };
 [[nodiscard]] VoiceSizeCaps voice_size_caps();
 

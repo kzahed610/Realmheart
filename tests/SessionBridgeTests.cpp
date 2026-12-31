@@ -1109,6 +1109,22 @@ void test_rewind_turn() {
     require(mutate.has_value() && mutate->params.find("expected_revision") != nullptr &&
                 mutate->params.find("expected_revision")->as_int() == 9,
             "rewind fences refreshed via resume (9)");
+
+    // Exact-row path (M-01 deep integration): no text search — the row
+    // id from the turn receipt is the target, fences still refreshed.
+    require(rig.bridge.rewind_turn_row(4242, error),
+            "row rewind accepted: " + error);
+    long long last_target = 0;
+    for (const auto& req : rig.gateway->requests()) {
+        if (req.method == "session.mutate") {
+            if (const JsonValue* pl = req.params.find("payload");
+                pl != nullptr && pl->find("target_message_id") != nullptr) {
+                last_target = pl->find("target_message_id")->as_int(0);
+            }
+        }
+    }
+    require(last_target == 4242, "row rewind targets the exact receipt row (4242)");
+    require(!rig.bridge.rewind_turn_row(0, error), "row rewind refuses row 0");
 }
 
 void test_slow_drip_write_deadline() {
@@ -1427,6 +1443,7 @@ void test_foreign_completion_identity_stamps() {
     require(rig.bridge.bind_session(error), "foreign identity bind: " + error);
     JsonValue::Object persisted;
     persisted.emplace_back("final_assistant_row_id", JsonValue(77));
+    persisted.emplace_back("user_row_id", JsonValue(76));
     persisted.emplace_back("complete", JsonValue(true));
     JsonValue::Object payload;
     payload.emplace_back("text", JsonValue("Foreign hello"));
@@ -1450,6 +1467,8 @@ void test_foreign_completion_identity_stamps() {
             "foreign completion admission stamped");
     require(done != nullptr && done->final_row_id == 77,
             "foreign completion final row stamped");
+    require(done != nullptr && done->user_row_id == 76,
+            "foreign completion user row stamped (rewind target)");
     require(done != nullptr && done->session_id == "local-fake-session-1",
             "foreign completion session stamped");
     require(done != nullptr && done->seq == 1, "foreign completion seq stamped");

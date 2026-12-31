@@ -27,7 +27,6 @@ Shortcuts: pass "markdown" or "html" instead of "document"; the widget
 parses them with the same sanitised-subset rules as panel payloads.
 """
 
-import base64
 import json
 import math
 import os
@@ -259,57 +258,6 @@ def _companion_show_panel(args: dict, **_) -> str:
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
         return f"Error: companion surface unreachable: {_err(exc)}"
     return str(reply.get("result", "panel shown"))
-
-
-def _companion_point_at(args: dict, **_):
-    if not isinstance(args, dict):
-        args = {}
-    x = args.get("x")
-    y = args.get("y")
-    if not _is_finite_number(x) or not _is_finite_number(y):
-        return "Error: companion_point_at needs numeric x and y"
-    shape = args.get("shape") if args.get("shape") in ("circle", "rect", "arrow") else "circle"
-    payload = {"tool": "point_at", "x": x, "y": y, "shape": shape}
-    if isinstance(args.get("label"), str) and args["label"]:
-        payload["label"] = args["label"]
-    if args.get("see_screen") is True:
-        payload["see_screen"] = True
-    if _is_finite_number(args.get("duration_ms")):
-        payload["duration_ms"] = int(args["duration_ms"])
-    try:
-        reply = _send(payload)
-    except UnicodeDecodeError as exc:
-        return f"Error: companion surface reply unparseable: {_err(exc)}"
-    except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
-        return f"Error: companion surface unreachable: {_err(exc)}"
-    result = str(reply.get("result", "point shown"))
-    # see_screen: the widget staged the PNG in the Hermes image cache
-    # and reports its path (the 64KB UDS reply cap can't carry pixels).
-    # Read it here and return the multimodal envelope so the model
-    # sees the screenshot in THIS tool result — no follow-up turn, no
-    # path juggling. Any failure degrades to the plain-text result
-    # (which still carries the recognized-windows list); string-only
-    # providers fall back to text_summary.
-    shot = reply.get("screenshot_path")
-    if isinstance(shot, str) and shot:
-        try:
-            data = Path(shot).read_bytes()
-            if len(data) <= 8 * 1024 * 1024:
-                Path(shot).unlink(missing_ok=True)
-                return {
-                    "_multimodal": True,
-                    "content": [
-                        {"type": "text", "text": result},
-                        {"type": "image_url",
-                         "image_url": {"url": "data:image/png;base64," +
-                                                  base64.b64encode(data).decode("ascii")}},
-                    ],
-                    "text_summary": result,
-                    "meta": {"screenshot_path": shot, "native_vision": True},
-                }
-        except (OSError, ValueError):
-            pass
-    return result
 
 
 def _companion_send_hidden(args: dict, **_) -> str:
@@ -694,54 +642,6 @@ def register(ctx) -> None:
                     "markdown": {"type": "string", "description": "Markdown content (shortcut)."},
                     "html": {"type": "string", "description": "Sanitised-subset HTML (shortcut)."},
                 },
-            },
-        },
-    )
-    ctx.register_tool(
-        name="companion_point_at",
-        toolset="realmheart_companion",
-        handler=_companion_point_at,
-        description=(
-            "Draw a temporary marker (circle, rectangle, or arrow) at screen coordinates "
-            "on the user's display to direct their attention. The marker is click-through, "
-            "fades after duration_ms, and never modifies apps or documents. Coordinates are "
-            "logical output pixels (origin top-left of the output). With see_screen=true, "
-            "also capture a full screenshot of the output (the widget hides or moves aside "
-            "for the shot), return it inline in this tool result, and "
-            "return the recognized on-screen windows with their rectangles so you can point "
-            "precisely without guessing pixels. Pass x=0, y=0 with see_screen=true to "
-            "screenshot without drawing a marker."
-        ),
-        schema={
-            "name": "companion_point_at",
-            "description": (
-                "Show a temporary pointing marker at screen coordinates. With "
-                "see_screen=true it also captures the screen and returns the "
-                "screenshot INLINE in this tool result (plus recognized windows "
-                "with rectangles); x=0,y=0 = screenshot only."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "number", "description": "Horizontal coordinate (logical px)."},
-                    "y": {"type": "number", "description": "Vertical coordinate (logical px)."},
-                    "shape": {
-                        "type": "string",
-                        "enum": ["circle", "rect", "arrow"],
-                        "description": "Marker shape (default circle).",
-                    },
-                    "label": {"type": "string", "description": "Optional text label by the marker."},
-                    "duration_ms": {"type": "integer", "description": "How long to show (default 4000)."},
-                    "see_screen": {
-                        "type": "boolean",
-                        "description": (
-                            "Also capture a full screenshot of the output and return it "
-                            "inline in this tool result (plus recognized windows with "
-                            "rectangles). x=0,y=0 = screenshot only."
-                        ),
-                    },
-                },
-                "required": ["x", "y"],
             },
         },
     )

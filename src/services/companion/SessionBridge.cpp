@@ -260,6 +260,28 @@ long long final_row_id_of(const JsonValue& body) {
     return 0;
 }
 
+// Committed user-row address of the turn (persisted_turn.user_row_id):
+// the exact rewind target, available even on interrupted completions.
+long long user_row_id_of(const JsonValue& body) {
+    if (!body.is_object()) {
+        return 0;
+    }
+    if (const JsonValue* persisted = body.find("persisted_turn");
+        persisted != nullptr && persisted->is_object()) {
+        const long long row = json_long_field(*persisted, "user_row_id", 0);
+        if (row > 0) {
+            return row;
+        }
+    }
+    for (const char* key : {"user_row_id", "_user_row_id"}) {
+        const long long row = json_long_field(body, key, 0);
+        if (row > 0) {
+            return row;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 SessionBridge::SessionBridge(BridgeConfig config, EventCallback callback)
@@ -773,12 +795,14 @@ void SessionBridge::handle_event_frame(const RpcMessage& message) {
     const long long event_seq = json_long_field(params, "seq", -1);
     const std::string payload_admission = json_string_field(body, "admission_id");
     const long long payload_final_row_id = final_row_id_of(body);
+    const long long payload_user_row_id = user_row_id_of(body);
     const auto stamp_identity = [&](BridgeEvent& event) {
         event.session_id = event_session_id;
         event.replay_epoch = event_replay_epoch;
         event.seq = event_seq;
         event.admission_id = payload_admission;
         event.final_row_id = payload_final_row_id;
+        event.user_row_id = payload_user_row_id;
     };
 
     if (type == "gateway.ready") {
@@ -1550,6 +1574,63 @@ bool SessionBridge::rewind_turn(const std::string& user_text, std::string& error
     }
     JsonValue::Object payload;
     payload.emplace_back("target_message_id", JsonValue(target_id));
+    JsonValue::Object params;
+    params.emplace_back("session_id", JsonValue(session_id_));
+    params.emplace_back("request_id", JsonValue(unique_request_id("companion-rewind-")));
+    params.emplace_back("expected_revision", JsonValue(rev->as_int(session_revision_)));
+    params.emplace_back("expected_generation", JsonValue(gen->as_int(session_generation_)));
+    params.emplace_back("operation", JsonValue("rewind"));
+    params.emplace_back("payload", JsonValue(std::move(payload)));
+    const auto result = rpc_call("session.mutate", JsonValue(std::move(params)), error);
+    if (!result.has_value()) {
+        last_error_ = error;
+        return false;
+    }
+    if (const JsonValue* new_rev = result->find("revision");
+        new_rev != nullptr && new_rev->is_number()) {
+        session_revision_ = new_rev->as_int(session_revision_);
+    }
+    if (const JsonValue* new_gen = result->find("execution_generation");
+        new_gen != nullptr && new_gen->is_number()) {
+        session_generation_ = new_gen->as_int(session_generation_);
+    }
+    return true;
+}
+
+bool SessionBridge::rewind_turn_row(long long user_row_id, std::string& error) {
+    CallGuard guard(this);
+    if (!connected() || session_id_.empty()) {
+        error = "no bound session";
+        return false;
+    }
+    if (user_row_id <= 0) {
+        error = "rewind needs a positive user row id";
+        return false;
+    }
+    // Fence refresh only (delete_session_id pattern): the exact row id
+    // from the turn receipt needs no history search at all.
+    JsonValue::Object resume_params;
+    resume_params.emplace_back("session_id", JsonValue(session_id_));
+    const auto resumed = rpc_call("session.resume", JsonValue(std::move(resume_params)), error);
+    if (!resumed.has_value()) {
+        error = "rewind aborted: fence refresh failed: " + error;
+        last_error_ = error;
+        return false;
+    }
+    if (json_string_field(*resumed, "session_id") != session_id_) {
+        error = "rewind aborted: resume returned a different session";
+        last_error_ = error;
+        return false;
+    }
+    const JsonValue* rev = resumed->find("revision");
+    const JsonValue* gen = resumed->find("execution_generation");
+    if (rev == nullptr || gen == nullptr || !rev->is_number() || !gen->is_number()) {
+        error = "rewind aborted: resume returned no revision fences";
+        last_error_ = error;
+        return false;
+    }
+    JsonValue::Object payload;
+    payload.emplace_back("target_message_id", JsonValue(user_row_id));
     JsonValue::Object params;
     params.emplace_back("session_id", JsonValue(session_id_));
     params.emplace_back("request_id", JsonValue(unique_request_id("companion-rewind-")));

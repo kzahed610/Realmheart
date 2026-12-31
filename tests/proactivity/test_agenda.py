@@ -42,10 +42,17 @@ class AgendaTests(unittest.TestCase):
     def test_add_demote_and_dedupe(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            r = agenda.add_item(root, "Fix backup failure", "rsync exit 23",
+            r = agenda.add_item(root, "Review backup failure", "rsync exit 23",
                                 "backup-sync", "escalate", "auto", now=lambda: 10)
             self.assertTrue(r["created"])
             self.assertEqual(r["safety"], "auto")
+            # M-27 stricter: mutating intent ("fix") demotes even with a
+            # benign tone — AUTO is observational-only now.
+            r = agenda.add_item(root, "Fix backup failure", "rsync exit 23",
+                                "backup-sync", "escalate", "auto", now=lambda: 10)
+            self.assertTrue(r["created"])
+            self.assertEqual(r["safety"], "consult")
+            self.assertTrue(r["demoted"])
             # sensitive word demotes auto -> consult
             r = agenda.add_item(root, "Delete old snapshots", "cleanup payment archive",
                                 "manual", "manual", "auto", now=lambda: 11)
@@ -53,7 +60,7 @@ class AgendaTests(unittest.TestCase):
             self.assertEqual(r["safety"], "consult")
             self.assertTrue(r["demoted"])
             # duplicate open item refused
-            r = agenda.add_item(root, "Fix backup failure", "rsync exit 23",
+            r = agenda.add_item(root, "Review backup failure", "rsync exit 23",
                                 "backup-sync", "escalate", "auto", now=lambda: 12)
             self.assertFalse(r["created"])
             self.assertEqual(r["reason"], "duplicate-open")
@@ -64,7 +71,10 @@ class AgendaTests(unittest.TestCase):
             # Destructive phrasing with no safe verb: demotes (the old
             # nine-word denylist passed all of these as AUTO).
             for title in ("Wipe the cache", "rm old snapshots",
-                          "Transmit the logs", "chmod the script"):
+                          "Transmit the logs", "chmod the script",
+                          "Read the notes then wipe the cache",
+                          "Check the config and update it",
+                          "Prepare a summary draft"):
                 r = agenda.add_item(root, title, "details", "manual",
                                     "manual", "auto", now=lambda: 10)
                 self.assertTrue(r["created"], title)

@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
 """Wake-phrase spotter helper for the Realmheart companion widget.
 
-Design note (2026-12-09): the sherpa zipformer-gigaspeech KWS model was
-evaluated first and rejected — on the target user's recorded attempts it
-caught at most 1 of 3-4 utterances at ANY boost/threshold (float or
-int8), while Parakeet ASR decoded every attempt accurately. This helper
-therefore verifies the wake phrase with sliding-window Parakeet
-transcription against the locally pulled parakeet-server (already part
-of the STT stack), trading a little CPU (~0.2s transcribe per 1s hop)
-for reliable recall.
-
-M-14 duty cycle (2026-12-12): an RMS energy gate now sits in front of
-transcribe — silence-level windows never reach the server, so true
-idle cost is an RMS pass, not a transcription per hop. The accepted
-budget deviation + measured numbers live in
-assets/companion/WAKE_BUDGET.md.
+Hybrid design (M-14 spike, owner direction 2026-12-30): a dedicated
+sherpa-onnx KWS model (zipformer-gigaspeech 3.3M) streams the mic
+audio cheaply (measured RTF ~0.04 = ~4% of one core, ~110 MB RSS for
+the whole helper process, 16/16 natural-voice synthetic positives,
+0/18 negatives at score 2.0 — see WAKE_BUDGET.md). KWS hits are
+CONFIRMED by the existing Parakeet window matcher before WAKE, and
+the RMS-gated Parakeet windows keep running at a reduced stride as a
+recall fallback (the 2026-12-09 evaluation caught only 1/3-4 of the
+owner's own attempts with this same model family, so the owner's
+voice remains the deciding manual test; stride 0 disables fallback).
+When no KWS model/runtime is available the helper behaves exactly as
+the pre-KWS Parakeet-only spotter.
 
 Protocol (all on stdout, line-buffered; stderr unused):
-  -> prints "READY" once the transcription server answers
-  -> prints "WAKE" when a window's transcript matches the phrase
+  -> prints "READY" once the spotter (KWS and/or server) is ready
+  -> prints "WAKE" when a confirmed phrase match fires
   -> prints "ERROR <message>" and exits 2 on failure
 
 Input: raw little-endian s16 PCM, 16000 Hz mono, on stdin, continuous.
 The parent (widget) owns the microphone; this helper only spots. It
-spawns parakeet-server as a child on 127.0.0.1 and terminates it on exit.
+spawns parakeet-server as a child on 127.0.0.1 when configured and
+terminates it on exit. With --kws-model-dir it re-execs under a venv
+python (models/wake/venv) when the system python lacks sherpa_onnx.
 """
 
 import argparse
@@ -39,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -113,6 +114,139 @@ def energy_gate_open(samples: array.array, floor: float = ENERGY_RMS_FLOOR) -> b
         if window_rms(samples[start:start + step]) >= floor:
             return True
     return False
+
+
+# --- Sherpa KWS (M-14 spike winner: gigaspeech zipformer 3.3M) ---
+# Baked BPE pieces for the two shipped-default phrases (measured with
+# sentencepiece against the model's bpe.model, 2026-12-30 spike).
+# Arbitrary phrases use sentencepiece when importable (venv runtime);
+# otherwise KWS declines and the Parakeet-only path runs unchanged.
+_BAKED_KWS_PIECES = {
+    "hey hermes": "▁HE Y ▁HER ME S",
+    "hey assistant": "▁HE Y ▁ LU M EN",
+}
+KWS_ENCODER_CANDIDATES = (
+    "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+)
+KWS_DECODER_CANDIDATES = (
+    "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+)
+KWS_JOINER_CANDIDATES = (
+    "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "joiner-epoch-12-avg-2-chunk-16-left-64.onnx",
+)
+
+
+def kws_model_files(model_dir) -> tuple[str, str, str, str] | None:
+    """(tokens, encoder, decoder, joiner) when the dir holds a usable
+    gigaspeech zipformer set (int8 preferred, float accepted)."""
+    base = Path(model_dir)
+    tokens = base / "tokens.txt"
+    if not tokens.is_file():
+        return None
+
+    def pick(candidates):
+        for name in candidates:
+            if (base / name).is_file():
+                return str(base / name)
+        return None
+
+    enc, dec, joi = pick(KWS_ENCODER_CANDIDATES), pick(KWS_DECODER_CANDIDATES), pick(KWS_JOINER_CANDIDATES)
+    if not (enc and dec and joi):
+        return None
+    return str(tokens), enc, dec, joi
+
+
+def find_kws_venv_python(model_dir) -> str | None:
+    """Venv python carrying sherpa_onnx, in priority order: explicit
+    env override, then <wake models dir>/venv (sibling of the model
+    dir), then <model dir>/venv."""
+    override = os.environ.get("REALMHEART_KWS_PYTHON")
+    candidates = []
+    if override:
+        candidates.append(override)
+    base = Path(model_dir) if model_dir else None
+    if base is not None:
+        candidates.append(str(base.parent / "venv" / "bin" / "python"))
+        candidates.append(str(base / "venv" / "bin" / "python"))
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def maybe_reexec_with_venv(model_dir, argv) -> bool:
+    """Re-exec under the KWS venv python when this interpreter lacks
+    sherpa_onnx. Returns True only if it re-execed (never returns then);
+    False means 'stay on this interpreter' (import will decide)."""
+    if os.environ.get("REALMHEART_SPOTTER_REEXEC") == "1":
+        return False
+    try:
+        import sherpa_onnx  # noqa: F401
+        return False
+    except Exception:
+        pass
+    venv_python = find_kws_venv_python(model_dir)
+    if not venv_python or Path(venv_python).resolve() == Path(sys.executable).resolve():
+        return False
+    env = dict(os.environ)
+    env["REALMHEART_SPOTTER_REEXEC"] = "1"
+    os.execve(venv_python, [venv_python, os.path.abspath(__file__), *argv], env)
+    return True  # unreachable
+
+
+def kws_pieces_for_phrase(phrase: str, model_dir) -> str | None:
+    """BPE token-piece line for the wake phrase: sentencepiece via the
+    model's bpe.model when available, else the baked default-phrase
+    pieces, else None (caller falls back to Parakeet-only)."""
+    normalized = " ".join(re.findall(r"[a-z]+", phrase.lower()))
+    bpe = Path(model_dir) / "bpe.model" if model_dir else None
+    if bpe is not None and bpe.is_file():
+        try:
+            import sentencepiece as spm
+
+            proc = spm.SentencePieceProcessor(model_file=str(bpe))
+            pieces = proc.encode(normalized.upper(), out_type=str)
+            if pieces:
+                return " ".join(pieces)
+        except Exception:
+            pass
+    return _BAKED_KWS_PIECES.get(normalized)
+
+
+def load_kws_spotter(model_dir, phrase: str, score: float, threshold: float):
+    """Build a sherpa KeywordSpotter for `phrase`, or None when KWS is
+    unavailable for any reason (caller then runs Parakeet-only)."""
+    files = kws_model_files(model_dir)
+    if files is None:
+        return None
+    pieces = kws_pieces_for_phrase(phrase, model_dir)
+    if not pieces:
+        return None
+    try:
+        import sherpa_onnx
+
+        label = "_".join(phrase.upper().split())
+        tmp = tempfile.NamedTemporaryFile(
+            "w", suffix=".txt", delete=False, encoding="utf-8")
+        with tmp:
+            tmp.write(f"{pieces} @{label}\n")
+        tokens, enc, dec, joi = files
+        return sherpa_onnx.KeywordSpotter(
+            tokens=tokens, encoder=enc, decoder=dec, joiner=joi,
+            keywords_file=tmp.name, num_threads=1, sample_rate=SAMPLE_RATE,
+            feature_dim=80, keywords_score=score,
+            keywords_threshold=threshold, provider="cpu")
+    except Exception:
+        return None
+
+
+def kws_result_keyword(result) -> str:
+    """Normalize a sherpa result (str in current API) to 'HEY HERMES'."""
+    text = result.keyword if hasattr(result, "keyword") else str(result)
+    return " ".join(str(text).strip().replace("_", " ").split()).upper()
 
 
 # Feed-starvation backlog drop (phantom-wake fix): while a voice
@@ -204,17 +338,18 @@ def wait_ready(server: subprocess.Popen, port: int, deadline_s: float = 60.0) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--server-bin", required=True)
-    parser.add_argument("--stt-model", required=True)
+    parser.add_argument("--server-bin", default="")
+    parser.add_argument("--stt-model", default="")
     parser.add_argument("--phrase", required=True)
+    parser.add_argument("--kws-model-dir", default="")
+    parser.add_argument("--kws-score", type=float, default=2.0)
+    parser.add_argument("--kws-threshold", type=float, default=0.25)
+    parser.add_argument("--kws-fallback-stride", type=int, default=4,
+                        help="Parakeet fallback cadence in KWS mode (hops; 0=off)")
     args = parser.parse_args()
 
-    if not Path(args.server_bin).is_file():
-        print(f"ERROR parakeet-server not found: {args.server_bin}", flush=True)
-        return 2
-    if not Path(args.stt_model).is_file():
-        print(f"ERROR STT model not found: {args.stt_model}", flush=True)
-        return 2
+    if args.kws_model_dir:
+        maybe_reexec_with_venv(args.kws_model_dir, sys.argv[1:])
 
     targets, greetings = phrase_matchers(args.phrase)
     if not targets:
@@ -230,12 +365,28 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _on_sigterm)
 
-    port = pick_free_port()
-    server = spawn_server(args.server_bin, args.stt_model, port)
-    try:
-        if not wait_ready(server, port):
+    spotter = None
+    if args.kws_model_dir:
+        spotter = load_kws_spotter(args.kws_model_dir, args.phrase,
+                                   args.kws_score, args.kws_threshold)
+    server = None
+    port = None
+    server_ok = False
+    server_cfg = bool(args.server_bin) and bool(args.stt_model) \
+        and Path(args.server_bin).is_file() and Path(args.stt_model).is_file()
+    if server_cfg:
+        port = pick_free_port()
+        server = spawn_server(args.server_bin, args.stt_model, port)
+        server_ok = wait_ready(server, port)
+        if not server_ok and server.poll() is None:
+            server.terminate()
+    if not server_ok and spotter is None:
+        if not server_cfg:
+            print(f"ERROR parakeet-server not found: {args.server_bin}", flush=True)
+        else:
             print("ERROR parakeet-server did not become ready", flush=True)
-            return 2
+        return 2
+    try:
         print("READY", flush=True)
 
         # Reader thread keeps stdin draining into a sample ring while the
@@ -293,6 +444,10 @@ def main() -> int:
         threading.Thread(target=reader, daemon=True).start()
         next_window_end = hop_samples
         cooldown_until_sample = 0
+        expected_label = " ".join(args.phrase.upper().split())
+        kws_stream = spotter.create_stream() if spotter is not None else None
+        kws_fed = 0
+        hop_count = 0
 
         def ring_slice(start_idx: int, end_idx: int):
             """Copy samples [start_idx, end_idx) out of the ring, or None."""
@@ -324,6 +479,9 @@ def main() -> int:
                 # resume windows from fresh audio only.
                 next_window_end = drop_before + hop_samples
                 cooldown_until_sample = max(cooldown_until_sample, next_window_end)
+                kws_fed = max(kws_fed, drop_before)
+                if kws_stream is not None:
+                    spotter.reset_stream(kws_stream)
                 with ring_lock:
                     state["processed_until"] = next_window_end
                 continue
@@ -335,21 +493,62 @@ def main() -> int:
             window_end = next_window_end
             next_window_end += hop_samples
             if window_end < cooldown_until_sample:
+                kws_fed = max(kws_fed, window_end)
                 with ring_lock:
                     state["processed_until"] = window_end
                 continue
-            if server.poll() is not None:
-                print("ERROR parakeet-server exited unexpectedly", flush=True)
-                return 2
+            if server is not None and server.poll() is not None:
+                if spotter is None:
+                    print("ERROR parakeet-server exited unexpectedly", flush=True)
+                    return 2
+                server_ok = False  # KWS-only from here: hits trusted directly
+                server = None
             window = ring_slice(window_end - window_samples, window_end)
             with ring_lock:
                 state["processed_until"] = window_end
             if window is None:
                 continue
-            # M-14 duty cycle: silence windows skip the server entirely.
-            # processed_until already advanced above, so gating never
-            # stalls the ring. Gate-open windows transcribe exactly as
-            # before (recall path unchanged for any real utterance).
+            hop_count += 1
+
+            # KWS first: stream every new sample through the spotter.
+            kws_hit = False
+            if kws_stream is not None:
+                pos = kws_fed
+                while pos < window_end and not kws_hit:
+                    piece = ring_slice(pos, min(pos + SAMPLE_RATE // 10, window_end))
+                    if piece is None:
+                        break
+                    floats = array.array("f", (v / 32768.0 for v in piece))
+                    kws_stream.accept_waveform(SAMPLE_RATE, floats)
+                    pos += len(piece)
+                    guard = 0
+                    while spotter.is_ready(kws_stream) and guard < 200:
+                        guard += 1
+                        spotter.decode_stream(kws_stream)
+                        kw = kws_result_keyword(spotter.get_result(kws_stream))
+                        if kw:
+                            kws_hit = kw == expected_label
+                            spotter.reset_stream(kws_stream)
+                            break
+                kws_fed = window_end
+            if kws_hit:
+                if server_ok:
+                    try:
+                        text = transcribe(port, window)
+                    except Exception:
+                        text = ""
+                    if not window_matches(text, targets, greetings):
+                        continue  # KWS false alarm: Parakeet arbitrates
+                print("WAKE", flush=True)
+                cooldown_until_sample = window_end + int(COOLDOWN_S * SAMPLE_RATE)
+                continue
+
+            # Parakeet fallback: every hop without KWS (legacy), else
+            # every `stride`-th hop (0 disables). Silence windows skip
+            # the server entirely (M-14 gate) in both modes.
+            stride = args.kws_fallback_stride if spotter is not None else 1
+            if not server_ok or stride <= 0 or hop_count % stride != 0:
+                continue
             if not energy_gate_open(window):
                 continue
             try:
@@ -363,7 +562,7 @@ def main() -> int:
     except BrokenPipeError:
         return 0
     finally:
-        if server.poll() is None:
+        if server is not None and server.poll() is None:
             server.terminate()
             try:
                 server.wait(timeout=5)
