@@ -279,7 +279,7 @@ required = true
 
 [[components]]
 id = "hermes-companion"
-name = "Hermes Companion Widget"
+name = "Acclorite"
 component_version = "release"
 category = "optional"
 stage = "integration"

@@ -38,15 +38,45 @@ public:
         script.close();
         ::chmod(executable.c_str(), 0700);
 
+        // Fake pactl for the opt-in pinned dual-write path: pinned
+        // devices are addressed BY NAME (state files hold percents).
+        pinned_sink_state_ = directory_ / "pinned-sink.state";
+        std::ofstream(pinned_sink_state_) << "54";
+        pinned_source_state_ = directory_ / "pinned-source.state";
+        std::ofstream(pinned_source_state_) << "30";
+        const auto pactl_exe = directory_ / "pactl";
+        std::ofstream pactl_script(pactl_exe);
+        pactl_script << "#!/bin/sh\n"
+                     << "[ -n \"$REALMHEART_AUDIO_TEST_LOG\" ] && printf '%s\\n' \"$*\" >> \"$REALMHEART_AUDIO_TEST_LOG\"\n"
+                     << "case \"$1\" in\n"
+                     << "  get-sink-volume) IFS= read -r v < \"$REALMHEART_AUDIO_TEST_PINNED_SINK_STATE\"; printf 'Volume: front-left: 35300 / %s%% / -16.00 dB\\n' \"$v\" ;;\n"
+                     << "  get-source-volume) IFS= read -r v < \"$REALMHEART_AUDIO_TEST_PINNED_SOURCE_STATE\"; printf 'Volume: mono: 19660 / %s%% / -10.00 dB\\n' \"$v\" ;;\n"
+                     << "  get-sink-mute|get-source-mute) printf 'Mute: no\\n' ;;\n"
+                     << "  set-sink-volume) printf '%s' \"${3%%}\" > \"$REALMHEART_AUDIO_TEST_PINNED_SINK_STATE\" ;;\n"
+                     << "  set-source-volume) printf '%s' \"${3%%}\" > \"$REALMHEART_AUDIO_TEST_PINNED_SOURCE_STATE\" ;;\n"
+                     << "  set-sink-mute|set-source-mute) : ;;\n"
+                     << "  *) exit 64 ;;\n"
+                     << "esac\n";
+        pactl_script.close();
+        ::chmod(pactl_exe.c_str(), 0700);
+
         const char* old_path = std::getenv("PATH");
         old_path_ = old_path != nullptr ? old_path : "";
         ::setenv("PATH", directory_.c_str(), 1);
         ::setenv("REALMHEART_AUDIO_TEST_STATE", state_file_.c_str(), 1);
         ::setenv("REALMHEART_AUDIO_TEST_SOURCE_STATE", source_state_file_.c_str(), 1);
+        ::setenv("REALMHEART_AUDIO_TEST_PINNED_SINK_STATE", pinned_sink_state_.c_str(), 1);
+        ::setenv("REALMHEART_AUDIO_TEST_PINNED_SOURCE_STATE", pinned_source_state_.c_str(), 1);
         ::setenv("REALMHEART_AUDIO_TEST_LOG", (directory_ / "wpctl.log").c_str(), 1);
         ::unsetenv("REALMHEART_AUDIO_IGNORE_WRITES");
         ::unsetenv("REALMHEART_AUDIO_DEFAULT_MISSING");
         ::unsetenv("REALMHEART_AUDIO_SOURCE_DEFAULT_MISSING");
+        // Isolate from any user-shell exports (systemd drop-ins leak
+        // REALMHEART_SLIDER_PINNED/LIVE_SINK/VOICE_SOURCE into the
+        // test process env; the dual-write block sets its own).
+        ::unsetenv("REALMHEART_SLIDER_PINNED");
+        ::unsetenv("REALMHEART_LIVE_SINK");
+        ::unsetenv("REALMHEART_VOICE_SOURCE");
     }
 
     ~TemporaryFakeWpctl() {
@@ -78,6 +108,8 @@ private:
     std::filesystem::path state_file_;
     std::filesystem::path source_state_file_;
     std::string old_path_;
+    std::filesystem::path pinned_sink_state_;
+    std::filesystem::path pinned_source_state_;
 };
 
 void require(bool condition, const char* message) {
@@ -157,6 +189,30 @@ int main() {
         require(env_mic_changed.success, "mic write with env pins set should succeed");
         ::unsetenv("REALMHEART_LIVE_SINK");
         ::unsetenv("REALMHEART_VOICE_SOURCE");
+
+        // Opt-in dual-write (REALMHEART_SLIDER_PINNED=1, user-local
+        // split-routing setups): reads prefer the pinned device and
+        // writes hit BOTH the default and the pinned device (by name
+        // via pactl), so one slider moves everything audible.
+        ::setenv("REALMHEART_LIVE_SINK", "fake-speaker", 1);
+        ::setenv("REALMHEART_VOICE_SOURCE", "fake-bt-mic", 1);
+        ::setenv("REALMHEART_SLIDER_PINNED", "1", 1);
+        const auto pinned_read = realmheart::services::Audio::read_default_sink();
+        require(pinned_read.has_value(), "pinned sink readable");
+        require(near(pinned_read->volume, 0.54), "slider read prefers pinned sink");
+        const auto pinned_mic_read = realmheart::services::Audio::read_default_source();
+        require(pinned_mic_read.has_value(), "pinned source readable");
+        require(near(pinned_mic_read->volume, 0.30), "slider read prefers pinned source");
+        const auto dual_sink = realmheart::services::Audio::set_default_sink_volume(0.70);
+        require(dual_sink.success, "dual-write sink succeeds");
+        const auto dual_mic = realmheart::services::Audio::set_default_source_volume(0.65);
+        require(dual_mic.success, "dual-write mic succeeds");
+        const auto pinned_after = realmheart::services::Audio::read_default_sink();
+        require(pinned_after.has_value() && near(pinned_after->volume, 0.70),
+                "pinned sink volume followed the slider");
+        ::unsetenv("REALMHEART_SLIDER_PINNED");
+        ::unsetenv("REALMHEART_LIVE_SINK");
+        ::unsetenv("REALMHEART_VOICE_SOURCE");
         {
             std::ifstream log(std::getenv("REALMHEART_AUDIO_TEST_LOG"));
             const std::string text{std::istreambuf_iterator<char>(log),
@@ -167,17 +223,21 @@ int main() {
                     "mic slider must NOT target env-pinned id 82");
             require(text.find("set-mute 51 0") != std::string::npos,
                     "raise unmutes before setting volume");
+            require(text.find("set-sink-volume fake-speaker 70%") != std::string::npos,
+                    "dual-write also sets the pinned sink by name");
+            require(text.find("set-source-volume fake-bt-mic 65%") != std::string::npos,
+                    "dual-write also sets the pinned source by name");
         }
 
         fake.ignore_writes();
         const auto mismatch = realmheart::services::Audio::set_default_sink_volume(0.20);
         require(!mismatch.success, "volume readback mismatch must fail");
-        // Last successful sink write was the env-ignored 0.30 above.
-        require(near(mismatch.state.volume, 0.30), "failed mutation should expose actual volume");
+        // Last successful sink write was the dual-write 0.70 above.
+        require(near(mismatch.state.volume, 0.70), "failed mutation should expose actual volume");
 
         const auto mic_mismatch = realmheart::services::Audio::set_default_source_volume(0.20);
         require(!mic_mismatch.success, "microphone readback mismatch must fail");
-        require(near(mic_mismatch.state.volume, 0.45),
+        require(near(mic_mismatch.state.volume, 0.65),
                 "failed microphone mutation should expose actual volume");
     } catch (const std::exception& error) {
         std::cerr << "AudioTests failed: " << error.what() << '\n';

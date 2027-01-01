@@ -4,6 +4,7 @@
 #include "services/companion/LiveMemoryStore.hpp"
 #include "services/companion/SessionBridge.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -154,6 +155,12 @@ public:
     // widget to inject into the live model). Queued behind any active
     // delegation; superseded by a newer alert while queued.
     void submit_hidden_alert(std::string text);
+    // True while a hidden-alert phrasing turn is outstanding on the
+    // LIVE bridge (worker-maintained, widget-readable). The widget
+    // must not requeue the packet to HOME in that state — exactly-once
+    // lane ownership (owner-hit 2026-12-31: onboarding packet landed
+    // in BOTH LIVE-9 and HOME-12 via epoch-end requeue).
+    [[nodiscard]] bool alert_in_flight() const { return alert_in_flight_.load(); }
     // Keep the LIVE bridge attached + pumping even between epochs so a
     // final reply produced directly on the LIVE/LIVE-N session (manual
     // Desktop turn etc.) is noticed while the widget is closed.
@@ -224,8 +231,19 @@ private:
     std::string pending_alert_text_;
     std::string workspace_context_; // latest desktop snapshot line (widget-pushed)
     std::string active_alert_token_;
+    std::string active_alert_admission_; // for cancel-on-delegation priority
+    std::atomic<bool> alert_in_flight_{false}; // worker-maintained mirror
     std::string active_alert_text_;
     long long alert_seq_ = 0;
+    // Rotation primer (owner 2026-12-31): a bound-but-never-prompted
+    // LIVE session does not surface in Hermes session lists, so every
+    // rotation submits one hidden initialization prompt; the marker
+    // reply is owned-completion-swallowed (never relayed/spoken).
+    std::string active_primer_token_;
+    std::string active_primer_admission_;
+    long long primer_seq_ = 0;
+    void submit_session_primer();
+    void cancel_session_primer();
     bool bridge_rotate_pending_ = false;
     bool bridge_watch_enabled_ = false;
     bool foreign_watermark_loaded_ = false;
@@ -234,6 +252,8 @@ private:
     // Live-frame primer refresh: full primer on first delegation of each
     // bound LIVE session and every 10th after; short frame line otherwise.
     std::string live_frame_session_id_;
+    std::string last_logged_bridge_session_; // bind-log dedupe
+    std::chrono::steady_clock::time_point last_bridge_probe_at_{};
     int delegations_since_primer_ = 999;
     bool delegation_ack_pending_ = false;
     std::chrono::steady_clock::time_point delegation_ack_deadline_{};
@@ -265,6 +285,8 @@ private:
     bool rotation_pending_ = false;
     std::vector<LiveSeedTurn> seed_pending_;
     std::chrono::steady_clock::time_point last_input_at_{};
+    bool user_turn_pending_ = false; // user spoke, not yet delegated/handled
+    bool resumed_after_rotation_ = false; // continuity prompt owed on next SetupComplete
     std::chrono::steady_clock::time_point last_status_note_at_{};
     std::chrono::steady_clock::time_point next_bridge_retry_{};
     int bridge_backoff_s_ = 5;
@@ -286,6 +308,27 @@ private:
     };
     std::optional<Delegation> delegation_;
     long long delegation_seq_ = 0;
+
+    // Finish-then-delegate hold (owner-hit 2026-12-31): the live model
+    // repeatedly delegates mid-utterance fragments, then narrates
+    // intent for turns without calling. Tool calls are therefore held
+    // for a 1.2s finish window: new user speech drops the held call
+    // (held receipt tells the model to wait and re-call complete);
+    // silence lets it fire with the complete thought.
+    struct PendingDelegation {
+        std::string gemini_call_id;
+        std::string request;
+        std::string receipt_name;
+        std::string receipt_status;
+        std::chrono::steady_clock::time_point deadline{};
+    };
+    std::optional<PendingDelegation> pending_delegation_;
+    bool firing_pending_delegation_ = false;
+    void submit_delegation_now(const std::string& gemini_call_id,
+                               const std::string& request,
+                               const std::string& receipt_name,
+                               const std::string& receipt_status);
+    void drop_pending_delegation(const char* reason);
 
     struct PendingRelay {
         std::string spoken;

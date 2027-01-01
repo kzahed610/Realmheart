@@ -96,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-dependencies", action="store_true", help="with dependencies: allow pacman to install the proposed missing packages")
     parser.add_argument("--proactivity-profile", help="Hermes profile for proactivity (cron jobs + companion plugin); default: detected default profile")
     parser.add_argument("--yes", action="store_true", help="confirm proposed package/live installation without the initial confirmation prompt")
-    parser.add_argument("--no-companion", action="store_true", help="skip the optional Hermes Companion widget feature entirely (no plugin/artifacts/voice setup); interactive installs ask [Y/n] instead")
+    parser.add_argument("--no-companion", action="store_true", help="skip the optional Acclorite widget feature entirely (no plugin/artifacts/voice setup); interactive installs ask [Y/n] instead")
     parser.add_argument("--decision", choices=[item.value for item in FinalAction], help="explicit final action for degraded/failed installs")
     parser.add_argument("--uninstall-config", choices=[item.value for item in UninstallConfigAction], help="uninstall config policy: keep current config or restore the permanent pre-Realmheart baseline")
     parser.add_argument("--compare-config", action="store_true", help="with uninstall: show current-vs-baseline path changes and exit without mutation")
@@ -502,14 +502,14 @@ def main(argv: list[str] | None = None) -> int:
                     excluded_components = frozenset({"hermes-companion"})
                 elif interactive:
                     answer = input(
-                        "Install the Hermes Companion widget feature "
+                        "Install the Acclorite widget feature "
                         "(voice, panels, proactive cards)? [Y/n] "
                     ).strip().lower()
                     if answer in ("n", "no"):
                         excluded_components = frozenset({"hermes-companion"})
                 if excluded_components:
                     if not args.json:
-                        print("Hermes Companion widget feature skipped "
+                        print("Acclorite widget feature skipped "
                               "(--no-companion/opt-out).")
                 else:
                     try:

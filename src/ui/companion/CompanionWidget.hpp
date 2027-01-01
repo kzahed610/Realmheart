@@ -264,6 +264,7 @@ private:
     // session agent phrases it, reply injected). Requeued to HOME queue
     // if the epoch ends before the reply lands.
     bool live_alert_via_live_ = false;
+    int live_alert_retry_count_ = 0; // LIVE-lane phrasing retries (no HOME fallback)
     bool live_direct_inject_ = false; // pending proactive text injects verbatim (no phrasing turn)
     std::string live_alert_text_;
     void requeue_live_alert_to_home();

@@ -619,6 +619,10 @@ void test_reflex_matcher_units() {
             "wake+comma new chat matches");
     require(matcher.match("make a new session") == ReflexAction::NewSession, "bare new session matches");
     require(matcher.match("new session") == ReflexAction::NewSession, "short new session matches");
+    require(matcher.match("create new session") == ReflexAction::NewSession,
+            "article-less create new session matches");
+    require(matcher.match("open a new session") == ReflexAction::NewSession,
+            "open a new session matches");
     require(matcher.match("make a new session please") == ReflexAction::None,
             "new-session sentence with extra words does not match");
     require(matcher.match("explain the new session feature") == ReflexAction::None,

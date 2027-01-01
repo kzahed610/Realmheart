@@ -118,9 +118,20 @@ using JsonObject = JsonValue::Object;
 } // namespace
 
 std::string live_clean_spoken_reply(const std::string& text) {
+    // Relay marker (owner 2026-12-31): [[RELAY-ANSWER]] is consumed by
+    // the widget's alert framing; never let it reach speech on any
+    // cleaned path (delegation relays, foreign finals).
+    std::string marked = text;
+    {
+        const std::string marker = "[[RELAY-ANSWER]]";
+        std::size_t pos = 0;
+        while ((pos = marked.find(marker, pos)) != std::string::npos) {
+            marked.erase(pos, marker.size());
+        }
+    }
     std::string stripped;
-    stripped.reserve(text.size());
-    for (const char c : text) {
+    stripped.reserve(marked.size());
+    for (const char c : marked) {
         if (c == '`' || c == '*') {
             continue;
         }
@@ -284,6 +295,52 @@ void LiveSessionController::ensure_bridge_watch() {
     enqueue(std::move(command));
 }
 
+// Rotation primer (owner 2026-12-31): session.create alone leaves a
+// bound-but-never-prompted LIVE-N that does not surface in Hermes
+// session lists (owner-hit repeatedly: "New Session does not create
+// LIVE-N"). Submit one hidden initialization prompt into the fresh
+// session; the agent's exact marker reply proves the session exists,
+// gives it transcript content, and is swallowed here (owned
+// completion) — never relayed to the live model or spoken. Worker
+// thread only.
+void LiveSessionController::submit_session_primer() {
+    if (bridge_ == nullptr || !bridge_->connected() ||
+        bridge_->session_id().empty() || delegation_.has_value() ||
+        !active_alert_token_.empty() || !active_primer_token_.empty()) {
+        return;
+    }
+    const std::string token = "live-primer-" + std::to_string(++primer_seq_);
+    const std::string prompt =
+        "[System — session initialization (hidden, automated). This is a "
+        "freshly created LIVE delegation session for the user's voice "
+        "assistant. Do not use any tools and do not address the user. "
+        "Reply with ONLY this exact line, nothing else: "
+        "NEW SESSION CREATED FOR LIVE DELEGATIONS]";
+    // Register before the RPC (fast completions settle during submit).
+    active_primer_token_ = token;
+    const auto outcome =
+        bridge_->submit_prompt(token, prompt, prompt, true, {}, "", "");
+    if (!outcome.ok) {
+        active_primer_token_.clear();
+        g_warning("companion live bridge: session primer submit failed: %s",
+                  outcome.error.c_str());
+        return;
+    }
+    if (!outcome.settled_during_submit) {
+        active_primer_admission_ = outcome.admission_id;
+    }
+}
+
+void LiveSessionController::cancel_session_primer() {
+    const std::string admission = active_primer_admission_;
+    active_primer_token_.clear();
+    active_primer_admission_.clear();
+    if (!admission.empty() && bridge_ != nullptr) {
+        std::string ignored;
+        (void)bridge_->cancel_prompt(admission, ignored);
+    }
+}
+
 void LiveSessionController::flush_pending_alert() {
     if (!pending_alert_text_.empty() && !delegation_.has_value()) {
         std::string text = std::move(pending_alert_text_);
@@ -296,7 +353,13 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
     LiveControllerEvent out;
     out.kind = LiveControllerEvent::Kind::ProactiveAlertReady;
     out.request_text = text;
-    if (!live_active_ || bridge_ == nullptr) {
+    // Idle submission allowed (owner-hit 2026-12-31): boot/onboarding/
+    // escalate packets are phrased by the agent BEFORE any live epoch
+    // starts — the widget starts the epoch only when this reply lands
+    // (ProactiveAlertReady with text). Previously the epoch started at
+    // delivery time and the mic opened on a context-less model while
+    // the agent was still working.
+    if (bridge_ == nullptr) {
         emit(std::move(out)); // empty text: widget falls back to HOME delivery
         return;
     }
@@ -318,6 +381,12 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
         "just return the message for it to speak; do not address the "
         "user yourself or use alert/card tools for this reply." +
         live_transcript_pointer(false) + workspace_segment() + "]";
+    voice_context +=
+        " Write for the ear only: your reply will be spoken aloud to a "
+        "user who cannot see any screen or text. Never write visual "
+        "references (\"take a look\", \"as shown\", \"above/below\", "
+        "\"here's the draft\") and never read file paths, URLs or lists "
+        "verbatim; phrase everything as direct speech.";
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -332,14 +401,41 @@ void LiveSessionController::submit_alert_now(const std::string& text) {
         "assistant (it will be paraphrased when spoken; write complete plain "
         "spoken prose under 300 words and include key details/IDs for "
         "follow-ups. Reply with ONLY that message \u2014 no process "
-        "narration, no internal ids or tool details).\nAlert: " +
+        "narration, no internal ids or tool details. If your reply asks "
+        "the user a question they are expected to answer (onboarding / "
+        "setup flows), end the reply with a separate final line "
+        "containing only [[RELAY-ANSWER]] — the voice layer strips that "
+        "marker and instructs the live model to relay the user's answer "
+        "back to you via ask_hermes. Omit the marker otherwise.)\nAlert: " +
         text;
     const auto outcome =
         bridge_->submit_prompt(token, prompt, prompt, true, {}, "voice-live", voice_context);
     if (!outcome.ok) {
         active_alert_token_.clear();
+        active_alert_admission_.clear();
         active_alert_text_.clear();
+        alert_in_flight_.store(false);
+        if (outcome.error.find("already outstanding") == std::string::npos &&
+            bridge_ != nullptr) {
+            bridge_->disconnect(); // dead connection: next ensure rebinds
+        }
+        if (outcome.error.find("already outstanding") != std::string::npos) {
+            // Another turn (rotation primer / delegation / newer alert)
+            // holds the bridge slot. Queue instead of failing: an
+            // empty ready here would make the widget HOME-requeue this
+            // packet while the LIVE lane owns it (duplicate-delivery
+            // vector, owner-hit 2026-12-31). Flushed on slot-free
+            // completions (delegation finish / primer settle / alert
+            // settle); a newer alert supersedes this queued slot.
+            pending_alert_text_ = text;
+            return;
+        }
         emit(std::move(out));
+        return;
+    }
+    if (!outcome.settled_during_submit) {
+        active_alert_admission_ = outcome.admission_id;
+        alert_in_flight_.store(true);
     }
 }
 
@@ -621,7 +717,10 @@ std::string LiveSessionController::live_transcript_pointer(bool full_guidance) c
     const std::string transcript = config_.live_store_dir + "/transcript.jsonl";
     if (!full_guidance) {
         return " Full live conversation transcript: " + transcript +
-               " \u2014 read it when you need earlier context.";
+               " \u2014 read the recent tail on EVERY delegation before "
+               "acting; if this request conflicts with, truncates or "
+               "inverts what the user actually said there, the "
+               "transcript wins over the delegated wording.";
     }
     // Primer guidance (owner design 2026-12-28): the LIVE session holds
     // no small talk, so the record store is the only full context. The
@@ -631,9 +730,13 @@ std::string LiveSessionController::live_transcript_pointer(bool full_guidance) c
     return " Full live conversation (including small talk that never reaches this "
            "session) is appended as JSONL at " +
            transcript + ", with a distilled summary at " + config_.live_store_dir +
-           "/summary.txt \u2014 read the summary first, and search/read the transcript "
-           "tail when a request depends on earlier conversation, exact "
-           "names/numbers/decisions, or the user's original wording. Records carry "
+           "/summary.txt \u2014 on EVERY delegation, read the summary first "
+           "and skim the recent transcript tail before acting. The "
+           "transcript is ground truth for what the user actually said "
+           "and wanted (exact names/numbers/decisions and original "
+           "wording): if this delegated request conflicts with, "
+           "truncates or inverts it, follow the transcript and note "
+           "the discrepancy in your reply. Records carry "
            "epoch and delegation_id linking requests to their results; after a "
            "fresh session rotation, older epochs are background only if the user "
            "references them.";
@@ -709,6 +812,54 @@ bool LiveSessionController::connect_gemini(const std::string& resume_handle,
 
 bool LiveSessionController::ensure_bridge(std::string& error) {
     if (bridge_ != nullptr && bridge_->connected() && !bridge_->session_id().empty()) {
+        // Stale-session guard (owner-hit 2026-12-31): the bound session
+        // may have been deleted externally (pin removed/replaced while
+        // we kept running). Submits then fail against a ghost id and
+        // callers fall back to wrong lanes (onboarding packet landed
+        // in HOME). The pin file is ground truth: if it is missing or
+        // names a different session, drop the stale binding and
+        // rebind fresh below.
+        if (!config_.bridge.pin_path.empty()) {
+            std::string pinned_id;
+            std::ifstream pin_in(config_.bridge.pin_path);
+            if (pin_in) {
+                const std::string text{std::istreambuf_iterator<char>(pin_in),
+                                       std::istreambuf_iterator<char>()};
+                std::string parse_error;
+                if (const auto parsed = JsonValue::parse(text, &parse_error)) {
+                    pinned_id = json_string_field(*parsed, "session_id");
+                }
+            }
+            if (pinned_id != bridge_->session_id()) {
+                g_warning("companion live bridge: stale bound session %s "
+                          "(pin=%s) - rebinding fresh",
+                          bridge_->session_id().c_str(),
+                          pinned_id.empty() ? "<none>" : pinned_id.c_str());
+                bridge_->disconnect();
+                last_logged_bridge_session_.clear();
+            }
+            if (bridge_->connected() && !bridge_->session_id().empty()) {
+                // Liveness probe (owner-hit 2026-12-31): after suspend
+                // the socket can be a zombie -- connected() stays true
+                // while every RPC fails (submits burned 3 retries,
+                // packet fell back lanes). Probe session.stats at most
+                // every 30s; failure drops to a fresh rebind below.
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_bridge_probe_at_ > std::chrono::seconds(30)) {
+                    last_bridge_probe_at_ = now;
+                    std::string probe_error;
+                    if (!bridge_->session_compression_count(probe_error).has_value()) {
+                        g_warning("companion live bridge: liveness probe "
+                                  "failed (%s) - rebinding fresh",
+                                  probe_error.c_str());
+                        bridge_->disconnect();
+                        last_logged_bridge_session_.clear();
+                    }
+                }
+            }
+        }
+    }
+    if (bridge_ != nullptr && bridge_->connected() && !bridge_->session_id().empty()) {
         if (bridge_rotate_pending_) {
             std::string rot_error;
             if (bridge_->bind_new_session(rot_error)) {
@@ -716,6 +867,10 @@ bool LiveSessionController::ensure_bridge(std::string& error) {
                 delegations_since_primer_ = 999;
                 live_frame_session_id_.clear();
                 bridge_backoff_s_ = 5;
+                last_logged_bridge_session_ = bridge_->session_id();
+                g_message("companion live bridge: bound session %s (rotated)",
+                          bridge_->session_id().c_str());
+                submit_session_primer();
                 return true;
             }
             error = rot_error;
@@ -738,7 +893,29 @@ bool LiveSessionController::ensure_bridge(std::string& error) {
     if (ok && bridge_->session_id().empty()) {
         ok = bridge_->bind_session(error);
     }
+    if (ok && bridge_->session_id() != last_logged_bridge_session_) {
+        last_logged_bridge_session_ = bridge_->session_id();
+        g_message("companion live bridge: bound session %s",
+                  bridge_->session_id().c_str());
+    }
+    if (ok && bridge_rotate_pending_) {
+        // Fresh-bind rotation (edge case 2026-12-31): a successor was
+        // requested before any session existed (fresh install / new
+        // session immediately closed). Bind the successor NOW instead
+        // of leaving the pending flag for a later delegation.
+        std::string rot_error;
+        if (bridge_->bind_new_session(rot_error)) {
+            bridge_rotate_pending_ = false;
+            delegations_since_primer_ = 999;
+            live_frame_session_id_.clear();
+            submit_session_primer();
+        } else {
+            error = rot_error;
+            ok = false;
+        }
+    }
     if (!ok) {
+        g_warning("companion live bridge: ensure failed: %s", error.c_str());
         next_bridge_retry_ = std::chrono::steady_clock::now() +
                              std::chrono::seconds(bridge_backoff_s_);
         bridge_backoff_s_ = std::min(bridge_backoff_s_ * 2, 60);
@@ -753,6 +930,8 @@ void LiveSessionController::handle_start(const std::vector<LiveSeedTurn>& seed_t
         return;
     }
     seed_pending_ = seed_turns;
+    user_turn_pending_ = false;
+    resumed_after_rotation_ = false;
     recent_.clear();
     started_emitted_ = false;
     // Gemini connects FIRST (fast); the LIVE bridge attaches lazily in the
@@ -775,6 +954,8 @@ void LiveSessionController::handle_start(const std::vector<LiveSeedTurn>& seed_t
 }
 
 void LiveSessionController::handle_stop() {
+    user_turn_pending_ = false;
+    resumed_after_rotation_ = false;
     // Epoch end DETACHES any in-flight delegation (owner ask 2026-12-28):
     // mute/close ends the user's participation, never the Hermes task.
     // The turn keeps running on the bridge (the worker keeps pumping it
@@ -825,6 +1006,11 @@ void LiveSessionController::handle_stop() {
 
 void LiveSessionController::rotate_now() {
     rotation_pending_ = false;
+    resumed_after_rotation_ = true;
+    if (pending_delegation_.has_value()) {
+        const PendingDelegation dropped = *pending_delegation_;
+        pending_delegation_.reset();
+    }
     started_emitted_ = false; // next SetupComplete re-emits LiveStarted (ready cue)
     const std::string handle = gemini_ != nullptr ? gemini_->resume_handle() : std::string{};
     if (gemini_ != nullptr) {
@@ -907,7 +1093,52 @@ void LiveSessionController::flush_pending_relay() {
     }
 }
 
+void LiveSessionController::drop_pending_delegation(const char* reason) {
+    (void)reason; // kept for call-site diagnostics
+    if (!pending_delegation_.has_value()) {
+        return;
+    }
+    const PendingDelegation dropped = *pending_delegation_;
+    pending_delegation_.reset();
+    if (gemini_ != nullptr) {
+        std::string ignored;
+        gemini_->send_tool_response(
+            dropped.gemini_call_id, dropped.receipt_name,
+            object_of({{"status", JsonValue("held")},
+                       {"note", JsonValue("The user is still speaking - do "
+                                         "not delegate yet. Wait for them to "
+                                         "finish completely, then call again "
+                                         "with their complete verbatim "
+                                         "request.")}}),
+            "SILENT", ignored);
+    }
+}
+
 void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
+                                              const std::string& request,
+                                              const std::string& receipt_name,
+                                              const std::string& receipt_status) {
+    if (firing_pending_delegation_) {
+        submit_delegation_now(gemini_call_id, request, receipt_name, receipt_status);
+        return;
+    }
+    // Finish-window hold (owner-hit 2026-12-31): never submit on a
+    // fragment. The call fires after 1.2s without new user speech;
+    // any new speech drops it (see InputTranscription handling).
+    if (pending_delegation_.has_value()) {
+        drop_pending_delegation("superseded by newer tool call");
+    }
+    PendingDelegation pending;
+    pending.gemini_call_id = gemini_call_id;
+    pending.request = request;
+    pending.receipt_name = receipt_name;
+    pending.receipt_status = receipt_status;
+    pending.deadline = std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds(1200);
+    pending_delegation_ = std::move(pending);
+}
+
+void LiveSessionController::submit_delegation_now(const std::string& gemini_call_id,
                                               const std::string& request,
                                               const std::string& receipt_name,
                                               const std::string& receipt_status) {
@@ -985,8 +1216,23 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
                "speaking to the user: your reply is read aloud "
                "(paraphrased) by the live voice model \u2014 just return "
                "the answer for it to speak; do not use alert tools "
-               "for your reply." +
+               "for your reply. Control words (mute, stop, wait, new "
+               "session) are handled locally by the system \u2014 never "
+               "delegate those; stay silent or acknowledge in a word. "
+               "If the relayed request paraphrases the user's words, "
+               "prefer their exact phrasing from the transcript tail "
+               "below — especially negations and conditions: "
+               "\"suggest only, do not add\" must never become \"add\"." +
                live_transcript_pointer(false) + workspace_segment() + "]");
+    // Spoken-only rule (owner-hit 2026-12-31): agent replies that say
+    // "take a look" / "as shown above" get read aloud verbatim by the
+    // live model -- on a voice call there is no screen. Both frames.
+    voice_context +=
+        " Write for the ear only: your reply will be spoken aloud to a "
+        "user who cannot see any screen or text. Never write visual "
+        "references (\"take a look\", \"as shown\", \"above/below\", "
+        "\"here's the draft\") and never read file paths, URLs or lists "
+        "verbatim; phrase everything as direct speech.";
     {
         const std::size_t budget =
             voice_context.size() + 1 < 6000 ? 6000 - voice_context.size() - 1 : 0;
@@ -995,9 +1241,39 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
             voice_context += "\n" + tail;
         }
     }
-    const auto outcome = bridge_->submit_prompt(token, request, "", false, {}, "voice-live",
-                                                voice_context);
+    auto outcome = bridge_->submit_prompt(token, request, "", false, {}, "voice-live",
+                                          voice_context);
+    if (!outcome.ok &&
+        (receipt_name == "steer_hermes" || !active_primer_token_.empty() ||
+         !active_alert_token_.empty()) &&
+        outcome.error.find("already outstanding") != std::string::npos) {
+        // The rotation primer / an idle-phrasing alert still holds the
+        // bridge's single outstanding slot — or, on the steer path,
+        // the just-cancelled previous turn has not settled yet
+        // (prompt.cancel "started" receipts retain the slot until the
+        // terminal completion lands). Wait (bounded) pumping for the
+        // slot to free, then retry: previously a steer racing its own
+        // cancellation busy-dropped silently and the correction never
+        // reached the agent (owner-hit 2026-12-31). A cancelled alert
+        // completes empty and the widget requeues the original text
+        // to HOME; nothing is lost.
+        if (!active_alert_token_.empty() && !active_alert_admission_.empty() &&
+            bridge_ != nullptr) {
+            std::string ignored;
+            (void)bridge_->cancel_prompt(active_alert_admission_, ignored);
+        }
+        cancel_session_primer();
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(2);
+        while (!outcome.ok && std::chrono::steady_clock::now() < deadline &&
+               outcome.error.find("already outstanding") != std::string::npos) {
+            bridge_->pump(10);
+            outcome = bridge_->submit_prompt(token, request, "", false, {}, "voice-live",
+                                             voice_context);
+        }
+    }
     if (outcome.ok) {
+        user_turn_pending_ = false; // handed to the agent
         delegations_since_primer_ = primer_due ? 0 : delegations_since_primer_ + 1;
     }
     if (!outcome.ok) {
@@ -1014,6 +1290,9 @@ void LiveSessionController::submit_delegation(const std::string& gemini_call_id,
                                               "replaced. Wait for it to finish.")}}),
                 "SILENT", ignored);
             return;
+        }
+        if (bridge_ != nullptr) {
+            bridge_->disconnect(); // dead connection: next ensure rebinds
         }
         gemini_->send_tool_response(
             gemini_call_id, receipt_name,
@@ -1077,6 +1356,7 @@ void LiveSessionController::steer_delegation(const std::string& gemini_call_id,
 }
 
 void LiveSessionController::cancel_delegation_internal() {
+    drop_pending_delegation("explicit cancel");
     delegation_ack_pending_ = false;
     if (!delegation_.has_value()) {
         return;
@@ -1112,11 +1392,34 @@ void LiveSessionController::on_gemini_event(const GeminiLiveEvent& event) {
                 gemini_->send_client_content(turn.text, false,
                                              turn.from_user ? "user" : "model", ignored);
             }
+            if (!seed_pending_.empty()) {
+            }
             seed_pending_.clear();
+            if (user_turn_pending_ && resumed_after_rotation_) {
+                resumed_after_rotation_ = false;
+                // Rotation resumed mid-request (owner-hit 2026-12-31):
+                // the acknowledgement was spoken but the delegation
+                // never fired, and a resumed model sits silent. Nudge
+                // it to delegate the pending user turn now.
+                gemini_->send_text_turn(
+                    "[System] Session resumed after rotation "
+                    "mid-conversation. If the user's last message has "
+                    "not been delegated yet, delegate it now verbatim "
+                    "via ask_hermes. If you already delegated it, stay "
+                    "silent and wait for the result. Do not greet or "
+                    "restart topics.",
+                    ignored);
+            }
             break;
         }
         case Kind::InputTranscription:
             last_input_at_ = std::chrono::steady_clock::now();
+            user_turn_pending_ = true;
+            // Finish-window: new speech EXTENDS the hold (deadline is
+            // rechecked against last_input_at_ at expiry) instead of
+            // dropping the delegation -- dropping lost a sweep call
+            // when the user added "report back" (owner-hit 2027-01-01).
+            // Explicit cancels still drop via cancel_delegation_internal.
             append_context(true, event.text);
             {
                 LiveControllerEvent out;
@@ -1149,6 +1452,9 @@ void LiveSessionController::on_gemini_event(const GeminiLiveEvent& event) {
         case Kind::TurnComplete: {
             gemini_busy_ = false;
             relay_open_ = false;
+            if (!delegation_.has_value() && !pending_delegation_.has_value()) {
+                user_turn_pending_ = false; // answered in speech, nothing owed
+            }
             LiveControllerEvent out;
             out.kind = LiveControllerEvent::Kind::TurnComplete;
             emit(std::move(out));
@@ -1268,8 +1574,22 @@ void LiveSessionController::on_bridge_event(const BridgeEvent& event) {
         out.request_text = active_alert_text_;
         out.text = event.status == "complete" ? event.text : "";
         active_alert_token_.clear();
+        active_alert_admission_.clear();
         active_alert_text_.clear();
+        alert_in_flight_.store(false);
         emit(std::move(out));
+        flush_pending_alert(); // slot free: a queued newer alert may submit
+        return;
+    }
+    if (event.kind == Kind::ReplyCompleted && !active_primer_token_.empty() &&
+        event.core_token == active_primer_token_) {
+        // Rotation primer marker: owned completion — record the
+        // watermark (so it can never resurface as a foreign final)
+        // and swallow. The live model never hears it.
+        observe_owned_completion(event);
+        active_primer_token_.clear();
+        active_primer_admission_.clear();
+        flush_pending_alert(); // slot free: a queued alert may submit now
         return;
     }
     if (event.kind == Kind::ReplyCompleted && delegation_.has_value() &&
@@ -1457,6 +1777,7 @@ void LiveSessionController::worker_loop() {
                     // not only at the next delegation); lazy fallback via
                     // ensure_bridge when disconnected/not yet bound.
                     cancel_delegation_internal();
+                    cancel_session_primer();
                     bridge_rotate_pending_ = true;
                     if (bridge_ != nullptr && bridge_->connected() &&
                         !bridge_->session_id().empty()) {
@@ -1466,7 +1787,24 @@ void LiveSessionController::worker_loop() {
                             delegations_since_primer_ = 999;
                             live_frame_session_id_.clear();
                             bridge_backoff_s_ = 5;
+                            last_logged_bridge_session_ = bridge_->session_id();
+                            g_message("companion live bridge: bound session %s (rotated)",
+                                      bridge_->session_id().c_str());
+                            submit_session_primer();
+                        } else {
+                            // Pending rotation retries via the worker-loop
+                            // ensure path below (previously only a later
+                            // delegation drove it — successor invisible
+                            // until then, owner-hit 2026-12-31).
+                            g_warning("companion live bridge: eager rotation failed: %s",
+                                      rot_error.c_str());
                         }
+                    } else {
+                        // Not bound yet (fresh install / immediate
+                        // close after rotation): create the successor
+                        // now via ensure_bridge (bind + rotate).
+                        std::string ensure_error;
+                        (void)ensure_bridge(ensure_error);
                     }
                     break;
                 case Command::Kind::WorkspaceContext:
@@ -1546,15 +1884,36 @@ void LiveSessionController::worker_loop() {
             bridge_->pump(5);
         }
         if ((live_active_ || bridge_watch_enabled_) &&
-            (bridge_ == nullptr || !bridge_->connected() || bridge_->session_id().empty()) &&
+            (bridge_ == nullptr || !bridge_->connected() || bridge_->session_id().empty() ||
+             bridge_rotate_pending_) &&
             !gemini_busy_) {
             std::string ignored;
             (void)ensure_bridge(ignored); // lazy attach while idle
         }
         flush_pending_relay();
         flush_delegation_ack();
-        if (rotation_pending_ && !gemini_busy_) {
+        if (rotation_pending_ && !gemini_busy_ &&
+            !pending_delegation_.has_value() &&
+            (!user_turn_pending_ ||
+             std::chrono::steady_clock::now() - last_input_at_ >
+                 std::chrono::seconds(5))) {
             rotate_now();
+        }
+        if (pending_delegation_.has_value() && !live_active_) {
+            // Epoch ended during the hold: never fire into a dead epoch.
+            const PendingDelegation dropped = *pending_delegation_;
+            pending_delegation_.reset();
+        }
+        if (pending_delegation_.has_value() &&
+            std::chrono::steady_clock::now() >= pending_delegation_->deadline &&
+            std::chrono::steady_clock::now() - last_input_at_ >=
+                std::chrono::milliseconds(1200)) {
+            PendingDelegation ready = *pending_delegation_;
+            pending_delegation_.reset();
+            firing_pending_delegation_ = true;
+            submit_delegation_now(ready.gemini_call_id, ready.request,
+                                  ready.receipt_name, ready.receipt_status);
+            firing_pending_delegation_ = false;
         }
     }
     handle_stop();

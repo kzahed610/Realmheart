@@ -77,15 +77,21 @@ ReflexAction ReflexMatcher::match(std::string_view transcript) const {
         return ReflexAction::NewSession;
     }
 
-    static constexpr std::array<std::string_view, 8> kNewSessionForms = {
+    static constexpr std::array<std::string_view, 14> kNewSessionForms = {
         "new session",
         "make a new session",
         "start a new session",
         "create a new session",
+        "open a new session",
+        "make new session",
+        "start new session",
+        "create new session",
+        "fresh session",
         "new chat",
         "make a new chat",
         "start a new chat",
         "create a new chat",
+        "open a new chat",
     };
     for (const std::string_view form : kNewSessionForms) {
         if (body == form) {

@@ -346,6 +346,22 @@ def _run_briefing_locked(root: Path, simulate: bool = False, now=time.time,
             _append_audit(root, {"ts": ts, "route": "boot-briefing", **result})
         return result
 
+    # Ordering guard (owner-hit 2026-12-31): while onboarding is
+    # incomplete the boot packet holds \u2014 wizard first, boot greeting
+    # only once onboarding completes (marker untouched, so later shell
+    # starts retry). Two packets in the target session on setup days
+    # confused both agent and live model.
+    _ob_path = root / "state" / "onboarding-state.json"
+    _ob_launched = (root / "state" / "onboarding-launch.json").exists()
+    if _ob_path.exists() or _ob_launched:
+        _ob_state = _read_json(_ob_path, {})
+        _ob_status = str(_ob_state.get("status") or "") if isinstance(_ob_state, dict) else ""
+        if _ob_status != "complete":
+            result.update(action="skipped", reason="onboarding-incomplete")
+            if not simulate:
+                _append_audit(root, {"ts": ts, "route": "boot-briefing", **result})
+            return result
+
     marker_path = root / "state" / f"briefing-{today}.json"
     marker = _read_json(marker_path, {})
     if not isinstance(marker, dict):

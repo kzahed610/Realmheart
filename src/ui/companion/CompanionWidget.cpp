@@ -736,9 +736,125 @@ void load_companion_env() {
 // profile is regenerated from Hermes personality files (Phase 4); until
 // then the persona alone still speaks naturally.
 [[nodiscard]] std::string live_proactive_turn_text(const std::string& text) {
-    return "[Proactive message from the system \u2014 relay this to the user "
-           "in your own words, then continue the conversation naturally] " +
-           text;
+    // Relay marker (owner 2026-12-31): the LIVE agent ends replies that
+    // ask the user an expected question (onboarding/setup) with a
+    // [[RELAY-ANSWER]] line. Strip it from the spoken text (the model
+    // must never say it) and convert it into a silent instruction to
+    // delegate the user's answer back via ask_hermes — owner-hit:
+    // answers were merely acknowledged live and onboarding stalled
+    // because the agent never received them.
+    const std::string marker = "[[RELAY-ANSWER]]";
+    std::string spoken = text;
+    bool relay_answer = false;
+    std::size_t pos = 0;
+    while ((pos = spoken.find(marker, pos)) != std::string::npos) {
+        relay_answer = true;
+        spoken.erase(pos, marker.size());
+    }
+    while (!spoken.empty() &&
+           (spoken.back() == ' ' || spoken.back() == '\t' ||
+            spoken.back() == '\r' || spoken.back() == '\n')) {
+        spoken.pop_back();
+    }
+    std::string out = "[Proactive message from the system \u2014 relay this to the user "
+                      "in your own words, then continue the conversation naturally] " +
+                      spoken;
+    if (relay_answer) {
+        out += " [Silent instruction to you, not for the user: judge from "
+               "the message above whether the agent expects an answer from "
+               "the user (for example a setup/onboarding question). If it "
+               "does, speak only the message. Remember the agent works in "
+               "the background on what you relay to it and cannot hear this "
+               "conversation: when the user answers \u2014 now or in a later "
+               "turn while that topic is open \u2014 call ask_hermes with their "
+               "full answer verbatim plus the question/context, so the agent "
+               "can continue. Quote the user's exact words inside your "
+               "ask_hermes request, preserving every negation and "
+               "condition exactly (\"suggest only, do not add\" stays "
+               "exactly that \u2014 never invent details they did not say, "
+               "and never turn a request for suggestions into an "
+               "instruction to apply them). If their speech arrives in "
+               "fragments or sounds garbled, clarify briefly instead of "
+               "delegating a guess. Never merely acknowledge an answer. If the "
+               "user instead tells you to cancel, stop, skip or change "
+               "anything about that background work, relay that instruction "
+               "the same way \u2014 only the agent can do it, and only say it "
+               "is done after the agent confirms. Confirm your "
+               "understanding with the user before calling "
+               "ask_hermes only when their intent is ambiguous, "
+               "unsure or garbled \u2014 clear complete commands "
+               "delegate directly. Corrections steer: relay "
+               "them with steer_hermes in the same response. The "
+               "user's confirmations and continue replies are "
+               "agent payload the same way \u2014 relay them; outcomes "
+               "belong to the agent, so never declare one "
+               "yourself.]";
+    }
+    return out;
+}
+
+
+// Cancel voice guardrail (owner-hit 2026-12-31): the live model
+// hallucinated "onboarding stopped" with no tool call at all. Any
+// exact cancel utterance ("cancel that", "never mind", "stop the
+// task", ...) therefore bypasses the model: the running delegation
+// is cancelled immediately at the bridge (see
+// live_finalize_user_utterance), and onboarding/setup cancels are
+// additionally delivered to the LIVE agent as a hidden alert so the
+// wizard state flips to cancelled. The model may only acknowledge.
+[[nodiscard]] std::string live_normalize_utterance(const std::string& text) {
+    std::string out;
+    bool pending_space = false;
+    for (const char raw : text) {
+        const auto ch = static_cast<unsigned char>(raw);
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            pending_space = !out.empty();
+            continue;
+        }
+        if (pending_space) {
+            out.push_back(' ');
+            pending_space = false;
+        }
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    if (!out.empty() && (out.back() == '.' || out.back() == '!' || out.back() == '?')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] bool live_is_cancel_utterance(const std::string& text) {
+    static constexpr const char* kForms[] = {
+        "cancel", "cancel that", "cancel it", "cancel this",
+        "cancel the task", "cancel task", "stop", "stop that", "stop it",
+        "stop this", "stop the task", "abort that", "abort it",
+        "never mind", "nevermind", "forget it", "forget that",
+        "cancel onboarding", "stop onboarding", "cancel the onboarding",
+        "stop the onboarding", "abort onboarding", "cancel setup",
+        "stop setup", "cancel the setup", "stop the setup",
+    };
+    const std::string normalized = live_normalize_utterance(text);
+    for (const char* form : kForms) {
+        if (normalized == form) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool live_is_cancel_onboarding_utterance(const std::string& text) {
+    static constexpr const char* kForms[] = {
+        "cancel onboarding", "stop onboarding", "cancel the onboarding",
+        "stop the onboarding", "abort onboarding", "cancel setup",
+        "stop setup", "cancel the setup", "stop the setup",
+    };
+    const std::string normalized = live_normalize_utterance(text);
+    for (const char* form : kForms) {
+        if (normalized == form) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] std::string live_persona_text(const std::string& profile_text) {
@@ -752,9 +868,9 @@ void load_companion_env() {
     out +=
         "\n\nDelegation: hand every question or request that needs facts, lookup, tools, "
         "files, memory, or current information to the agent via the ask_hermes tool — "
-        "never answer those from your own knowledge. When you hand off a task, say one "
-        "short sentence restating it in the same turn — always speak first (for example "
-        "\u201cLet me check that for you\u201d), never call ask_hermes silently. Use steer_hermes to change a "
+        "never answer those from your own knowledge. If a request is ambiguous, the user sounds unsure, or their speech seems fragmented or garbled, confirm first: restate your complete understanding and wait for their yes or correction before calling ask_hermes. If the command is clear and complete, delegate it directly without a confirmation round-trip. Never delegate fragments, guesses or garbled speech; clarify with one short question instead. When the user corrects or changes a running task, call steer_hermes with their exact correction in the same response; never say a task is running, updated or cancelled unless a tool call in that response actually made it so. Confirmations are payload too: when the user confirms, approves, answers, corrects or says to continue, relay that exact message via ask_hermes (or steer_hermes if a task is running) in the same response \u2014 never declare an outcome yourself, and never invent what happens next; if no fresh agent result tells you, ask the agent. Control words "
+        "(mute, stop, wait, new session) are handled locally by the system — never delegate "
+        "them; stay silent or acknowledge in a word at most. Use steer_hermes to change a "
         "running task and cancel_hermes to stop it.";
     if (!profile_text.empty()) {
         out +=
@@ -1255,7 +1371,7 @@ void CompanionController::build_window() {
 
     auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     header_box_ = header;
-    auto* title = gtk_label_new("Realmheart Companion");
+    auto* title = gtk_label_new("Acclorite");
     gtk_widget_add_css_class(title, "realmheart-companion-title");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_widget_set_valign(title, GTK_ALIGN_CENTER);
@@ -2938,7 +3054,7 @@ void CompanionController::append_transcript_row(const std::string& text,
     auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     auto* body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_set_hexpand(body, TRUE);
-    auto* who = gtk_label_new(from_user ? "You" : "Companion");
+    auto* who = gtk_label_new(from_user ? "You" : "Acclorite");
     gtk_widget_add_css_class(who, from_user ? "realmheart-companion-row-who-user"
                                              : "realmheart-companion-row-who-agent");
     gtk_label_set_xalign(GTK_LABEL(who), from_user ? 1.0f : 0.0f);
@@ -3475,29 +3591,136 @@ void CompanionController::flush_paused_cards() {
 
 void CompanionController::present_inbox_card_now(const std::string& notice_id, const std::string& summary) {
     dismiss_inbox_card(notice_id); // re-presenting an id replaces its card
-    auto* card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    // Structured card (owner-hit 2027-01-01: the onboarding verification
+    // card rendered as one clipped wall-of-text paragraph overflowing
+    // the fixed-height widget). Layout: title row (dismiss right),
+    // then body rows split on ';' / bullet separators, in a
+    // natural-height scrolled window capped at 180px so a long card
+    // scrolls instead of pushing the input row off-screen.
+    auto* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(card, "realmheart-companion-inbox-card");
-    auto* label = gtk_label_new(summary.c_str());
-    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
-    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
-    gtk_widget_set_hexpand(label, TRUE);
-    auto* dismiss = gtk_button_new_with_label("✕");
+
+    std::vector<std::string> items;
+    {
+        std::string current;
+        for (const char c : summary) {
+            if (c == ';') {
+                items.push_back(current);
+                current.clear();
+            } else {
+                current.push_back(c);
+            }
+        }
+        if (!current.empty()) {
+            items.push_back(current);
+        }
+        std::vector<std::string> cleaned;
+        for (std::string& item : items) {
+            std::string out;
+            bool pending_space = false;
+            for (const char ch : item) {
+                if (ch == ' ' || ch == '\t' || ch == '\n') {
+                    pending_space = !out.empty();
+                    continue;
+                }
+                if (pending_space) {
+                    out.push_back(' ');
+                    pending_space = false;
+                }
+                out.push_back(ch);
+            }
+            if (!out.empty()) {
+                cleaned.push_back(std::move(out));
+            }
+        }
+        items = std::move(cleaned);
+    }
+    std::string title = "Notice";
+    std::size_t body_start = 0;
+    if (!items.empty()) {
+        const std::string& first = items.front();
+        const std::size_t colon = first.find(':');
+        if (colon != std::string::npos && colon <= 48 && colon + 1 < first.size()) {
+            title = first.substr(0, colon);
+            const std::string rest = first.substr(colon + 1);
+            std::string trimmed;
+            bool pending_space = false;
+            for (const char ch : rest) {
+                if (ch == ' ' || ch == '\t') {
+                    pending_space = !trimmed.empty();
+                    continue;
+                }
+                if (pending_space) {
+                    trimmed.push_back(' ');
+                    pending_space = false;
+                }
+                trimmed.push_back(ch);
+            }
+            if (!trimmed.empty()) {
+                items[0] = std::move(trimmed);
+            } else {
+                body_start = 1;
+            }
+        } else if (items.size() > 2 && first.size() <= 64) {
+            title = first;
+            body_start = 1;
+        }
+    }
+
+    auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    auto* title_label = gtk_label_new(title.c_str());
+    gtk_widget_add_css_class(title_label, "realmheart-companion-inbox-title");
+    gtk_label_set_xalign(GTK_LABEL(title_label), 0.0f);
+    gtk_widget_set_hexpand(title_label, TRUE);
+    gtk_widget_set_valign(title_label, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(header), title_label);
+    auto* dismiss = gtk_button_new_with_label("\u2715");
     gtk_widget_add_css_class(dismiss, "realmheart-companion-inbox-dismiss");
+    gtk_widget_set_valign(dismiss, GTK_ALIGN_START);
     g_object_set_data_full(G_OBJECT(dismiss), "realmheart-companion-notice-id",
                            g_strdup(notice_id.c_str()), g_free);
     g_signal_connect(dismiss, "clicked", G_CALLBACK(on_inbox_dismiss_clicked), this);
-    gtk_box_append(GTK_BOX(card), label);
-    // Never-again (slice 8): gate-backed cards only (id "gate-…"
-    // resolves in pending-approvals.json via agenda.py reject-by-id).
+    gtk_box_append(GTK_BOX(header), dismiss);
     if (notice_id.rfind("gate-", 0) == 0) {
         auto* never = gtk_button_new_with_label("Never again");
         gtk_widget_add_css_class(never, "realmheart-companion-inbox-never");
+        gtk_widget_set_valign(never, GTK_ALIGN_START);
         g_object_set_data_full(G_OBJECT(never), "realmheart-companion-notice-id",
                                g_strdup(notice_id.c_str()), g_free);
         g_signal_connect(never, "clicked", G_CALLBACK(on_inbox_never_again_clicked), this);
-        gtk_box_append(GTK_BOX(card), never);
+        gtk_box_append(GTK_BOX(header), never);
     }
-    gtk_box_append(GTK_BOX(card), dismiss);
+    gtk_box_append(GTK_BOX(card), header);
+
+    auto* body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    for (std::size_t i = body_start; i < items.size(); ++i) {
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        auto* bullet = gtk_label_new("\u2022");
+        gtk_widget_add_css_class(bullet, "realmheart-companion-inbox-bullet");
+        gtk_widget_set_valign(bullet, GTK_ALIGN_START);
+        auto* item_label = gtk_label_new(items[i].c_str());
+        gtk_widget_add_css_class(item_label, "realmheart-companion-inbox-item");
+        gtk_label_set_wrap(GTK_LABEL(item_label), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(item_label), 0.0f);
+        gtk_widget_set_hexpand(item_label, TRUE);
+        gtk_box_append(GTK_BOX(row), bullet);
+        gtk_box_append(GTK_BOX(row), item_label);
+        gtk_box_append(GTK_BOX(body), row);
+    }
+    if (body_start >= items.size()) {
+        auto* empty_label = gtk_label_new("");
+        gtk_box_append(GTK_BOX(body), empty_label);
+    }
+    auto* scrolled = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), body);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scrolled), 0);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrolled), 180);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scrolled), TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_widget_add_css_class(scrolled, "realmheart-companion-inbox-scroll");
+    gtk_box_append(GTK_BOX(card), scrolled);
+
     gtk_box_append(GTK_BOX(inbox_box_), card);
     inbox_cards_[notice_id] = card;
     gtk_widget_set_visible(inbox_box_, TRUE);
@@ -3675,7 +3898,7 @@ void CompanionController::show_demo_panel() {
         show_realworld_panel();
         return;
     }
-    static constexpr const char* kDemoMarkdown = R"MD(# Companion panel demo
+    static constexpr const char* kDemoMarkdown = R"MD(# Acclorite Panel demo
 
 This panel renders **sanitised subset** content: *emphasis*, `code`, and
 [external links](https://example.com) that open in your browser.
@@ -3781,7 +4004,7 @@ Remote images, scripts, and event handlers never reach this surface.
                               {"dec", "wake", "ESCALATE"}};
         doc.blocks.push_back(std::move(gate));
     }
-    show_panel_document(doc, "Companion panel demo");
+    show_panel_document(doc, "Acclorite Panel demo");
 }
 
 void CompanionController::show_realworld_panel() {
@@ -5811,6 +6034,7 @@ void CompanionController::start_voice_spotting() {
         kws_dir.has_value() ? *kws_dir : std::filesystem::path{},
         [this]() { on_wake_spotted(); },
         [this]() {
+            g_message("companion voice: wake spotter ready");
             // Healthy again: forget the failure streak.
             spotter_restart_attempts_ = 0;
             if (spotter_restart_source_ != 0) {
@@ -6126,6 +6350,32 @@ void CompanionController::live_finalize_user_utterance() {
             live_controller_->cancel_delegation();
         }
         fire_core(CompanionEvent::speech_final(text));
+    } else if (live_is_cancel_utterance(text)) {
+        // Guardrail (owner-hit 2026-12-31): cancel anything = cancel
+        // the running tool call NOW, whatever it is. The model never
+        // gets to narrate a cancellation it did not perform.
+        const bool had_delegation = live_delegation_active_;
+        if (had_delegation && live_controller_ != nullptr) {
+            live_controller_->cancel_delegation();
+        }
+        if (live_controller_ != nullptr && live_is_cancel_onboarding_utterance(text)) {
+            live_controller_->submit_hidden_alert(
+                "[User instruction (voice): cancel the onboarding/setup "
+                "flow now. Reply confirming onboarding is cancelled and "
+                "update the wizard state so launcher nudges stop.]");
+        }
+        if (live_controller_ != nullptr) {
+            live_controller_->send_text_turn(
+                had_delegation
+                    ? "[System] The user just cancelled, and the running "
+                      "task has been cancelled. Say only a short "
+                      "acknowledgement like 'Cancelled.' Do not claim "
+                      "anything else was stopped or completed."
+                    : "[System] The user just said cancel, but no agent "
+                      "task is running. Say only a short acknowledgement "
+                      "like 'Okay.' Do not claim anything was cancelled.");
+            set_subtitle(had_delegation ? "Cancelled" : "Okay");
+        }
     }
 }
 
@@ -6196,6 +6446,16 @@ bool CompanionController::start_live_epoch(bool from_wake, bool fresh) {
     {
         std::ifstream barrier_in(store.dir() / "fresh-barrier.txt");
         (void)(barrier_in && (barrier_in >> barrier_epoch));
+    }
+    if (barrier_epoch > max_epoch) {
+        // Stale barrier from a previous store incarnation (owner-hit
+        // 2027-01-01: barrier=15 survived transcript wipes, filtering
+        // out EVERY current record -- epochs started with empty seeds
+        // and the model had no memory). A barrier beyond the newest
+        // record on disk is meaningless: ignore it.
+        g_warning("companion live: stale fresh-barrier %lld > max epoch %lld \u2014 ignoring",
+                  barrier_epoch, max_epoch);
+        barrier_epoch = 0;
     }
     {
         // Cold-start prep gate (owner design 2026-12-27): only the very
@@ -6778,7 +7038,8 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
                 const ReflexMatcher matcher(config.wake.phrase,
                                             {config.mute_phrase, config.wait_phrase,
                                              config.new_session_phrase});
-                if (matcher.match(live_utterance_) != ReflexAction::None) {
+                if (matcher.match(live_utterance_) != ReflexAction::None ||
+                    live_is_cancel_utterance(live_utterance_)) {
                     live_reflex_arm(live_utterance_);
                 } else {
                     live_reflex_clear();
@@ -6879,6 +7140,16 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             break;
         }
         case Kind::DelegationStarted:
+            if (!live_reflex_candidate_.empty() && live_controller_ != nullptr) {
+                // Reflex race guard (owner-hit 2026-12-31): the user said
+                // a control word (mute/new session/...) and the local
+                // reflex is armed, but Gemini delegated anyway. Cancel
+                // immediately — control words are local-only.
+                g_warning("companion live: cancelling delegation fired during "
+                          "reflex window (candidate=%s)",
+                          live_reflex_candidate_.c_str());
+                live_controller_->cancel_delegation();
+            }
             live_delegation_active_ = true;
             active_tool_ = "Hermes";
             live_store_record(services::companion::LiveRole::Delegation, event.text,
@@ -7002,11 +7273,51 @@ void CompanionController::handle_live_event(services::companion::LiveControllerE
             if (!via_live) {
                 break; // already requeued to HOME at epoch end; ignore late reply
             }
+            bool spoken_started = false;
             if (!event.text.empty() && live_active_ && live_controller_ != nullptr) {
                 touch_activity_stamp();
                 live_controller_->send_text_turn(live_proactive_turn_text(event.text));
-            } else if (!event.request_text.empty()) {
-                // Epoch ended or agent failed: deliver original alert via HOME.
+                spoken_started = true;
+            } else if (!event.text.empty() && !core_.quiet_active() &&
+                       !proactivity_paused()) {
+                // Agent phrased it while idle (fix 2026-12-31): only NOW
+                // start the epoch — the reply rides in as direct-inject
+                // text on LiveStarted, so the model speaks a finished
+                // reply instead of improvising over a pending packet.
+                live_proactive_pending_ = event.text;
+                live_direct_inject_ = true;
+                live_initiated_proactive_ = true;
+                live_last_user_ts_us_ = g_get_monotonic_time();
+                if (live_idle_watch_source_ == 0) {
+                    live_idle_watch_source_ =
+                        g_timeout_add(1000, &CompanionController::on_live_idle_watch, this);
+                }
+                spoken_started = start_live_epoch(false, false) || live_prep_blocked_;
+                if (!spoken_started) {
+                    live_proactive_pending_.clear();
+                    live_direct_inject_ = false;
+                    live_initiated_proactive_ = false;
+                }
+            }
+            if (!spoken_started && event.text.empty() && !event.request_text.empty() &&
+                voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
+                live_controller_ != nullptr && live_alert_retry_count_ < 3) {
+                // LIVE-targeted packet failed to phrase (stale bind /
+                // gateway hiccup): retry on the LIVE lane instead of
+                // dumping it into HOME — wrong lane entirely for
+                // socket-targeted packets (owner-hit 2026-12-31:
+                // onboarding packet landed in HOME).
+                ++live_alert_retry_count_;
+                live_alert_via_live_ = true;
+                live_alert_text_ = event.request_text;
+                live_controller_->submit_hidden_alert(event.request_text);
+                g_warning("companion live: alert phrasing failed, retrying "
+                          "on LIVE (%d/3)", live_alert_retry_count_);
+                spoken_started = true; // suppress HOME requeue below
+            }
+            if (!spoken_started && !event.request_text.empty()) {
+                // Epoch ended, agent failed, or quiet/pause holds:
+                // deliver the original alert via HOME.
                 if (pending_hidden_.size() < 16) {
                     pending_hidden_.push_back(PendingHidden{event.request_text, false, true});
                     pump_hidden_queue();
@@ -7041,7 +7352,10 @@ void CompanionController::handle_approval_requested(ApprovalPrompt prompt) {
 void CompanionController::handle_approval_settled(const std::string& session_id,
                                                   const std::string& prompt_id) {
     const std::string key = session_id + "\n" + prompt_id;
-    approval_pending_.erase(key);
+    if (approval_pending_.erase(key) > 0) {
+        g_message("companion approval: settled prompt=%s (answered elsewhere)",
+                  prompt_id.c_str());
+    }
     if (approval_showing_key_ == key) {
         close_approval_popup();
     }
@@ -7366,7 +7680,7 @@ std::string CompanionController::build_pending_live_pointer_prefix() {
             if (record.role == LiveRole::User) {
                 all += "USER: " + record.text + "\n";
             } else if (record.role == LiveRole::Assistant) {
-                all += "LUMEN" + std::string(record.interrupted ? " [interrupted]" : "") +
+                all += "ACCLORITE" + std::string(record.interrupted ? " [interrupted]" : "") +
                        ": " + record.text + "\n";
             }
         }
@@ -7752,6 +8066,18 @@ void CompanionController::requeue_live_alert_to_home() {
     if (!live_alert_via_live_) {
         return;
     }
+    // Exactly-once lane ownership (owner-hit 2026-12-31): epoch end
+    // (mute / proactive watchdog) does NOT cancel the LIVE phrasing
+    // turn — the agent keeps working and its reply surfaces via
+    // ProactiveAlertReady. Requeueing the same packet to HOME here
+    // delivered the onboarding wizard to BOTH LIVE-9 and HOME-12.
+    // While the controller reports a phrasing turn in flight, the
+    // packet stays LIVE-owned: keep the via-live flag armed and let
+    // the reply land. HOME requeue remains for definite failures
+    // (submit refused / turn settled empty), handled at ready time.
+    if (live_controller_ != nullptr && live_controller_->alert_in_flight()) {
+        return;
+    }
     live_alert_via_live_ = false;
     if (!live_alert_text_.empty()) {
         if (pending_hidden_.size() < 16) {
@@ -7775,6 +8101,7 @@ bool CompanionController::live_deliver_proactive_speech(const std::string& text,
         // the alert (reply arrives as ProactiveAlertReady -> injected).
         live_controller_->submit_hidden_alert(text);
         live_alert_via_live_ = true;
+        live_alert_retry_count_ = 0;
         live_alert_text_ = text;
         return true;
     }
@@ -7782,7 +8109,28 @@ bool CompanionController::live_deliver_proactive_speech(const std::string& text,
         !live_available() || (proactivity_paused() && !user_owned)) {
         return false;
     }
-    // Idle + Live selected: initiate the conversation (like a wake).
+    if (!direct) {
+        // Agent-first deliveries (boot briefing / onboarding /
+        // escalate / alerts): the LIVE agent must PHRASE the reply
+        // before any epoch starts (owner-hit 2026-12-31: starting the
+        // epoch at delivery opened the mic on a context-less live
+        // model while the agent was still working — nothing produced
+        // yet — and the 60 s proactive watchdog could tear the epoch
+        // down mid-turn). Submit the hidden alert idle; the
+        // ProactiveAlertReady handler starts the epoch only once the
+        // agent's spoken reply exists.
+        ensure_live_controller();
+        if (live_controller_ == nullptr) {
+            return false;
+        }
+        live_controller_->submit_hidden_alert(text);
+        live_alert_via_live_ = true;
+        live_alert_retry_count_ = 0;
+        live_alert_text_ = text;
+        return true;
+    }
+    // Direct (user-owned final text): nothing to phrase — initiate
+    // the conversation now (like a wake) and inject verbatim.
     live_proactive_pending_ = text;
     live_direct_inject_ = direct;
     live_initiated_proactive_ = true;
@@ -7930,7 +8278,7 @@ void CompanionController::refresh_live_transcript_view() {
                 out += "USER: ";
                 break;
             case LiveRole::Assistant:
-                out += record.interrupted ? "LUMEN (interrupted): " : "LUMEN: ";
+                out += record.interrupted ? "ACCLORITE (interrupted): " : "ACCLORITE: ";
                 break;
             case LiveRole::Delegation:
                 out += "DELEGATION: ";
@@ -9760,9 +10108,11 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             return "Error: onboarding needs wizard text";
         }
         if (core_.quiet_active()) {
+            g_message("companion onboarding: held (quiet)");
             return "held:quiet";
         }
         if (proactivity_paused()) {
+            g_message("companion onboarding: held (paused)");
             return "held:paused";
         }
         const JsonValue* resume_value = parsed->find("resume");
@@ -9777,11 +10127,21 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
                 : "[Onboarding — proactivity setup. The user needs to "
                   "receive this message and answer you.]\n";
         packet += wizard;
+        if (voice_config().live_mode == services::companion::LiveVoiceMode::Live) {
+            // Session-existence edge (2026-12-31): materialize the LIVE
+            // session (and its watch) even if no epoch/delegation has
+            // ever run, so proactive delivery always has a home.
+            ensure_live_controller();
+            if (live_controller_ != nullptr) {
+                live_controller_->ensure_bridge_watch();
+            }
+        }
         if (voice_config().enabled &&
             voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
             live_available()) {
             if (live_deliver_proactive_speech(packet, /*user_owned=*/false,
                                               /*direct=*/false)) {
+                g_message("companion onboarding: delivered to LIVE session");
                 return "delivered:live";
             }
         }
@@ -9790,6 +10150,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         pending_hidden_.push_back(PendingHidden{packet, false, true});
         pump_hidden_queue();
+        g_message("companion onboarding: delivered to HOME session");
         return "delivered:home";
     }
     if (tool == "escalate") {
@@ -9803,16 +10164,28 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             return "Error: escalate needs instruction";
         }
         if (core_.quiet_active()) {
+            g_message("companion escalate: held (quiet), gate falls back to webhook");
             return "held:quiet";
         }
         if (proactivity_paused()) {
+            g_message("companion escalate: held (paused)");
             return "held:paused";
+        }
+        if (voice_config().live_mode == services::companion::LiveVoiceMode::Live) {
+            // Session-existence edge (2026-12-31): materialize the LIVE
+            // session (and its watch) even if no epoch/delegation has
+            // ever run, so proactive delivery always has a home.
+            ensure_live_controller();
+            if (live_controller_ != nullptr) {
+                live_controller_->ensure_bridge_watch();
+            }
         }
         if (voice_config().enabled &&
             voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
             live_available()) {
             if (live_deliver_proactive_speech(instruction, /*user_owned=*/false,
                                               /*direct=*/false)) {
+                g_message("companion escalate: delivered to LIVE session");
                 return "delivered:live";
             }
         }
@@ -9821,6 +10194,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         pending_hidden_.push_back(PendingHidden{instruction, false, true});
         pump_hidden_queue();
+        g_message("companion escalate: delivered to HOME session");
         return "delivered:home";
     }
     if (tool == "boot_briefing") {
@@ -9836,9 +10210,11 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
             return "Error: boot_briefing needs brief";
         }
         if (core_.quiet_active()) {
+            g_message("companion boot briefing: held (quiet)");
             return "held:quiet";
         }
         if (proactivity_paused()) {
+            g_message("companion boot briefing: held (paused)");
             return "held:paused";
         }
         const std::string ledger = str_field("ledger");
@@ -9850,11 +10226,21 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         if (!ledger.empty()) {
             packet += "\n\nLedger (full envelope for detail on demand):\n" + ledger;
         }
+        if (voice_config().live_mode == services::companion::LiveVoiceMode::Live) {
+            // Session-existence edge (2026-12-31): materialize the LIVE
+            // session (and its watch) even if no epoch/delegation has
+            // ever run, so proactive delivery always has a home.
+            ensure_live_controller();
+            if (live_controller_ != nullptr) {
+                live_controller_->ensure_bridge_watch();
+            }
+        }
         if (voice_config().enabled &&
             voice_config().live_mode == services::companion::LiveVoiceMode::Live &&
             live_available()) {
             if (live_deliver_proactive_speech(packet, /*user_owned=*/false,
                                               /*direct=*/false)) {
+                g_message("companion boot briefing: delivered to LIVE session");
                 return "delivered:live";
             }
             // Live starts would surface via HOME below instead.
@@ -9864,6 +10250,7 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         }
         pending_hidden_.push_back(PendingHidden{packet, false, true});
         pump_hidden_queue();
+        g_message("companion boot briefing: delivered to HOME session");
         return "delivered:home";
     }
     if (tool == "inbox_card") {
@@ -11085,12 +11472,19 @@ void CompanionController::refresh_settings_view() {
     if (heartbeat_summary_label_ != nullptr) {
         std::string enabled = "unknown";
         std::string every = "30m";
+        long long max_wakes = 12;
         std::ifstream in(root + "/config/schedules.yaml");
         std::string line;
         bool in_heartbeat = false;
         while (std::getline(in, line)) {
+            // Blank/whitespace-only lines: find_first_not_of == npos and
+            // substr(npos) throws out_of_range — uncaught in a GTK
+            // callback that aborts the shell (crash 2026-12-31).
+            const auto first_non_space = line.find_first_not_of(" \t\r");
             const std::string stripped =
-                line.substr(line.find_first_not_of(" \t"));
+                first_non_space == std::string::npos
+                    ? std::string{}
+                    : line.substr(first_non_space);
             if (stripped == "heartbeat:") {
                 in_heartbeat = true;
                 continue;
@@ -11109,6 +11503,16 @@ void CompanionController::refresh_settings_view() {
                 if (first != std::string::npos) {
                     every = every.substr(first, last - first + 1);
                 }
+            } else if (in_heartbeat && stripped.rfind("max_wakes_per_day:", 0) == 0) {
+                const std::string cap = stripped.substr(18);
+                const auto first = cap.find_first_not_of(" \t");
+                if (first != std::string::npos) {
+                    try {
+                        max_wakes = std::stoll(cap.substr(first));
+                    } catch (...) {
+                        max_wakes = 12;
+                    }
+                }
             } else if (in_heartbeat && !line.empty() &&
                        line[0] != ' ' && line[0] != '\t') {
                 in_heartbeat = false;
@@ -11125,7 +11529,8 @@ void CompanionController::refresh_settings_view() {
             }
         }
         const std::string text = "Heartbeat " + enabled + " · every " + every +
-                                 " · wakes today " + std::to_string(wakes) + "/12";
+                                 " · wakes today " + std::to_string(wakes) + "/" +
+                                 std::to_string(max_wakes);
         gtk_label_set_text(GTK_LABEL(heartbeat_summary_label_), text.c_str());
     }
 }
@@ -12658,6 +13063,20 @@ void CompanionController::on_new_session_clicked(GtkButton* /*button*/, gpointer
     if (self->renewal_banner_ != nullptr) {
         self->set_renewal_visible(false);
     }
+    if (self->voice_config().enabled &&
+        self->voice_config().live_mode ==
+            services::companion::LiveVoiceMode::Live) {
+        // Idle in Live mode (owner-hit 2026-12-31): the button used to
+        // renew HOME only, leaving the pinned LIVE-N untouched until
+        // some later delegation. Rotate the LIVE lane eagerly too so
+        // the successor session exists in Hermes right away (live
+        // epochs already rotate via live_new_session above).
+        self->ensure_live_controller();
+        if (self->live_controller_ != nullptr) {
+            self->live_controller_->ensure_bridge_watch();
+            self->live_controller_->rotate_bridge_session();
+        }
+    }
     self->fire_core(
         services::companion::CompanionEvent::user_requested_new_session());
 }
@@ -12988,6 +13407,15 @@ gboolean CompanionController::on_marshaled_core_event(gpointer data) {
 
 void CompanionController::handle_bridge_event(services::companion::BridgeEvent&& event) {
     using services::companion::BridgeEvent;
+    // Rotation primer (owner 2026-12-31): the hidden HOME
+    // initialization turn's events are fully swallowed here — no
+    // transcript row, no stream-row churn, no core turn. Its only
+    // job is proving the fresh HOME-N exists with content in Hermes.
+    if (event.core_token.starts_with("home-primer-")) {
+        if (event.kind == BridgeEvent::Kind::ReplyCompleted) {
+        }
+        return;
+    }
     switch (event.kind) {
         case BridgeEvent::Kind::ReplyDelta:
             current_turn_hidden_ = event.hidden;
@@ -13117,6 +13545,7 @@ void CompanionController::bridge_worker_loop() {
     }
     const bool pinned = !config.pin_path.empty();
     std::map<std::string, std::string> admissions; // core token -> admission id (worker-local)
+    long long home_primer_seq = 0; // rotation primer tokens (worker-local)
     bool turn_settled_pending = false; // M-04: terminal seen; stats re-read due
     // M-01: core token -> submitted text for hidden turns that were
     // actually admitted, so a later DeleteTurn can resolve its rewind
@@ -13181,7 +13610,7 @@ void CompanionController::bridge_worker_loop() {
     // default directories (relative paths only) an agent needs
     // mid-chat, incl. what "agenda" means in later system notes.
     const std::string bedding =
-        "System note: you are talking to the user through the Realmheart companion widget "
+        "System note: you are talking to the user through Acclorite, the Realmheart companion widget "
         "— a desktop-shell surface, not a chat app or terminal. Messages may arrive by "
         "voice or by text, and system notes prefixed \"System note:\" come from the shell, "
         "not the user. Tools available to you here: companion panels, cards, "
@@ -13260,6 +13689,8 @@ void CompanionController::bridge_worker_loop() {
         if (!bound) {
             if (bridge.connect(error) && bridge.bind_session(error)) {
                 bound = true;
+                g_message("companion bridge: bound HOME session %s",
+                          bridge.session_id().c_str());
                 reconnect_backoff_s = 1; // L-21: success resets backoff
                 // N-10: bedding once per SERVER session, not per bind
                 // (a reconnect resuming the same session skips it).
@@ -13350,8 +13781,35 @@ void CompanionController::bridge_worker_loop() {
                                   first_submit ? 1 : 0, api_text.size(),
                                   command.text.size(), command.hidden ? 1 : 0);
                     }
-                    const auto outcome = bridge.submit_prompt(
+                    auto outcome = bridge.submit_prompt(
                         command.core_token, command.text, api_text, command.hidden, attachment_pairs);
+                    if (!outcome.ok &&
+                        outcome.error.find("already outstanding") != std::string::npos) {
+                        // Rotation primer still holds the slot: cancel it
+                        // and retry bounded — a user's first message after
+                        // New Session must never fail on our primer turn.
+                        for (auto it = admissions.begin(); it != admissions.end();) {
+                            if (it->first.starts_with("home-primer-")) {
+                                std::string cancel_error;
+                                bridge.cancel_prompt(it->second, cancel_error);
+                                it = admissions.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        const auto primer_deadline =
+                            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                        while (!outcome.ok &&
+                               std::chrono::steady_clock::now() < primer_deadline &&
+                               outcome.error.find("already outstanding") !=
+                                   std::string::npos) {
+                            bridge.pump(10);
+                            outcome = bridge.submit_prompt(command.core_token,
+                                                           command.text, api_text,
+                                                           command.hidden,
+                                                           attachment_pairs);
+                        }
+                    }
                     if (voice_debug_enabled()) {
                         g_message("voice-debug: bridge submit ok=%d settled=%d err=%s",
                                   outcome.ok ? 1 : 0, outcome.settled_during_submit ? 1 : 0,
@@ -13499,6 +13957,38 @@ void CompanionController::bridge_worker_loop() {
                                 // the predecessor's transcript.
                                 marshal_transcript_clear();
                                 marshal_core_event(services::companion::CompanionEvent::session_renewed(true));
+                                // Rotation primer (owner 2026-12-31, HOME
+                                // half): a bound-but-never-prompted HOME-N
+                                // does not surface in Hermes lists; one
+                                // hidden initialization turn gives it
+                                // content. Events swallow in
+                                // handle_bridge_event (home-primer- token).
+                                {
+                                    const std::string primer_token =
+                                        "home-primer-" +
+                                        std::to_string(++home_primer_seq);
+                                    const std::string primer_prompt =
+                                        "[System — session initialization "
+                                        "(hidden, automated). This is a "
+                                        "freshly created HOME session for "
+                                        "the user's desktop assistant. Do "
+                                        "not use any tools. Reply with ONLY "
+                                        "this exact line, nothing else: "
+                                        "NEW SESSION CREATED FOR HOME]";
+                                    const auto primer_outcome = bridge.submit_prompt(
+                                        primer_token, primer_prompt, primer_prompt,
+                                        true, {});
+                                    if (primer_outcome.ok) {
+                                        if (!primer_outcome.settled_during_submit) {
+                                            admissions[primer_token] =
+                                                primer_outcome.admission_id;
+                                        }
+                                    } else {
+                                        g_warning("companion bridge: HOME primer "
+                                                  "submit failed: %s",
+                                                  primer_outcome.error.c_str());
+                                    }
+                                }
                             } else {
                                 bound = false;
                                 new_session_pending = true; // retry loop resumes the pin (safe fallback)

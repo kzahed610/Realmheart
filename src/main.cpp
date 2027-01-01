@@ -1,3 +1,5 @@
+#include <glib.h>
+
 #include "core/RestartHandshake.hpp"
 #include "core/ShellCommand.hpp"
 #include "core/ShellControl.hpp"

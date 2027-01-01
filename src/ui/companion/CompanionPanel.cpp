@@ -1795,7 +1795,7 @@ void CompanionPanel::build_window() {
     window_ = gtk_application_window_new(application_);
     gtk_window_set_decorated(GTK_WINDOW(window_), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(window_), FALSE);
-    gtk_window_set_title(GTK_WINDOW(window_), "Companion");
+    gtk_window_set_title(GTK_WINDOW(window_), "Acclorite Panel");
     gtk_widget_add_css_class(window_, "realmheart-companion-panel-window");
     gtk_window_set_default_size(GTK_WINDOW(window_), 760, 560);
 

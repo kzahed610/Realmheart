@@ -435,6 +435,9 @@ private:
                     respond(parsed->id, object_of({{"status", JsonValue("started")}}));
                 } else if (parsed->method == "ping") {
                     respond(parsed->id, object_of({{"pong", JsonValue(true)}}));
+                } else if (parsed->method == "session.stats") {
+                    respond(parsed->id,
+                            object_of({{"compression_count", JsonValue(0)}}));
                 }
             }
             if (decoder.error() || assembler.error()) {
@@ -730,6 +733,95 @@ void test_controller_delegation_roundtrip() {
 
     controller.stop_epoch();
     require(wait_for(LiveControllerEvent::Kind::LiveEnded), "stop emits LiveEnded");
+
+    // Idle rotation (owner-hit 2026-12-31): New Session while no epoch
+    // is live must still bind the LIVE successor eagerly — the widget
+    // handler calls ensure_bridge_watch() + rotate_bridge_session()
+    // with no delegation in flight. Regression guard for the
+    // controller half of that contract (worker loop must drive the
+    // pending rotation while idle, not wait for a delegation).
+    {
+        int creates_before = 0;
+        for (const auto& [method, params] : gateway.requests()) {
+            (void)params;
+            if (method == "session.create") {
+                ++creates_before;
+            }
+        }
+        controller.ensure_bridge_watch();
+        controller.rotate_bridge_session();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        bool idle_rotated = false;
+        while (std::chrono::steady_clock::now() < deadline && !idle_rotated) {
+            int creates_now = 0;
+            bool saw_next = false;
+            for (const auto& [method, params] : gateway.requests()) {
+                if (method != "session.create") {
+                    continue;
+                }
+                ++creates_now;
+                const JsonValue* title = params.find("title");
+                if (title != nullptr && title->as_string().ends_with("-2")) {
+                    saw_next = true;
+                }
+            }
+            idle_rotated = creates_now > creates_before && saw_next;
+            if (!idle_rotated) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        require(idle_rotated, "idle rotation binds LIVE successor without a delegation");
+        // Rotation primer (owner 2026-12-31): the fresh session must
+        // receive the hidden initialization prompt so it surfaces in
+        // Hermes with content; its marker reply is swallowed by the
+        // controller (owned completion), never a delegation.
+        const auto primer_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::seconds(10);
+        bool primer_seen = false;
+        while (std::chrono::steady_clock::now() < primer_deadline && !primer_seen) {
+            for (const auto& [method, params] : gateway.requests()) {
+                if (method != "prompt.submit") {
+                    continue;
+                }
+                const JsonValue* text = params.find("text");
+                if (text != nullptr &&
+                    text->as_string().find("NEW SESSION CREATED FOR LIVE DELEGATIONS") !=
+                        std::string::npos) {
+                    primer_seen = true;
+                }
+            }
+            if (!primer_seen) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        require(primer_seen, "idle rotation submits the hidden session primer");
+    }
+
+    // Idle alert phrasing (owner-hit 2026-12-31): a hidden alert
+    // submitted with NO live epoch must still reach the agent and
+    // return as ProactiveAlertReady — the widget starts the epoch
+    // only then, never at delivery time while the agent is working.
+    {
+        const int idle_alerts_before = count_kind(LiveControllerEvent::Kind::ProactiveAlertReady);
+        controller.submit_hidden_alert("ALERT-IDLE check the server");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (count_kind(LiveControllerEvent::Kind::ProactiveAlertReady) <= idle_alerts_before &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(count_kind(LiveControllerEvent::Kind::ProactiveAlertReady) > idle_alerts_before,
+                "idle hidden alert phrases without a live epoch");
+        std::lock_guard<std::mutex> lock(events_mutex);
+        const auto it = std::find_if(events.rbegin(), events.rend(), [](const LiveControllerEvent& e) {
+            return e.kind == LiveControllerEvent::Kind::ProactiveAlertReady;
+        });
+        require(it != events.rend() && !it->text.empty() &&
+                    it->request_text.find("ALERT-IDLE") != std::string::npos,
+                "idle alert ready carries agent text + original alert");
+        require(!controller.alert_in_flight(),
+                "alert_in_flight clears when the ready reply lands");
+    }
+
     controller.shutdown();
     ::unlink(live_pin.c_str());
     ::unlink((live_pin + ".lock").c_str());

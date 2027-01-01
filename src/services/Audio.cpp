@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <cmath>
 #include <optional>
 #include <sstream>
@@ -106,6 +107,92 @@ std::optional<std::string> sink_id_from_status(
 // made the sidebar adjust inaudible hardware while the real output
 // stayed put (owner-hit). Fallbacks: status-enumerated hardware
 // sink/source when the default token is unavailable.
+//
+// Opt-in dual-write (REALMHEART_SLIDER_PINNED=1, user-local setups
+// only — NOT the default for other users): split-routing setups
+// (e.g. BT mic capture + laptop-speaker replies while media uses
+// the BT default) ALSO read/write the pinned device (by NAME via
+// pactl; wpctl rejects names) so the one slider moves everything
+// the user actually hears. Off by default; the 2026-12-29 contract
+// above remains the generic behavior.
+
+[[nodiscard]] bool slider_pinned_enabled() {
+    const char* env = std::getenv("REALMHEART_SLIDER_PINNED");
+    return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] std::string pinned_sink_name() {
+    const char* env = std::getenv("REALMHEART_LIVE_SINK");
+    return env != nullptr ? env : "";
+}
+
+[[nodiscard]] std::string pinned_source_name() {
+    const char* env = std::getenv("REALMHEART_VOICE_SOURCE");
+    return env != nullptr ? env : "";
+}
+
+// Pinned-device volume by NAME via pactl (wpctl only accepts numeric
+// PipeWire IDs / @DEFAULT_*@ tokens). Returns nullopt when pactl is
+// unavailable or the device name does not resolve.
+[[nodiscard]] std::optional<AudioState> read_pinned_state(
+    bool sink, const std::string& name,
+    const realmheart::core::CommandOptions& options
+) {
+    if (name.empty()) {
+        return std::nullopt;
+    }
+    const auto vol = realmheart::core::run_capture(
+        {"pactl", sink ? "get-sink-volume" : "get-source-volume", name},
+        options);
+    if (!vol.succeeded() || vol.truncated) {
+        return std::nullopt;
+    }
+    AudioState state;
+    bool have_volume = false;
+    std::istringstream stream(vol.output);
+    std::string token;
+    while (stream >> token) {
+        if (!token.empty() && token.back() == '%') {
+            char* end = nullptr;
+            const double pct = std::strtod(token.c_str(), &end);
+            if (end != token.c_str() && *end == '%') {
+                state.volume = pct / 100.0;
+                have_volume = true;
+                break;
+            }
+        }
+    }
+    if (!have_volume) {
+        return std::nullopt;
+    }
+    const auto mute = realmheart::core::run_capture(
+        {"pactl", sink ? "get-sink-mute" : "get-source-mute", name},
+        options);
+    state.muted = mute.succeeded() && mute.output.find("yes") != std::string::npos;
+    return state;
+}
+
+bool write_pinned_volume(
+    bool sink, const std::string& name, double volume,
+    const realmheart::core::CommandOptions& options
+) {
+    if (name.empty()) {
+        return false;
+    }
+    const double requested = std::clamp(volume, 0.0, 1.0);
+    if (requested > 0.0) {
+        (void)realmheart::core::run_capture(
+            {"pactl", sink ? "set-sink-mute" : "set-source-mute", name, "0"},
+            options);
+    }
+    const std::string pct = std::to_string(
+        static_cast<long long>(std::llround(requested * 100.0))) + "%";
+    const auto write = realmheart::core::run_capture(
+        {"pactl", sink ? "set-sink-volume" : "set-source-volume", name, pct},
+        options);
+    return write.succeeded();
+}
+
 std::optional<std::string> writable_sink_target(
     const realmheart::core::CommandOptions& options
 ) {
@@ -213,6 +300,11 @@ std::optional<AudioState> Audio::read_default_sink(
     const realmheart::core::CommandOptions& options
 ) {
     if (!realmheart::core::command_exists("wpctl")) return std::nullopt;
+    if (slider_pinned_enabled()) {
+        if (const auto pinned = read_pinned_state(true, pinned_sink_name(), options)) {
+            return pinned;
+        }
+    }
     if (const auto direct = read_sink(kDefaultSink, options)) return direct;
     const auto fallback = sink_id_from_status(options);
     return fallback ? read_sink(*fallback, options) : std::nullopt;
@@ -234,13 +326,24 @@ AudioMutationResult Audio::set_default_sink_volume(
         return mutation;
     }
 
-    return set_volume_on_target(*target, volume, options);
+    AudioMutationResult result = set_volume_on_target(*target, volume, options);
+    if (result.success && slider_pinned_enabled()) {
+        const std::string pinned = pinned_sink_name();
+        // Best-effort: primary (default) write already succeeded.
+        (void)write_pinned_volume(true, pinned, volume, options);
+    }
+    return result;
 }
 
 std::optional<AudioState> Audio::read_default_source(
     const realmheart::core::CommandOptions& options
 ) {
     if (!realmheart::core::command_exists("wpctl")) return std::nullopt;
+    if (slider_pinned_enabled()) {
+        if (const auto pinned = read_pinned_state(false, pinned_source_name(), options)) {
+            return pinned;
+        }
+    }
     if (const auto direct = read_sink(kDefaultSource, options)) return direct;
     const auto fallback = source_id_from_status(options);
     return fallback ? read_sink(*fallback, options) : std::nullopt;
@@ -262,7 +365,12 @@ AudioMutationResult Audio::set_default_source_volume(
         return mutation;
     }
 
-    return set_volume_on_target(*target, volume, options);
+    AudioMutationResult result = set_volume_on_target(*target, volume, options);
+    if (result.success && slider_pinned_enabled()) {
+        const std::string pinned = pinned_source_name();
+        (void)write_pinned_volume(false, pinned, volume, options);
+    }
+    return result;
 }
 
 } // namespace realmheart::services

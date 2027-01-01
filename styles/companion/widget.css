@@ -331,6 +331,26 @@
   border-radius: 6px;
 }
 
+.realmheart-companion-inbox-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: @rh_text;
+}
+
+.realmheart-companion-inbox-item {
+  font-size: 11.5px;
+  color: @rh_text_muted;
+}
+
+.realmheart-companion-inbox-bullet {
+  font-size: 11.5px;
+  color: @rh_taskbar_gold;
+}
+
+.realmheart-companion-inbox-scroll {
+  background-color: transparent;
+}
+
 .realmheart-companion-inbox-card {
   background-color: alpha(@rh_surface_variant, 0.85);
   color: @rh_text;
