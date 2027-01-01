@@ -479,7 +479,7 @@ void test_quiet_cancellation_race() {
 }
 
 void test_no_reply_token_matching() {
-    // Normalized matching (internal audit audit finding): padding, case, and one
+    // Normalized matching (internal audit finding): padding, case, and one
     // trailing punctuation mark do not turn NO_REPLY into nudge text.
     BehaviourCore core;
     const std::string hidden_token = quiet_held_core(core);

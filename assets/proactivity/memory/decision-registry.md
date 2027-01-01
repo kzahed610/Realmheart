@@ -4,7 +4,7 @@ Durable record of proactivity decisions (approvals, rejections,
 threshold changes). One entry per decision, newest first:
 
 ## 2026-12-12 — R3 prompt registry populated (I-03)
-- Trigger: internal audit audit I-03 — prompt approvals existed only as code
+- Trigger: internal audit I-03 — prompt approvals existed only as code
   comments + plan prose; no hash-verifiable record distinguished
   approved-current text from edited-since-approval text.
 - Decision: registry below records sha256 of every in-repo prompt
