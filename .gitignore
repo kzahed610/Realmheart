@@ -40,3 +40,8 @@ fresh-barrier.txt
 # CTest transient output
 /Testing/
 .devprefix/
+
+# Local secrets — never track (placeholder file may exist locally)
+.env
+.env.*
+!.env.example
