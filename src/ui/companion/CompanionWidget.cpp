@@ -3851,6 +3851,18 @@ void CompanionController::show_panel_document(services::companion::PanelDocument
     // back through the core (same return-to-IdleHidden path as the
     // proactivity pause) instead of letting the two windows overlap.
     // The edge hotspot reopens the widget whenever the user wants it.
+    // EXCEPTION (owner-hit 2027-01-01): while a Live epoch is active
+    // the panel is a supplementary visual surface -- presenting it
+    // must not touch core/widget state at all. Previously
+    // PanelPresented routed through exit_voice -> StopLiveSession,
+    // killing the conversation every time the agent showed something.
+    if (live_active_) {
+        if (!panel_) {
+            panel_ = std::make_unique<CompanionPanel>(application_, monitor_index_);
+        }
+        panel_->show_document(document, title);
+        return;
+    }
     fire_core(services::companion::CompanionEvent::panel_presented());
     if (revealed_) {
         // Surface-only fallback for the paused-recovery desync: while
@@ -9699,19 +9711,32 @@ std::string CompanionController::dispatch_panel_payload_inner(const std::string&
         const std::string title = str_field("title");
         if (const JsonValue* document = parsed->find("document"); document != nullptr) {
             auto built = services::companion::panel_document_from_json(*document);
-            if (!built.has_value()) {
-                return "Error: invalid panel document";
+            if (!built.has_value() || built->blocks.empty()) {
+                // Never present a blank panel and call it success
+                // (owner-hit 2027-01-02): an empty parse is a caller
+                // bug the agent must see and fix, not a silent no-op.
+                return "Error: invalid panel document (no renderable blocks)";
             }
             show_panel_document(std::move(*built), title);
             return "panel shown";
         }
         if (const JsonValue* markdown = parsed->find("markdown");
             markdown != nullptr && markdown->is_string()) {
-            show_panel_document(services::companion::parse_panel_markdown(markdown->as_string()), title);
+            auto parsed_markdown =
+                services::companion::parse_panel_markdown(markdown->as_string());
+            if (parsed_markdown.blocks.empty()) {
+                return "Error: invalid panel document (no renderable blocks)";
+            }
+            show_panel_document(std::move(parsed_markdown), title);
             return "panel shown";
         }
         if (const JsonValue* html = parsed->find("html"); html != nullptr && html->is_string()) {
-            show_panel_document(services::companion::parse_panel_html(html->as_string()), title);
+            auto parsed_html =
+                services::companion::parse_panel_html(html->as_string());
+            if (parsed_html.blocks.empty()) {
+                return "Error: invalid panel document (no renderable blocks)";
+            }
+            show_panel_document(std::move(parsed_html), title);
             return "panel shown";
         }
         return "Error: show_panel needs document, markdown, or html";
@@ -13203,6 +13228,18 @@ gboolean CompanionController::on_seeded_transcript_idle(gpointer data) {
             self->clear_transcript_rows();
             ++self->transcript_generation_;
             for (const auto& [text, from_user] : *rows) {
+                // Rotation primer pairs stay invisible (owner-hit
+                // 2027-01-02): live primer turns are swallowed by
+                // token, but seeded history replays them as ordinary
+                // bubbles -- the ugly init prompt + marker reply.
+                if (from_user && text.rfind("[System \u2014 session initialization", 0) == 0) {
+                    continue;
+                }
+                if (!from_user &&
+                    (text == "NEW SESSION CREATED FOR HOME" ||
+                     text == "NEW SESSION CREATED FOR LIVE DELEGATIONS")) {
+                    continue;
+                }
                 self->append_transcript(text, from_user);
             }
         }

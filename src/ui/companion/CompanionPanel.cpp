@@ -1780,6 +1780,11 @@ CompanionPanel::CompanionPanel(GtkApplication* application, int monitor_index)
 }
 
 CompanionPanel::~CompanionPanel() {
+    if (render_idle_source_ != 0) {
+        g_source_remove(render_idle_source_);
+        render_idle_source_ = 0;
+    }
+    render_queued_ = false;
     for (auto& [key, texture] : texture_cache_) {
         (void)key;
         g_object_unref(texture);
@@ -1920,7 +1925,12 @@ void CompanionPanel::build_window() {
     // edge (pill -> strip -> panel, the home widget's reveal grammar)
     // instead of popping in. The clip keeps the column at final
     // geometry throughout (progress never participates in layout).
-    reveal_clip_ = realmheart_vertical_reveal_clip_new(column, 380, 280, 26);
+    // Opening unfurl lengthened 380ms -> 620ms (owner 2027-01-02): at
+    // 380ms the pill->strip->panel morph completed before it registered
+    // visually ("appears abruptly"). 620ms lets the pill arrive, widen,
+    // and unfurl read as a deliberate animation; closing 280 -> 360ms
+    // keeps the pair balanced.
+    reveal_clip_ = realmheart_vertical_reveal_clip_new(column, 620, 360, 26);
     // NOTE: signal handlers receive (instance, user_data) — the
     // instance must be skipped, or `this` ends up being the clip.
     g_signal_connect(reveal_clip_, "concealed",
@@ -2031,18 +2041,54 @@ void CompanionPanel::show_document(const PanelDocument& document, const std::str
     gtk_label_set_markup(
         GTK_LABEL(title_label_),
         services::companion::panel_md_to_pango_markup(effective_title).c_str());
-    render(document);
+    // Present FIRST, render on idle (owner-hit 2027-01-02): rendering
+    // synchronously before presenting made large documents (six-image
+    // news briefings) blow the companion socket's 5s reply deadline --
+    // the agent saw timeouts, retried identical calls, and fell back
+    // to popping the widget with alerts while the panel stayed empty.
+    // The window shell maps immediately; content fills in on idle.
     if (collapsed_) {
         // Dot state: present as-is; expanding is the collapse morph's
         // job, not the show animation's.
         cancel_show_animation();
         gtk_window_present(GTK_WINDOW(window_));
-        return;
+    } else {
+        // Present with the clip still concealed; the unfurl starts
+        // only AFTER the deferred render completes (below). Starting
+        // it now made the pill flash and then jump straight to the
+        // finished panel: the render blocks the main thread, and the
+        // next frame-clock tick after unblocking sees the whole
+        // duration elapsed and snaps to progress 1 (owner-hit
+        // 2027-01-02). A concealed window maps invisibly, so the
+        // delay reads as the surface arriving, promptly followed by
+        // the full smooth unfurl of finished content.
+        hide_pending_ = false;
+        gtk_window_present(GTK_WINDOW(window_));
     }
-    // Fade + settle in (opacity/margin are set BEFORE the present so
-    // the first frame can't pop in fully formed).
-    begin_show_animation();
-    gtk_window_present(GTK_WINDOW(window_));
+    if (!render_queued_) {
+        render_queued_ = true;
+        // Timeout (not idle): idle sources starve under live-epoch
+        // audio timers, leaving a presented-but-blank panel.
+        render_idle_source_ = g_timeout_add(50,
+            [](gpointer data) -> gboolean {
+                auto* self = static_cast<CompanionPanel*>(data);
+                self->render_idle_source_ = 0;
+                self->render_queued_ = false;
+                if (self->window_ != nullptr) {
+                    self->render(self->last_document_);
+                    // Content ready: now play the opening unfurl from
+                    // concealed (no-op if already revealed/a re-show
+                    // content swap while the panel is up).
+                    if (!self->collapsed_ &&
+                        realmheart_vertical_reveal_clip_is_concealed(
+                            REALMHEART_VERTICAL_REVEAL_CLIP(self->reveal_clip_))) {
+                        self->begin_show_animation();
+                    }
+                }
+                return G_SOURCE_REMOVE;
+            },
+            this);
+    }
 }
 
 void CompanionPanel::cancel_show_animation() {
@@ -2230,7 +2276,7 @@ GtkWidget* CompanionPanel::make_image_widget(const PanelImage& image) {
                         request->bytes = std::move(*file_bytes);
                     }
                 }
-                g_idle_add(
+                g_timeout_add(0,
                     +[](gpointer data) -> gboolean {
                         auto* req = static_cast<RemoteImageRequest*>(data);
                         bool shown = false;

@@ -45,15 +45,19 @@ down quickly and is nothing to worry about.
 
 | Workspace overview with window previews | Wallpaper switcher carousel |
 | --- | --- |
-| ![Realmheart Hyprland workspace overview](assets/Showcase/Screenshots/WorkspaceOverview.png) | ![Realmheart wallpaper switcher and carousel](assets/Showcase/Screenshots/WallpaperSwitcher.png) |
+| ![Realmheart Hyprland workspace overview](assets/Showcase/Screenshots/WorkspaceOverview.png) | ![Realmheart wallpaper switcher carousel](assets/Showcase/Screenshots/WallpaperSwitcher.png) |
 
 | Animated power menu scene | Broken Seal lock screen across all monitors |
 | --- | --- |
-| ![Realmheart Hyprland power menu](assets/Showcase/Screenshots/PowerMenu.png) | ![Realmheart lock screen on Linux](assets/Showcase/Screenshots/Lockscreen.png) |
+| ![Realmheart animated power menu scene](assets/Showcase/Screenshots/PowerMenu.png) | ![Realmheart lock screen on Linux](assets/Showcase/Screenshots/Lockscreen.png) |
 
-[![Watch the Realmheart showcase video](assets/Showcase/Screenshots/TaskbarAndSidebar.png)](https://github.com/user-attachments/assets/0efbbdd1-fc3a-41f3-87fb-a696f99375a5)
+| Acclorite voice assistant in the Realmheart widget | |
+| --- | --- |
+| ![Acclorite voice assistant widget](assets/Showcase/Screenshots/Acclorite.png) | |
 
-▶ **Showcase video** — the bar, launcher, wallpaper engine, and power menu in motion.
+[![Watch the Realmheart showcase video](assets/Showcase/Screenshots/TaskbarAndSidebar.png)](https://github.com/user-attachments/assets/7a4f294e-061e-41c6-a602-48dc6807f34d)
+
+▶ **Showcase video** — the bar, launcher, wallpaper engine, power menu, and Acclorite voice assistant in motion.
 
 ## Quick start
 
@@ -90,6 +94,7 @@ fresh session proves it. Recovery, uninstall previews, and the built-in
 
 | Surface | What it does |
 | --- | --- |
+| **Acclorite voice & proactivity (optional)** | Opt-in voice assistant with offline wake word, local (Standard) or real-time (Live) speech, and permission-based proactive check-ins it learns during guided onboarding. See [Acclorite](#acclorite-voice--proactivity-optional). |
 | **Status bar** | One output-aware bar per monitor: clock, workspace runes with previews, system monitor, media controls, battery, network, notifications, quick notes. |
 | **Launcher** | Monitor-local app search with usage-aware ranking and window focusing, plus calculator, fish command execution, clipboard history, and emoji search. |
 | **Control panel** | Per-monitor Wi-Fi, Bluetooth, volume, brightness, Night Light, power profiles, GameMode, and notification history. |
@@ -98,7 +103,6 @@ fresh session proves it. Recovery, uninstall previews, and the built-in
 | **Wallpaper engine** | Native Wayland/EGL renderer: per-output wallpapers, connector-based persistence, hotplug handling, output-aware cropping, smooth transitions. Changing wallpaper regenerates theme colors. |
 | **Wallpaper switcher** | Carousel overlay to cycle and preview wallpapers; applies to the monitor it was opened on. |
 | **Notifications** | D-Bus server with transient toasts, unread state, and persistent history. |
-| **Companion voice (optional)** | Opt-in voice assistant (off by default): wake word → local STT → your Hermes agent → local TTS, or an opt-in Gemini Live speech-to-speech mode. See [Companion voice](#companion-voice-optional). |
 | **Utilities** | Screenshots, region capture, screen recording, brightness/volume OSDs. |
 | **Hyprland FX plugin** | Required compositor-side rendering for transitions and the lock/power presentation. |
 
@@ -158,32 +162,88 @@ The FX plugin also needs Hyprland's development files via `pkg-config`
 | GTK / GLib | GTK 4.12+ (developed on 4.24), GLib 2.90 |
 | gtk4-layer-shell | 1.3 |
 | Matugen | 4.x (wallpaper-driven theme generation) |
+| Acclorite UI | Developed/tested at 1080p so far; other resolutions unvalidated |
 
-## Companion voice (optional)
+## Acclorite voice & proactivity (optional)
 
-Realmheart ships an opt-in voice companion (Companion → Settings → Voice;
-off by default, microphone consent is explicit). It talks to a locally
-installed [Hermes Agent](https://github.com/NousResearch/hermes-agent) —
-without Hermes there is no agent behind it. Two modes, switchable in
-Settings; the wake word fires whichever is selected:
+Acclorite is Realmheart's built-in voice assistant: it lives in the
+widget, listens for a wake word, talks with you, and hands real work
+to a locally installed [Hermes Agent](https://github.com/NousResearch/hermes-agent) —
+files, apps, web, tools. Without Hermes there is no brain behind it.
+Everything is opt-in and off by default (microphone consent is
+explicit in Settings).
 
-- **Standard (default):** wake word → on-device speech-to-text (Parakeet) →
-  Hermes → on-device text-to-speech (Pocket TTS). Runs fully locally apart
-  from whatever your agent itself does.
-- **Live (opt-in):** real-time speech-to-speech via Google's Gemini Live API
-  (`gemini-4-live` by default). Realmheart owns the microphone, playback,
-  transcript memory, epoch summaries, and a compact profile distilled from
-  your Hermes personality files; Hermes remains the only backend and is
-  reached by tool delegation. Requires `GEMINI_API_KEY` in
-  `~/.local/state/realmheart/companion/.env` (create that file yourself;
-  never commit it).
+> **Resolution note:** Acclorite (widget, panel, and voice strip) has
+> been developed and tested **only on a 1080p monitor** so far. It
+> works elsewhere in principle, but layouts there are unvalidated.
 
-**Disclosure for Live mode:** microphone audio, live transcripts, the
-epoch summary, and the generated profile are sent to Google's Gemini Live
-API. On Google's free tier, API inputs may be used to improve Google's
-products. Use Standard mode for anything private. Live history can be
-viewed, pruned, or cleared at any time in Settings; the generated profile
-is kept when history is cleared.
+### Two ways to talk
+
+- **Live (real-time voice):** speech-to-speech via Google's Gemini
+  Live API (`gemini-4-live` by default) — interrupt freely, no
+  push-to-talk. Acclorite delegates anything needing actions,
+  files, the web, or deeper memory to Hermes and speaks the results
+  back. It confirms first when your intent sounds ambiguous,
+  fragmented, or garbled, and it steers or cancels running work
+  the moment you correct it — it never claims something happened
+  without a tool call behind it. Control words (**mute**, **wait**,
+  **new session**, **cancel that**) are handled locally and
+  instantly, never argued with the model. Live sessions resume
+  with memory: the model is re-seeded from your transcript and
+  summary at every start, including after rotations and suspends.
+- **Standard (local pipeline):** wake word → on-device speech-to-text
+  (Parakeet) → Hermes → on-device text-to-speech (Pocket TTS). The
+  voice pipeline itself runs locally; if your Hermes backend is a
+  cloud model, that traffic goes to your provider as usual.
+
+The wake word is detected **on-device** by a small sherpa-onnx
+keyword model (wake phrase configurable; "Hey Hermes" by default) —
+no audio leaves the machine just to wait for it. Legitimate
+corrections steer the running task instead of starting over, and
+anything the agent wants to *show* you (tables, graphs, briefings)
+opens on the Acclorite Panel alongside the conversation.
+
+**Disclosure for Live mode:** microphone audio, live transcripts,
+the epoch summary, and the generated profile are sent to Google's
+Gemini Live API. On Google's free tier, API inputs may be used to
+improve Google's products. Use Standard mode for anything private.
+Live history can be viewed, pruned, or cleared at any time in
+Settings; the generated profile is kept when history is cleared.
+
+### Proactivity (opt-in, set up during onboarding)
+
+With your permission, Acclorite can check in first instead of only
+waiting for you. Setup is a guided spoken onboarding that explains
+every stage before it happens:
+
+1. **Denylist first** — what the system must never look at
+   (password managers, credential files, chat history…), because
+   nothing is collected before that boundary exists.
+2. **Mechanical sweep** — a metadata-only pattern scan (file names,
+   timestamps, activity hours; never contents) to predict your
+   daily rhythm for correction.
+3. **Session review (optional)** — a one-time look back over past
+   Hermes conversations (window and model are your choice in setup)
+   to rescue dropped threads and open questions; you confirm or
+   dismiss each candidate, nothing is acted on unprompted.
+4. **Guardrails** — window-title recording, what may happen without
+   asking vs. what always needs approval, daily AI-call budget,
+   log retention, and which kinds of automations the agent may
+   create (each explained before you choose).
+
+After onboarding: **heartbeats** wake the agent after ~30 minutes
+of *Hermes* idle (its own LLM quiet, not yours) to check pending
+items, capped per day; a **boot briefing** greets the first session
+of the day (held until onboarding completes); session mining feeds
+a reviewable notes store, never silent agendas. Anything
+consequential waits for your tap in the approvals popup.
+
+### Setup & routing
+
+The installer walks you through voice setup per feature: pick
+local or cloud models at every step (speech-to-text, text-to-speech,
+Live endpoint — custom endpoints included), see sizes/RAM disclosed
+up front, run a warned live test, then post-setup verification.
 
 **Routing tip (laptop users):** the best-sounding setup is a close-talk
 microphone paired with a *separate* speaker — e.g. a Bluetooth headset's

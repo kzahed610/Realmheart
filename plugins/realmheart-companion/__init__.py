@@ -68,7 +68,7 @@ def _sock_path() -> str:
     return str(base / "realmheart-companion.sock")
 
 
-def _send(payload: dict) -> dict:
+def _send(payload: dict, timeout: float = _TIMEOUT) -> dict:
     """Send one JSON line; return the reply object. Raises OSError/ValueError/TypeError.
 
     L-13: _TIMEOUT is an OVERALL deadline (monotonic clock): connect,
@@ -79,7 +79,7 @@ def _send(payload: dict) -> dict:
     encoded = (text + "\n").encode()
     if len(encoded) > 1024 * 1024 - 4096:
         raise ValueError("payload too large for the companion surface")
-    deadline = time.monotonic() + _TIMEOUT
+    deadline = time.monotonic() + timeout
 
     def _remaining() -> float:
         left = deadline - time.monotonic()
@@ -252,7 +252,7 @@ def _companion_show_panel(args: dict, **_) -> str:
     else:
         return "Error: companion_show_panel needs elements, document, markdown, or html"
     try:
-        reply = _send(payload)
+        reply = _send(payload, timeout=30.0)
     except UnicodeDecodeError as exc:
         return f"Error: companion surface reply unparseable: {_err(exc)}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:

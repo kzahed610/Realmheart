@@ -2361,13 +2361,57 @@ std::optional<PanelDocument> panel_document_from_json(const JsonValue& root) {
         return md_runs(field_str(obj, key));
     };
 
-    for (const JsonValue& item : *blocks_value->as_array()) {
+    for (const JsonValue& raw_item : *blocks_value->as_array()) {
         if (document.blocks.size() >= kMaxBlocks) {
             break;
         }
-        if (!item.is_object()) {
+        if (!raw_item.is_object()) {
             continue;
         }
+        // Schema tolerance (owner-hit 2027-01-02): agents guess a
+        // nested kind-keyed block shape ({"heading": {"text": ...}})
+        // instead of the flat {"kind": "heading", ...} schema. Every
+        // such block used to drop silently, rendering a blank panel
+        // while the tool reported success. Flatten nested blocks into
+        // flat form (inner fields win; outer extras fill gaps).
+        JsonValue normalized = raw_item;
+        if (field_str(normalized, "kind").empty()) {
+            static constexpr const char* kKindKeys[] = {
+                "heading", "paragraph", "text", "list", "code", "table",
+                "image", "card", "chart", "diagram", "mermaid", "markdown",
+                "html", "hr",
+            };
+            for (const char* key : kKindKeys) {
+                const JsonValue* inner = normalized.find(key);
+                if (inner == nullptr || !inner->is_object()) {
+                    continue;
+                }
+                JsonValue::Object merged_obj;
+                for (const auto& [k, v] : *inner->as_object()) {
+                    merged_obj.emplace_back(k, v);
+                }
+                for (const auto& [k, v] : *normalized.as_object()) {
+                    bool present = false;
+                    for (const auto& [mk, mv] : merged_obj) {
+                        (void)mv;
+                        if (mk == k) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        merged_obj.emplace_back(k, v);
+                    }
+                }
+                merged_obj.emplace_back(
+                    "kind", JsonValue(std::string(
+                                std::string_view(key) == "text" ? "paragraph" : key)));
+                JsonValue merged{std::move(merged_obj)};
+                normalized = std::move(merged);
+                break;
+            }
+        }
+        const JsonValue& item = normalized;
         const std::string kind = lower_ascii(field_str(item, "kind"));
         if (kind == "heading") {
             const JsonValue* level_value = item.find("level");

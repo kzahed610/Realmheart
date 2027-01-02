@@ -157,6 +157,8 @@ private:
     std::vector<GtkTextTag*> link_tags_; // tracked for removal on re-render
     std::map<std::string, GdkTexture*> texture_cache_; // dedupe decodes; owns refs
     std::uint64_t render_generation_ = 0; // guards async remote-image swaps
+    guint render_idle_source_ = 0; // deferred render (present-first)
+    bool render_queued_ = false;
 };
 
 } // namespace realmheart::ui::companion
