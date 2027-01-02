@@ -8,14 +8,34 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .diagnosis import Diagnosis, diagnose
+from .diagnosis import ComponentHealth, Diagnosis, diagnose
 from .incidents import record_component_failure
 from .notify import dispatch_notifications
 from .state import STATE_FORMAT_VERSION, _atomic_write_json, record_diagnosis
+
+
+# Core-readiness retry (owner-hit 2027-01-02): doctor-boot starts after
+# realmheart.service (systemd After=), but the shell process existing
+# does not mean core health probes pass yet -- bridges/themes are still
+# initializing for several seconds. Snapshotting in that window marked
+# realmheart-core FAILED and every dependent (wallpaper-engine) inherited
+# a phantom failure incident at EVERY boot. Re-snapshot a bounded number
+# of times while core is present-but-unhealthy; healthy boots pay zero
+# extra probes. Tests patch the delay to 0.
+_BOOT_CORE_RETRY_ATTEMPTS = 6
+_BOOT_CORE_RETRY_DELAY_S = 15.0
+
+
+def _core_component(diagnosis):
+    for component in diagnosis.components:
+        if component.id == "realmheart-core":
+            return component
+    return None
 
 
 @dataclass(frozen=True)
@@ -115,6 +135,23 @@ def _run_locked(registry, state_root: Path, session_key: str, marker: Path,
         health_context="doctor_background",
         max_cost="cheap",
     )
+    _core = _core_component(diagnosis)
+    _attempts = 0
+    while (
+        _core is not None
+        and _core.status is not ComponentHealth.HEALTHY
+        and _attempts < _BOOT_CORE_RETRY_ATTEMPTS
+    ):
+        _attempts += 1
+        time.sleep(_BOOT_CORE_RETRY_DELAY_S)
+        diagnosis = diagnose(
+            registry,
+            component_ids=targeted,
+            executor=executor,
+            health_context="doctor_background",
+            max_cost="cheap",
+        )
+        _core = _core_component(diagnosis)
     record = record_diagnosis(state_root, diagnosis, now=now)
     if resolver is not None:
         for incident_id in record.resolved_incidents:

@@ -34,6 +34,12 @@ def _executor(status: HealthStatus):
 
 
 class DoctorBootTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch as _patch
+        _patcher = _patch("realmheart_doctor.boot._BOOT_CORE_RETRY_DELAY_S", 0.0)
+        _patcher.start()
+        self.addCleanup(_patcher.stop)
+
     def test_boot_records_state_once_per_session(self):
         executor = _executor(HealthStatus.PASS)
         with tempfile.TemporaryDirectory() as temp:
